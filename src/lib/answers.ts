@@ -1,3 +1,4 @@
+import { AWAITING } from '@/domain/question-hold';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import type { ChannelKind } from '@/generated/prisma/enums';
 import { requestAnswer, type AnswerInput, type AnswerOutput, type AnswerResult, type Listed } from '@/ai/answers';
@@ -404,7 +405,8 @@ export async function questionsToDraft(
   const since = new Date((args.now ?? new Date()).getTime() - AUTO_DRAFT_DAYS * 24 * 60 * 60 * 1000);
   return db.buyerQuestion.findMany({
     where: {
-      status: 'UNANSWERED',
+      // Las de publicaciones pausadas esperan: el canal no deja responderlas hasta que se reactiven.
+      ...AWAITING,
       ...(args.externalId ? { externalId: args.externalId } : {}),
       draft: { is: null },
       text: { not: '' },

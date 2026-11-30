@@ -1,3 +1,4 @@
+import { AWAITING } from '@/domain/question-hold';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { titleOrUntitled } from '@/domain/publication-title';
 import { dayIn } from '@/domain/tasks';
@@ -121,7 +122,8 @@ export async function notifyPendingQuestions(db: Db, opts: { now?: Date; externa
   const now = opts.now ?? new Date();
   const qs = await db.buyerQuestion.findMany({
     where: {
-      status: 'UNANSWERED',
+      // Las de publicaciones pausadas no avisan: el canal no deja responderlas.
+      ...AWAITING,
       text: { not: '' },
       askedAt: { gte: new Date(now.getTime() - RECENT_MS) },
       ...(opts.externalId ? { externalId: opts.externalId } : {}),

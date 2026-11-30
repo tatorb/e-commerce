@@ -1,3 +1,4 @@
+import { AWAITING, ON_HOLD } from '@/domain/question-hold';
 import type { Prisma } from '@/generated/prisma/client';
 import { prisma } from '@/lib/db';
 import { getChannelQuestions } from '@/channels/questions';
@@ -10,14 +11,14 @@ import { loadBuyerFacts } from '@/lib/buyers';
 export const QUESTIONS_PAGE_SIZE = 50;
 const MAX_PAGE = 100;
 
-export type QuestionView = 'sin-responder' | 'respondidas' | 'otras';
+export type QuestionView = 'sin-responder' | 'en-pausa' | 'respondidas' | 'otras';
 
 export type QuestionSearch = { vista?: string; q?: string; publicacion?: string; comprador?: string; page?: string };
 
 export function parseQuestionSearch(search: QuestionSearch) {
   const page = Number.parseInt(search.page ?? '', 10);
   return {
-    view: (search.vista === 'respondidas' || search.vista === 'otras' ? search.vista : 'sin-responder') as QuestionView,
+    view: (search.vista === 'respondidas' || search.vista === 'otras' || search.vista === 'en-pausa' ? search.vista : 'sin-responder') as QuestionView,
     q: (search.q ?? '').trim().slice(0, 100),
     publicationId: search.publicacion && /^[\w-]{1,40}$/.test(search.publicacion) ? search.publicacion : null,
     buyerId: search.comprador && /^[\w-]{1,40}$/.test(search.comprador) ? search.comprador : null,
@@ -29,7 +30,8 @@ export type QuestionFilters = ReturnType<typeof parseQuestionSearch>;
 
 /** Cuántas esperan respuesta y desde cuándo espera la más vieja. */
 export async function unansweredSummary(accountId: string) {
-  const where = { status: 'UNANSWERED' as const, store: { accountId } };
+  // Sin las de publicaciones pausadas: el canal no deja responderlas.
+  const where = { ...AWAITING, store: { accountId } };
   const [count, oldest] = await Promise.all([
     prisma.buyerQuestion.count({ where }),
     prisma.buyerQuestion.findFirst({ where, orderBy: { askedAt: 'asc' }, select: { askedAt: true } }),
@@ -56,7 +58,7 @@ const QUESTION_SELECT = {
     select: { text: true, kind: true, usedData: true, missing: true, needsPerson: true, reason: true, outcome: true, sentText: true, costUsd: true },
   },
   // La publicación donde se preguntó, con su link y su primera foto en el canal.
-  publication: { select: { id: true, title: true, externalId: true, url: true, channelCopy: { select: { photos: true } } } },
+  publication: { select: { id: true, title: true, externalId: true, url: true, channelStatus: true, channelCopy: { select: { photos: true } } } },
   store: { select: { name: true, channel: { select: { name: true } } } },
 } satisfies Prisma.BuyerQuestionSelect;
 
@@ -92,14 +94,16 @@ export async function loadQuestions(accountId: string, f: QuestionFilters) {
       : {}),
   };
   // Sin responder, las que Claude dejó para una persona van aparte, arriba.
-  const forPersonWhere: Prisma.BuyerQuestionWhereInput = { ...base, status: 'UNANSWERED', draft: { is: FOR_PERSON } };
+  const forPersonWhere: Prisma.BuyerQuestionWhereInput = { ...base, ...AWAITING, draft: { is: FOR_PERSON } };
   const where: Prisma.BuyerQuestionWhereInput =
     f.view === 'respondidas'
       ? { ...base, status: 'ANSWERED' }
       : f.view === 'otras'
         ? { ...base, status: OTHER_STATUS }
-        : { ...base, status: 'UNANSWERED', NOT: { draft: { is: FOR_PERSON } } };
-  const [questions, forPerson, total, forPersonCount, unanswered, answered, others, stores, publication] = await Promise.all([
+        : f.view === 'en-pausa'
+          ? { ...base, ...ON_HOLD }
+          : { ...base, AND: [AWAITING, { NOT: { draft: { is: FOR_PERSON } } }] };
+  const [questions, forPerson, total, forPersonCount, unanswered, onHold, answered, others, stores, publication] = await Promise.all([
     prisma.buyerQuestion.findMany({
       where,
       // Sin responder, la que más espera arriba. Respondidas, la última arriba. Las otras, la última arriba.
@@ -118,7 +122,8 @@ export async function loadQuestions(accountId: string, f: QuestionFilters) {
       : [],
     prisma.buyerQuestion.count({ where }),
     f.view === 'sin-responder' ? prisma.buyerQuestion.count({ where: forPersonWhere }) : 0,
-    prisma.buyerQuestion.count({ where: { ...base, status: 'UNANSWERED' } }),
+    prisma.buyerQuestion.count({ where: { ...base, ...AWAITING } }),
+    prisma.buyerQuestion.count({ where: { ...base, ...ON_HOLD } }),
     prisma.buyerQuestion.count({ where: { ...base, status: 'ANSWERED' } }),
     prisma.buyerQuestion.count({ where: { ...base, status: OTHER_STATUS } }),
     // Las conectadas, aunque haya que volver a conectarlas.
@@ -142,7 +147,7 @@ export async function loadQuestions(accountId: string, f: QuestionFilters) {
     forPerson,
     total,
     pages: Math.min(Math.max(1, Math.ceil(total / QUESTIONS_PAGE_SIZE)), MAX_PAGE),
-    counts: { unanswered, answered, others, forPerson: forPersonCount },
+    counts: { unanswered, onHold, answered, others, forPerson: forPersonCount },
     buyers,
     buyerFilter: f.buyerId ? { buyerId: f.buyerId, nickname: buyer?.nickname ?? null } : null,
     stores: stores

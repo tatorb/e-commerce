@@ -1,3 +1,4 @@
+import { AWAITING } from '@/domain/question-hold';
 import { notFound } from 'next/navigation';
 import { AppShell } from '@/components/dashboard/AppShell';
 import { Sidebar } from '@/components/dashboard/Sidebar';
@@ -37,7 +38,7 @@ export async function AppFrame({
   // Y las notificaciones sin leer, para la campanita.
   const [questions, tasks, alarms, shipments, sync, unread] = await Promise.all([
     account && can(user.access, 'preguntas', 'read')
-      ? prisma.buyerQuestion.count({ where: { status: 'UNANSWERED', store: { accountId: account.id } } })
+      ? prisma.buyerQuestion.count({ where: { ...AWAITING, store: { accountId: account.id } } })
       : 0,
     account ? attentionCount(prisma, { accountId: account.id, userId: user.id, timeZone: account.timezone }) : 0,
     account && can(user.access, 'alarmas', 'read') ? outOfStockCount(prisma, account.id) : 0,

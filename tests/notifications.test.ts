@@ -192,6 +192,41 @@ describe.skipIf(!url)('notificaciones en la base', () => {
     expect(await notifyPendingQuestions(db, { now })).toBe(0);
   });
 
+  it('una pregunta de una publicación pausada no espera respuesta: no avisa, no cuenta ni la toma el bot, hasta que se reactiva', async () => {
+    const { AWAITING, ON_HOLD, isOnHold } = await import('@/domain/question-hold');
+    const { questionsToDraft } = await import('@/lib/answers');
+    await db.user.update({ where: { id: 'fotos' }, data: { permissions: { preguntas: 'write' } } });
+    const now = new Date();
+    const paused = await db.publication.create({ data: { productId: (await db.product.findFirstOrThrow()).id, storeId, externalId: 'MLA1110003', title: 'Sin stock', channelStatus: 'PAUSED' } });
+    await db.publication.update({ where: { id: pubId }, data: { channelStatus: 'ACTIVE' } });
+    const q = (externalId: string, publicationId: string | null) =>
+      db.buyerQuestion.create({ data: { storeId, externalId, listingId: 'MLA', publicationId, text: '¿Tiene stock?', status: 'UNANSWERED', askedAt: now, readAt: now } });
+    const live = await q('1', pubId);
+    const held = await q('2', paused.id);
+    // Una de una publicación que la app no tiene sigue esperando respuesta.
+    const loose = await q('3', null);
+    const ids = async (where: object) => (await db.buyerQuestion.findMany({ where, orderBy: { externalId: 'asc' }, select: { id: true } })).map((x) => x.id);
+
+    expect(await ids(AWAITING)).toEqual([live.id, loose.id]);
+    expect(await ids(ON_HOLD)).toEqual([held.id]);
+    expect(isOnHold({ status: 'UNANSWERED', publication: { channelStatus: 'PAUSED' } })).toBe(true);
+    expect(isOnHold({ status: 'UNANSWERED', publication: { channelStatus: 'ACTIVE' } })).toBe(false);
+    expect(isOnHold({ status: 'UNANSWERED', publication: null })).toBe(false);
+    // No avisa la que está en pausa.
+    await notifyPendingQuestions(db, { now });
+    const keys = new Set((await db.notification.findMany({ select: { key: true } })).map((r) => r.key));
+    expect([keys.has(`pregunta:${live.id}`), keys.has(`pregunta:${held.id}`)]).toEqual([true, false]);
+    // El bot tampoco la toma.
+    await db.questionSettings.upsert({ where: { accountId: a1 }, create: { accountId: a1, autoDraft: true }, update: { autoDraft: true } });
+    expect((await questionsToDraft(db, { accountId: a1, max: 10 })).map((x) => x.id)).not.toContain(held.id);
+
+    // Se reactiva la publicación: vuelve sola a las que esperan respuesta.
+    await db.publication.update({ where: { id: paused.id }, data: { channelStatus: 'ACTIVE' } });
+    expect(await ids(AWAITING)).toEqual([live.id, held.id, loose.id]);
+    expect(await ids(ON_HOLD)).toEqual([]);
+    expect((await questionsToDraft(db, { accountId: a1, max: 10 })).map((x) => x.id)).toContain(held.id);
+  });
+
   it('la conexión cortada avisa una vez por día', async () => {
     const now = new Date('2026-11-15T15:00:00Z');
     expect(await notifyConnectionCut(db, storeId, now)).toBe(1);

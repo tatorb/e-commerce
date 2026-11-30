@@ -1,3 +1,4 @@
+import { isOnHold } from '@/domain/question-hold';
 import Link from 'next/link';
 import { ChevronLeft, ChevronRight, ExternalLink, MessageCircleQuestion, Search, Settings2, Sparkles, UserRound, X } from 'lucide-react';
 import { SectionCard } from '@/components/ui/section-card';
@@ -324,7 +325,11 @@ function QuestionItem({
     <li className="space-y-2 px-4 py-3 text-sm">
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
         <span className="tabular-nums text-xs text-muted-foreground">{formatDateTime(q.askedAt, timeZone)}</span>
-        {q.status === 'UNANSWERED' ? (
+        {isOnHold(q) ? (
+          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-900">
+            La publicación no está activa: {q.store.channel.name} no deja responder hasta que se reactive
+          </span>
+        ) : q.status === 'UNANSWERED' ? (
           <span className={cn('text-xs', waitingH >= LONG_WAIT_H ? 'font-medium text-destructive' : 'text-muted-foreground')}>
             Espera hace {formatDuration(q.askedAt, now)}
           </span>
@@ -362,7 +367,7 @@ function QuestionItem({
       {q.status === 'ANSWERED' && q.draft?.outcome === 'SENT_AS_IS' ? (
         <p className="text-xs text-muted-foreground">Es la propuesta de Claude, mandada tal cual.</p>
       ) : null}
-      {q.status === 'UNANSWERED' && q.text ? (
+      {q.status === 'UNANSWERED' && q.text && !isOnHold(q) ? (
         <AnswerBox
           key={`${q.id}:${draft?.text ?? ''}:${q.draft?.outcome ?? ''}`}
           accountSlug={accountSlug}
@@ -432,6 +437,11 @@ export default async function QuestionsPage({ params, searchParams }: { params: 
           <Link href={hrefWith({ vista: null, page: null })} className={chipClass(f.view === 'sin-responder')}>
             Sin responder <ChipCount active={f.view === 'sin-responder'}>{list.counts.unanswered}</ChipCount>
           </Link>
+          {list.counts.onHold > 0 || f.view === 'en-pausa' ? (
+            <Link href={hrefWith({ vista: 'en-pausa', page: null })} className={chipClass(f.view === 'en-pausa')}>
+              En pausa <ChipCount active={f.view === 'en-pausa'}>{list.counts.onHold}</ChipCount>
+            </Link>
+          ) : null}
           <Link href={hrefWith({ vista: 'respondidas', page: null })} className={chipClass(f.view === 'respondidas')}>
             Respondidas <ChipCount active={f.view === 'respondidas'}>{list.counts.answered}</ChipCount>
           </Link>
@@ -525,6 +535,12 @@ export default async function QuestionsPage({ params, searchParams }: { params: 
           {f.view === 'sin-responder' && list.total > 0 ? ', la que más espera arriba.' : ''}
         </p>
 
+        {f.view === 'en-pausa' ? (
+          <p className="text-sm text-muted-foreground">
+            Preguntas de publicaciones que no están activas, por ejemplo porque se vendió la última unidad. El canal no deja responderlas hasta que la publicación se
+            reactive. Mientras tanto no cuentan como sin responder ni avisan. Al reactivarse, vuelven solas a Sin responder.
+          </p>
+        ) : null}
         <Card className="overflow-hidden">
           {list.questions.length === 0 ? (
             <div className="flex flex-col items-center gap-3 px-6 py-12 text-center">
