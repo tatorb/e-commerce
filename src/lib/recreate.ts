@@ -1,3 +1,5 @@
+import { measureText, variantKey } from '@/domain/media';
+import { productChannelCategories } from '@/lib/channel-category';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import type { ChannelStatus } from '@/generated/prisma/enums';
 import { getChannelAdapter } from '@/channels';
@@ -66,6 +68,11 @@ export type RecreatePlan = {
   notes: string[];
   // La principal vieja: de ella salen las fotos y el trabajo del pipeline.
   oldMainId: string;
+  // Con una sola medida: cuál es, y las demás medidas del producto, que no se tocan.
+  measure: { key: string; label: string } | null;
+  untouched: { measure: string; codes: string[] }[];
+  // La categoría destino no se pidió: se propone la que tiene la mayoría de las opciones activas.
+  proposedCategory: string | null;
   // Si ya se había empezado y se cortó: la principal nueva ya creada y sus opciones. Se retoma desde ahí.
   resume: { newMainId: string; externalId: string; existing: { id: string; plan: number; externalId: string }[] } | null;
 };
@@ -73,7 +80,14 @@ export type RecreatePlan = {
 async function load(db: Db, accountId: string, publicationId: string) {
   const pub = await db.publication.findFirst({
     where: { id: publicationId, product: { accountId } },
-    select: { id: true, productId: true, storeId: true, product: { select: { name: true } }, store: { select: { channel: { select: { kind: true, name: true } } } } },
+    select: {
+      id: true,
+      productId: true,
+      storeId: true,
+      variantKey: true,
+      product: { select: { name: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } },
+      store: { select: { channel: { select: { kind: true, name: true } } } },
+    },
   });
   if (!pub) throw new RecreateError('La publicación no está en la cuenta.');
   const all = await db.publication.findMany({
@@ -83,6 +97,7 @@ async function load(db: Db, accountId: string, publicationId: string) {
       externalId: true,
       title: true,
       familyId: true,
+      variantKey: true,
       mainOptionId: true,
       recreatedFromId: true,
       media: true,
@@ -99,13 +114,53 @@ async function load(db: Db, accountId: string, publicationId: string) {
 }
 
 /** Qué se va a hacer, sin cambiar nada: las opciones vivas, la categoría destino y qué se crea. */
-export async function planRecreate(db: Db, args: { accountId: string; publicationId: string; categoryId: string; allPlans: boolean }): Promise<RecreatePlan> {
-  const { pub, all } = await load(db, args.accountId, args.publicationId);
+export type RecreateArgs = {
+  accountId: string;
+  publicationId: string;
+  // Sin categoría, se propone la que tiene la mayoría de las opciones activas del producto.
+  categoryId?: string | null;
+  // Una sola medida, por su nombre ("STD", "0,50"): se recrean solo sus opciones y las demás no se tocan.
+  measure?: string | null;
+  allPlans: boolean;
+};
+
+const sameMeasure = (a: string | null | undefined, b: string | null | undefined) => measureText(a) !== null && measureText(a) === measureText(b);
+
+export async function planRecreate(db: Db, args: RecreateArgs): Promise<RecreatePlan> {
+  const loaded = await load(db, args.accountId, args.publicationId);
+  const { pub } = loaded;
+  const everything = loaded.all;
   const channelName = getChannelAdapter(pub.store.channel.kind, pub.store.channel.name).name;
-  if (all.some((p) => p.familyId)) throw new RecreateError('Este producto tiene medidas en familia: recrearlo en otra categoría todavía no se puede desde la app.');
+  const isLive = (p: (typeof everything)[number]) => Boolean(p.externalId) && !GONE.includes(p.channelCopy?.status ?? p.channelStatus) && !p.channelCopy?.missingSince;
+  // Las medidas del producto, y la pedida.
+  const measures = pub.product.variants.length >= 2 ? pub.product.variants.map((v) => ({ key: variantKey(v), label: v.measure ?? v.sku ?? '' })).filter((m): m is { key: string; label: string } => Boolean(m.key)) : [];
+  let measure: { key: string; label: string } | null = null;
+  if (args.measure?.trim()) {
+    measure = measures.find((m) => sameMeasure(m.label, args.measure) || m.label.trim().toLowerCase() === args.measure!.trim().toLowerCase()) ?? null;
+    if (!measure) throw new RecreateError(`El producto no tiene la medida «${args.measure}».${measures.length ? ` Tiene ${measures.map((m) => m.label).join(', ')}.` : ' No tiene medidas.'}`);
+  }
+  const all = measure ? everything.filter((p) => p.variantKey === measure!.key) : everything;
+  if (!measure && everything.some((p) => p.familyId)) {
+    throw new RecreateError(`Este producto tiene medidas en familia: se recrea de a una medida. Pasá la medida${measures.length ? ` (${measures.map((m) => m.label).join(', ')})` : ''}.`);
+  }
+  const untouched = measure
+    ? measures
+        .filter((m) => m.key !== measure!.key)
+        .map((m) => ({ measure: m.label, codes: everything.filter((p) => p.variantKey === m.key && isLive(p)).map((p) => p.externalId!) }))
+        .filter((u) => u.codes.length > 0)
+    : [];
+  // La categoría destino: la pedida, o la que tiene la mayoría de las opciones activas del producto.
+  const groups = await productChannelCategories(db, { productId: pub.productId, storeId: pub.storeId });
+  const proposed = !args.categoryId?.trim() ? (groups[0] ?? null) : null;
+  if (!args.categoryId?.trim() && !proposed) throw new RecreateError(`No se sabe en qué categoría están las opciones activas del producto en ${channelName}: pasá la categoría destino.`);
+  const categoryId = args.categoryId?.trim() || proposed!.categoryId;
+  const inTarget = all.filter((p) => isLive(p) && p.channelCopy?.categoryId === categoryId);
+  if (measure && inTarget.length > 0 && inTarget.length === all.filter(isLive).length) {
+    throw new RecreateError(`Las opciones de ${measure.label} ya están en esa categoría (${categoryId}): no hay nada que recrear.`);
+  }
   let category;
   try {
-    category = await ensureChannelCategory(db, { storeId: pub.storeId, kind: pub.store.channel.kind, categoryId: args.categoryId });
+    category = await ensureChannelCategory(db, { storeId: pub.storeId, kind: pub.store.channel.kind, categoryId });
   } catch (e) {
     if (e instanceof CatalogError) throw new RecreateError(e.message);
     throw e;
@@ -157,6 +212,13 @@ export async function planRecreate(db: Db, args: { accountId: string; publicatio
 
   const notes: string[] = [];
   const missing: string[] = [];
+  if (proposed) {
+    const total = groups.reduce((n, g) => n + g.externalIds.length, 0);
+    notes.push(`No se pidió categoría: se propone ${category.name} (${category.id}), donde está la mayoría de las opciones activas del producto (${proposed.externalIds.length} de ${total}).`);
+  }
+  if (measure) {
+    notes.push(`Se recrea solo la medida ${measure.label}, con su SKU, como otro producto de ${channelName} en esa categoría. ${untouched.length > 0 ? `No se tocan: ${untouched.map((u) => `${u.measure} (${u.codes.join(', ')})`).join('; ')}.` : 'El producto no tiene otras medidas activas.'}`);
+  }
   // Sin fotos elegidas, al aplicar se le copian las de la principal vieja.
   const photosFromOld = !!chosen && !resumed && (parseMedia(chosen.media)?.length ?? 0) === 0;
   if (resumed) {
@@ -193,6 +255,9 @@ export async function planRecreate(db: Db, args: { accountId: string; publicatio
     missing,
     notes,
     oldMainId,
+    measure,
+    untouched,
+    proposedCategory: proposed ? category.id : null,
     resume: resumed ? { newMainId: resumed.id, externalId: resumed.externalId!, existing } : null,
   };
 }
@@ -258,10 +323,7 @@ async function copyAsNew(db: Db, fromId: string): Promise<string> {
  * las confirma leyéndolas del canal, le pasa el trabajo del pipeline y recién
  * entonces finaliza las viejas. Si algo de la creación falla, no finaliza nada.
  */
-export async function applyRecreate(
-  db: Db,
-  args: { accountId: string; publicationId: string; categoryId: string; allPlans: boolean; userId: string | null; now?: Date },
-): Promise<RecreateResult> {
+export async function applyRecreate(db: Db, args: RecreateArgs & { userId: string | null; now?: Date }): Promise<RecreateResult> {
   const plan = await planRecreate(db, args);
   if (plan.missing.length > 0) throw new RecreateError(`Antes de recrear falta: ${plan.missing.join(' ')}`);
   const warnings: string[] = [];
@@ -278,7 +340,9 @@ export async function applyRecreate(
   } else {
     // 1. La principal nueva en la app, en la categoría destino, con las fotos de la vieja si no tiene.
     newMainId = plan.newMain.id ?? (await copyAsNew(db, oldMainId));
-    await db.publication.update({ where: { id: newMainId }, data: { recreatedFromId: oldMainId } });
+    // Con una medida sola, la nueva sigue en la familia de la app, con su medida: se trabaja junto con las demás.
+    const oldFamily = plan.measure ? (await db.publication.findUnique({ where: { id: oldMainId }, select: { familyId: true } }))?.familyId ?? null : null;
+    await db.publication.update({ where: { id: newMainId }, data: { recreatedFromId: oldMainId, ...(plan.measure ? { variantKey: plan.measure.key } : {}) } });
     const current = await db.publication.findUniqueOrThrow({ where: { id: newMainId }, select: { media: true, attributes: true } });
     if ((parseMedia(current.media)?.length ?? 0) === 0) await db.$transaction((tx) => copyPhotosToNew(tx, { fromId: oldMainId, toId: newMainId }));
     if (plan.newMain.categoryNow !== plan.category.id) await saveCatalogData(db, { publicationId: newMainId, category: plan.category.id, values: {} });
@@ -299,6 +363,8 @@ export async function applyRecreate(
       publicationId: newMainId,
       price: main.price!,
       quantity: info.stock?.quantity ?? 1,
+      // Con una medida sola, la cantidad va por medida.
+      ...(plan.measure ? { quantities: { [plan.measure.key]: info.stock?.quantities?.[plan.measure.key] ?? info.stock?.quantity ?? 1 } } : {}),
       listingType: MAIN_LISTING_TYPE,
       userId: args.userId,
       now: args.now,
@@ -306,6 +372,7 @@ export async function applyRecreate(
     });
     warnings.push(...made.warnings);
     newCode = made.externalId;
+    if (oldFamily) await db.publication.update({ where: { id: newMainId }, data: { familyId: oldFamily } });
     created.push({ plan: main.plan, label: main.label, externalId: made.externalId, confirmed: made.confirmed, error: null });
   }
 
@@ -342,10 +409,12 @@ export async function applyRecreate(
   }
 
   // 5. El trabajo del pipeline pasa a la principal nueva, una sola vez: al retomar ya puede haber pasado.
-  const why = `El producto se recreó en ${plan.category.name} (${plan.category.id}) como ${newCode}.`;
+  const why = `${plan.measure ? `La medida ${plan.measure.label}` : 'El producto'} se recreó en ${plan.category.name} (${plan.category.id}) como ${newCode}.`;
+  // En una familia el trabajo del pipeline es de la familia: sigue donde está.
+  const familyWork = plan.measure ? Boolean((await db.publication.findUnique({ where: { id: oldMainId }, select: { familyId: true } }))?.familyId) : false;
   const moved = await db.channelSyncChange.count({ where: { publicationId: oldMainId, kind: 'MAIN_OPTION_CHANGED', message: why } });
   if (moved === 0) {
-    await db.$transaction((tx) => movePipelineWork(tx, oldMainId, newMainId));
+    if (!familyWork) await db.$transaction((tx) => movePipelineWork(tx, oldMainId, newMainId));
     await db.channelSyncChange.createMany({
       data: [...new Set([oldMainId, ...plan.old.map((o) => o.id)])].map((id) => ({
         publicationId: id,

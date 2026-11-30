@@ -259,6 +259,49 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     expect((await db.publication.findUniqueOrThrow({ where: { id: oldMain } })).channelStatus).toBe('ACTIVE');
   });
 
+  it('por medida: recrea solo las opciones de una medida en la categoría de la mayoría, y las demás medidas no se tocan', async () => {
+    const { variantKey } = await import('@/domain/media');
+    const variants = [{ sku: 'SP-517-00', measure: 'STD' }, { sku: 'SP-517-50', measure: '0,50' }];
+    const [std, half] = variants.map((v) => variantKey(v)!);
+    const product = await db.product.create({ data: { accountId, name: 'Subconjunto SP-517', productType: 'Otros', variants: { create: variants.map((v, position) => ({ ...v, position })) } } });
+    const make = async (code: string, key: string, plan: number, price: number, categoryId: string, mainOptionId: string | null = null) => {
+      const p = await db.publication.create({ data: { productId: product.id, storeId, externalId: code, title: 'Subconjunto', variantKey: key, installments: plan, price, channelStatus: 'ACTIVE', mainOptionId } });
+      await db.channelCopy.create({ data: { publicationId: p.id, readAt: new Date(), status: 'ACTIVE', installments: plan, price, categoryId } });
+      return p.id;
+    };
+    // La 0,50 con tres formas de cobro en una categoría; la STD, una sola publicación en otra.
+    const halfMain = await make('MLA700', half, 0, 1000, 'MLA458878');
+    await make('MLA703', half, 3, 1150, 'MLA458878', halfMain);
+    await make('MLA706', half, 6, 1300, 'MLA458878', halfMain);
+    const stdOld = await make('MLA710', std, 0, 900, 'MLA458790');
+    const family = await db.listingFamily.create({ data: { storeId, productId: product.id, channelFamilyId: 'FAM-517', leadId: halfMain, members: { connect: (await db.publication.findMany({ where: { productId: product.id }, select: { id: true } })).map((x) => ({ id: x.id })) } } });
+
+    // Sin decir la medida, no se recrea un producto con medidas en familia.
+    await expect(planRecreate(db, { accountId, publicationId: stdOld, allPlans: true })).rejects.toThrow('se recrea de a una medida. Pasá la medida (STD, 0,50).');
+    await expect(planRecreate(db, { accountId, publicationId: stdOld, measure: '1,00', allPlans: true })).rejects.toThrow('El producto no tiene la medida «1,00». Tiene STD, 0,50.');
+    // La medida que ya está en la categoría destino no se recrea.
+    await expect(planRecreate(db, { accountId, publicationId: halfMain, measure: '0,50', allPlans: true })).rejects.toThrow('Las opciones de 0,50 ya están en esa categoría');
+
+    // El plan de la STD: propone la categoría de la mayoría, y dice qué no toca.
+    const plan = await planRecreate(db, { accountId, publicationId: halfMain, measure: 'std', allPlans: true });
+    expect(plan).toMatchObject({ measure: { key: std, label: 'STD' }, proposedCategory: 'MLA458878', category: { id: 'MLA458878' }, untouched: [{ measure: '0,50', codes: ['MLA700', 'MLA703', 'MLA706'] }] });
+    expect(plan.old.map((o) => o.externalId)).toEqual(['MLA710']);
+    expect(plan.toCreate).toEqual([{ plan: 0, label: 'Sin cuotas', price: 900, main: true }]);
+    expect(plan.notes[0]).toContain('donde está la mayoría de las opciones activas del producto (3 de 4)');
+    expect(plan.notes[1]).toContain('Se recrea solo la medida STD');
+    expect(steps).toEqual([]);
+
+    const r = await applyRecreate(db, { accountId, publicationId: halfMain, measure: 'STD', allPlans: true, userId: 'u1' });
+    // Se finaliza solo la vieja de la STD.
+    expect(r.closed).toEqual(['MLA710']);
+    expect(steps.filter((x) => x.startsWith('finalizar'))).toEqual(['finalizar MLA710']);
+    for (const code of ['MLA700', 'MLA703', 'MLA706']) expect((await db.publication.findFirstOrThrow({ where: { externalId: code } })).channelStatus).toBe('ACTIVE');
+    // La nueva lleva su medida y sigue en la familia de la app.
+    const fresh2 = await db.publication.findUniqueOrThrow({ where: { id: r.newMainId } });
+    expect(fresh2).toMatchObject({ variantKey: std, familyId: family.id, channelStatus: 'ACTIVE', recreatedFromId: stdOld });
+    expect(fresh2.externalId).toBe(r.created[0].externalId);
+  });
+
   it('no recrea sin publicaciones vivas, ni en una categoría que no existe', async () => {
     await expect(planRecreate(db, { accountId, publicationId: fresh, categoryId: 'Cualquiera', allPlans: true })).rejects.toThrow(RecreateError);
     await db.publication.updateMany({ where: { externalId: { not: null } }, data: { channelStatus: 'CLOSED' } });

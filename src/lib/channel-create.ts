@@ -106,12 +106,15 @@ async function load(db: Db, accountId: string, publicationId: string) {
 
 type Loaded = Awaited<ReturnType<typeof load>>;
 
+/** Al recrear en otra categoría una publicación suelta que ya tiene su medida: va esa medida sola. */
+const soleMeasure = (p: Loaded, recreate?: boolean) => Boolean(recreate && !p.family && p.variantKey);
+
 /**
  * Lo que falta crear y las que ya están publicadas. Con varias medidas, una por
  * medida: las de la familia sin publicar y, si la familia no tiene nada
  * publicado, las medidas de la ficha que todavía no tienen la suya.
  */
-function targetsOf(p: Loaded): { byMeasure: boolean; targets: Target[]; published: { label: string; externalId: string }[]; unknown: number } {
+function targetsOf(p: Loaded, onlyOwn = false): { byMeasure: boolean; targets: Target[]; published: { label: string; externalId: string }[]; unknown: number } {
   const measures = measuresOf(p.product.variants);
   const media = parseMedia(p.media) ?? [];
   if (!p.family && measures.length < 2) {
@@ -143,7 +146,8 @@ function targetsOf(p: Loaded): { byMeasure: boolean; targets: Target[]; publishe
         media: p.family || !measure ? photos : soleMeasurePhotos(photos, measures, measure),
       };
     });
-  if (published.length === 0) {
+  // onlyOwn: se recrea una sola medida en otra categoría; las demás medidas del producto no se tocan.
+  if (published.length === 0 && !onlyOwn) {
     for (const m of measures) {
       if (targets.some((t) => t.key === m.key)) continue;
       targets.push({ id: null, key: m.key, label: m.label, sku: m.sku, measure: m.measure, ownPrice: null, media: soleMeasurePhotos(media, measures, m) });
@@ -189,7 +193,7 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
   const p = await load(db, args.accountId, args.publicationId);
   const channelName = getChannelAdapter(p.store.channel.kind, p.store.channel.name).name;
   const publisher = getChannelPublisher(p.store.channel.kind);
-  const { byMeasure, targets, published, unknown } = targetsOf(p);
+  const { byMeasure, targets, published, unknown } = targetsOf(p, soleMeasure(p, args.recreate));
   const blocked =
     targets.length === 0
       ? p.family
@@ -397,11 +401,11 @@ async function create(db: Db, args: CreateArgs, info: CreateInfo): Promise<Creat
 
   let p = await load(db, args.accountId, args.publicationId);
   // Las medidas que todavía no tienen su publicación en la app se arman ahora, en su familia.
-  if (targetsOf(p).targets.some((t) => t.id === null)) {
+  if (targetsOf(p, soleMeasure(p, args.recreate)).targets.some((t) => t.id === null)) {
     await db.$transaction((tx) => familyByMeasure(tx, { publicationId: p.id, userId: args.userId, now }));
     p = await load(db, args.accountId, args.publicationId);
   }
-  const { byMeasure, targets } = targetsOf(p);
+  const { byMeasure, targets } = targetsOf(p, soleMeasure(p, args.recreate));
   if (targets.some((t) => t.id === null) || (byMeasure && targets.some((t) => !info.measures.some((m) => m.key === t.key)))) {
     throw new CreateError('Las medidas cambiaron mientras tanto. Recargá la página.');
   }

@@ -1,3 +1,4 @@
+import { variantKey } from '@/domain/media';
 import { loadSavedCategories } from '@/lib/catalog-categories';
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { getChannelAdapter, type ChannelAdapter } from '@/channels';
@@ -11,7 +12,15 @@ import { getChannelAdapter, type ChannelAdapter } from '@/channels';
 
 type Db = PrismaClient | Prisma.TransactionClient;
 
-export type ChannelCategoryGroup = { categoryId: string; name: string; externalIds: string[] };
+// measures: la medida de cada código, si el producto tiene medidas.
+export type ChannelCategoryGroup = { categoryId: string; name: string; externalIds: string[]; measures?: Record<string, string | null> };
+
+/** El nombre de la medida de una publicación, por su clave. Null si el producto no tiene medidas o no se sabe. */
+function measureLabelOf(variants: { sku: string | null; measure: string | null }[], key: string | null): string | null {
+  if (!key || variants.length < 2) return null;
+  const v = variants.find((x) => variantKey(x) === key);
+  return v ? (v.measure ?? v.sku) : null;
+}
 
 /** El nombre de la categoría: el de la app si la conoce, el que leyó del canal o su código. */
 export function categoryLabel(adapter: ChannelAdapter, id: string, details?: unknown): string {
@@ -40,14 +49,15 @@ export async function productChannelCategories(db: Db, args: { productId: string
       channelCopy: { ...LIVE, categoryId: { not: null } },
     },
     orderBy: { externalId: 'asc' },
-    select: { externalId: true, store: { select: { channel: { select: { kind: true, name: true } } } }, channelCopy: { select: { categoryId: true, details: true } } },
+    select: { externalId: true, variantKey: true, product: { select: { variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } }, store: { select: { channel: { select: { kind: true, name: true } } } }, channelCopy: { select: { categoryId: true, details: true } } },
   });
   const groups = new Map<string, ChannelCategoryGroup>();
   for (const r of rows) {
     const id = r.channelCopy!.categoryId!;
     const adapter = getChannelAdapter(r.store.channel.kind, r.store.channel.name);
-    const g = groups.get(id) ?? { categoryId: id, name: categoryLabel(adapter, id, r.channelCopy!.details), externalIds: [] };
+    const g = groups.get(id) ?? { categoryId: id, name: categoryLabel(adapter, id, r.channelCopy!.details), externalIds: [], measures: {} };
     g.externalIds.push(r.externalId!);
+    g.measures![r.externalId!] = measureLabelOf(r.product.variants, r.variantKey);
     groups.set(id, g);
   }
   return [...groups.values()].sort((a, b) => b.externalIds.length - a.externalIds.length);
@@ -122,8 +132,9 @@ export async function listCategoryClashes(db: Db, accountId: string): Promise<Ca
       externalId: true,
       productId: true,
       storeId: true,
-      product: { select: { name: true } },
+      product: { select: { name: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } },
       store: { select: { name: true, channel: { select: { kind: true, name: true } } } },
+      variantKey: true,
       channelCopy: { select: { categoryId: true, details: true } },
     },
     orderBy: { externalId: 'asc' },
@@ -141,6 +152,7 @@ export async function listCategoryClashes(db: Db, accountId: string): Promise<Ca
         categoryId: id,
         name: categoryLabel(adapter, id, list.find((r) => r.channelCopy!.categoryId === id)!.channelCopy!.details),
         externalIds: list.filter((r) => r.channelCopy!.categoryId === id).map((r) => r.externalId!),
+        measures: Object.fromEntries(list.filter((r) => r.channelCopy!.categoryId === id).map((r) => [r.externalId!, measureLabelOf(r.product.variants, r.variantKey)])),
       }))
       .sort((a, b) => b.externalIds.length - a.externalIds.length);
     out.push({ productId: first.productId, product: first.product.name, store: first.store.name, channelName: adapter.name, groups });
