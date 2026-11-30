@@ -550,8 +550,8 @@ describe.skipIf(!url)('herramientas de escritura', () => {
       categoria: 'Kits de Embrague (MLA373460)',
       categoria_elegida: 'por el tipo de producto',
       de_la_ficha: [
-        { nombre: 'Marca', valor: 'Marca Uno' },
-        { nombre: 'Número de pieza', valor: 'P-100' },
+        expect.objectContaining({ campo: 'BRAND', nombre: 'Marca', valor: 'Marca Uno' }),
+        expect.objectContaining({ campo: 'PART_NUMBER', nombre: 'Número de pieza', valor: 'P-100' }),
       ],
     });
     expect(before.data.datos_de_catalogo.campos).toContainEqual({

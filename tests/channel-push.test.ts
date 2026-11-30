@@ -216,6 +216,8 @@ describe.skipIf(!url)('subir al canal en la base', () => {
           for (const a of body.attributes as Attribute[]) {
             // Inventado: un origen que el canal acepta y deja como estaba.
             if (a.id === 'ORIGIN' && a.value_name === 'Corea') continue;
+            // Inventado: un origen que el canal no deja borrar; acepta el pedido y lo deja.
+            if (a.id === 'ORIGIN' && a.value_name === null && (it.attributes ?? []).some((x) => x.id === 'ORIGIN' && x.value_name === 'Fijo')) continue;
             // Inventado: un dato que la categoría no deja vaciar; el canal acepta el pedido y lo deja.
             if (a.id === 'CLUTCH_TYPE' && a.value_name === null) continue;
             const list = (it.attributes ??= []);
@@ -866,6 +868,41 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     const again = await pushDrafts(db, { accountId, publicationId: p.id, fields: ['attributes'], userId: null });
     expect(again.rejected).toEqual([{ field: 'attributes', message: 'Mercado Libre no tomó origen «Corea»: sigue «India».' }]);
     expect((await listToPush(accountId, db)).find((r) => r.id === p.id)?.ficha.map((f) => f.to)).toEqual(['Corea']);
+  });
+
+  it('el origen vacío en la ficha se borra en el canal; se ve como distinto antes de subir, y si el canal no lo borra lo dice', async () => {
+    items.MLA1.attributes!.push({ id: 'ORIGIN', name: 'Origen', value_name: 'Argentina' });
+    const p = await pub('MLA1');
+    await readOne(db, { accountId, publicationId: p.id });
+    // La ficha sin origen y sin marca: el origen se borra allá, la marca no se toca.
+    await db.product.update({ where: { id: productId }, data: { origin: null, brand: null } });
+    const row = (await listToPush(accountId, db)).find((r) => r.id === p.id)!;
+    expect(row.draft).toEqual(['attributes']);
+    expect(row.ficha.map((f) => [f.label, f.from, f.to])).toEqual([['Origen', 'Argentina', null]]);
+    // En get_publication se ve que falta subir.
+    const { loadCatalogData } = await import('@/lib/catalog-data');
+    const { catalogForClaude } = await import('@/lib/mcp/catalog');
+    await saveCatalogData(db, { publicationId: p.id, category: 'MLA373460', values: {} });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- lo que devuelve cambia según lo leído
+    const view = async (): Promise<any> => catalogForClaude(await loadCatalogData(db, p.id));
+    const seen = await view();
+    expect(seen.campos_distintos_del_canal).toContain('ORIGIN');
+    expect(seen.de_la_ficha.find((f: { campo: string }) => f.campo === 'ORIGIN')).toMatchObject({ valor: null, valor_en_el_canal: 'Argentina', distinto_del_canal: true, al_subir: 'push_catalog_data lo borra en el canal, porque la ficha lo tiene vacío' });
+
+    writes.length = 0;
+    const result = await pushDrafts(db, { accountId, publicationId: p.id, fields: ['attributes'], userId: null });
+    expect(result).toMatchObject({ sent: ['attributes'], rejected: [], confirmed: true });
+    expect(writes.map((w) => w.body)).toEqual([{ attributes: [{ id: 'ORIGIN', value_id: null, value_name: null }] }]);
+    expect(items.MLA1.attributes!.find((a) => a.id === 'ORIGIN')?.value_name ?? null).toBeNull();
+    expect((await listToPush(accountId, db)).some((r) => r.id === p.id)).toBe(false);
+    expect((await view()).campos_distintos_del_canal).not.toContain('ORIGIN');
+
+    // El canal acepta el pedido y deja el origen: lo dice con el motivo.
+    items.MLA1.attributes!.find((a) => a.id === 'ORIGIN')!.value_name = 'Fijo';
+    items.MLA1.last_updated = '2026-11-30T10:00:00.000Z';
+    await readOne(db, { accountId, publicationId: p.id });
+    const again = await pushDrafts(db, { accountId, publicationId: p.id, fields: ['attributes'], userId: null });
+    expect(again.rejected).toEqual([{ field: 'attributes', message: 'Mercado Libre aceptó el pedido pero no borró origen: sigue «Fijo». La categoría no deja vaciarlo, o el dato viene del catálogo de Mercado Libre.' }]);
   });
 
   it('un título aprobado que no llegó al canal se avisa en las herramientas, en Por subir y en search_catalog, y deja de avisarse al subirlo', async () => {

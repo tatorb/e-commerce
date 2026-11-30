@@ -53,10 +53,22 @@ export function catalogForClaude(data: CatalogData | null) {
     ...(data.channelValues
       ? {
           leido_del_canal: data.channelReadAt ? data.channelReadAt.toISOString() : null,
-          campos_distintos_del_canal: data.fields.filter((f) => differsFromChannel(data.values[f.id], data.channelValues![f.id])).map((f) => f.id),
+          campos_distintos_del_canal: [...data.fichaDiffs.map((d) => d.id), ...data.fields.filter((f) => differsFromChannel(data.values[f.id], data.channelValues![f.id])).map((f) => f.id)],
         }
       : { leido_del_canal: null }),
-    de_la_ficha: data.fromProduct.map(({ field, value }) => ({ nombre: field.label, valor: value })),
+    // Marca, número de pieza y origen salen de la ficha. Si el canal tiene otro, o la ficha tiene el origen vacío y el canal no, falta subirlo.
+    de_la_ficha: [
+      ...data.fromProduct.map(({ field, value }) => ({ campo: field.id, nombre: field.label, valor: value, source: field.fromProduct })),
+      // Lo que la categoría no lista y el canal igual tiene distinto, como un origen para borrar.
+      ...data.fichaDiffs.filter((d) => !data.fromProduct.some((x) => x.field.id === d.id)).map((d) => ({ campo: d.id, nombre: d.label, valor: d.to, source: d.field })),
+    ].map(({ source, ...row }) => {
+      const diff = data.fichaDiffs.find((d) => d.id === row.campo);
+      return {
+        ...row,
+        ...(data.fichaInChannel && source ? { valor_en_el_canal: data.fichaInChannel[source] } : {}),
+        ...(diff ? { distinto_del_canal: true, al_subir: diff.to === null ? 'push_catalog_data lo borra en el canal, porque la ficha lo tiene vacío' : 'push_catalog_data manda el de la ficha' } : {}),
+      };
+    }),
     campos: data.fields.map((f) => ({
       campo: f.id,
       nombre: f.label,

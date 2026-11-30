@@ -314,19 +314,28 @@ export function channelFichaOf(details: unknown): FichaValues | null {
   return { brand: text(d.brand), partNumber: text(d.partNumber), origin: text(d.origin) };
 }
 
-export type FichaChange = { field: ProductSourceField; id: string; label: string; from: string | null; to: string };
+// to null: la ficha lo tiene vacío y el canal no, así que se borra en el canal.
+export type FichaChange = { field: ProductSourceField; id: string; label: string; from: string | null; to: string | null };
+
+// Lo de la ficha que, vacío en la ficha, se borra en el canal. La marca y el número de pieza no: el canal los pide.
+const FICHA_REMOVABLE: ProductSourceField[] = ['origin'];
 
 /**
  * Lo de la ficha que el canal tiene distinto: marca, número de pieza y origen.
- * Solo lo que la ficha tiene cargado; sin la lectura del canal, nada.
+ * La marca y el número de pieza, solo si la ficha los tiene cargados. El origen
+ * vacío en la ficha se borra en el canal. Sin la lectura del canal, nada.
  */
 export function fichaChanges(product: Partial<Record<ProductSourceField, string | null>>, channel: FichaValues | null, ids: Record<ProductSourceField, string> | undefined): FichaChange[] {
   if (!channel || !ids) return [];
   const out: FichaChange[] = [];
   for (const field of FICHA_FIELDS) {
     const to = product[field]?.trim();
-    if (!to) continue;
     const from = channel[field];
+    if (!to) {
+      // El origen vacío en la ficha: si el canal tiene uno, se borra allá.
+      if (from && FICHA_REMOVABLE.includes(field)) out.push({ field, id: ids[field], label: PRODUCT_FIELD_LABEL[field], from, to: null });
+      continue;
+    }
     if (from && normalizeText(from) === normalizeText(to)) continue;
     out.push({ field, id: ids[field], label: PRODUCT_FIELD_LABEL[field], from, to });
   }

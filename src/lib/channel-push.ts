@@ -448,7 +448,8 @@ export async function pushDrafts(
       if (field === 'attributes') {
         const plan = !ownAttributes ? { updates: [], sent: [], removed: [], problems: [] } : planAttributes(app, channel, copy, adapter);
         problems = plan.problems;
-        const updates = [...plan.updates, ...ficha.map((f) => ({ id: f.id, value: f.to, multiple: false }))];
+        // Lo que la ficha tiene vacío se borra en el canal.
+        const updates = [...plan.updates, ...ficha.map((f) => (f.to === null ? { id: f.id, value: '', multiple: false, remove: true } : { id: f.id, value: f.to, multiple: false }))];
         if (updates.length === 0) {
           await reject(field, problems.join(' ') || 'No hay datos de catálogo para subir.');
           continue;
@@ -609,7 +610,15 @@ export async function pushDrafts(
         const after = await db.channelCopy.findUnique({ where: { publicationId: p.id }, select: { details: true } });
         result.ficha.notTaken = fichaChanges(p.product, channelFichaOf(after?.details), adapter.catalog?.productFieldIds);
         if (result.ficha.notTaken.length > 0) {
-          const message = `${channelName} no tomó ${names(result.ficha.notTaken.map((f) => `${f.label.toLowerCase()} «${f.to}»`))}: sigue ${names(result.ficha.notTaken.map((f) => `«${f.from ?? 'vacío'}»`))}.`;
+          const changed = result.ficha.notTaken.filter((f) => f.to !== null);
+          const kept = result.ficha.notTaken.filter((f) => f.to === null);
+          const message = [
+            changed.length > 0 ? `${channelName} no tomó ${names(changed.map((f) => `${f.label.toLowerCase()} «${f.to}»`))}: sigue ${names(changed.map((f) => `«${f.from ?? 'vacío'}»`))}.` : null,
+            // Aceptó el pedido de borrarlo y lo dejó igual: pasa con los datos que la categoría no deja vaciar.
+            kept.length > 0 ? `${channelName} aceptó el pedido pero no borró ${names(kept.map((f) => `${f.label.toLowerCase()}`))}: sigue ${names(kept.map((f) => `«${f.from}»`))}. La categoría no deja vaciarlo, o el dato viene del catálogo de ${channelName}.` : null,
+          ]
+            .filter(Boolean)
+            .join(' ');
           result.rejected.push({ field: 'attributes', message });
           await db.channelSyncChange.create({
             data: { publicationId: p.id, field: 'attributes', kind: 'REJECTED', before: asJson(result.ficha.notTaken.map((f) => f.from)), after: asJson(result.ficha.notTaken.map((f) => f.to)), message, userId: args.userId },

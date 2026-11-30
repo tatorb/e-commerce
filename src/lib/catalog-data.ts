@@ -13,6 +13,10 @@ import {
   readCatalogValues,
   resolveCatalog,
   type CatalogField,
+  channelFichaOf,
+  fichaChanges,
+  type FichaChange,
+  type FichaValues,
 } from '@/domain/catalog-data';
 import { parseNameValueList } from '@/domain/name-value';
 import { familyMemberIds, lockFamily } from '@/domain/family-members';
@@ -56,6 +60,9 @@ async function load(db: Db, publicationId: string) {
 const ref = (c: CategoryRef | null): CategoryRef | null => (c ? { id: c.id, name: c.name } : null);
 
 export type CatalogData = {
+  // Lo de la ficha (marca, número de pieza, origen) que el canal tiene distinto, y lo que tiene el canal.
+  fichaDiffs: FichaChange[];
+  fichaInChannel: FichaValues | null;
   // Los valores de los mismos campos como se leyeron del canal la última vez, y cuándo. Null: todavía no se leyó.
   channelValues: Record<string, string> | null;
   channelReadAt: Date | null;
@@ -142,6 +149,9 @@ export async function loadCatalogData(db: Db, publicationId: string): Promise<Ca
       .map((field) => ({ field, value: pub.product[field.fromProduct!]?.trim() || null })),
     values,
     channelValues,
+    // Marca, número de pieza y origen: lo que el canal tiene distinto de la ficha.
+    fichaDiffs: fichaChanges(pub.product, copy ? channelFichaOf(copy.details) : null, catalog.productFieldIds),
+    fichaInChannel: copy ? channelFichaOf(copy.details) : null,
     channelReadAt: copy?.readAt ?? null,
     fromStore,
     fromSpecs: proposeFromSpecs(fields, values, parseNameValueList(pub.product.specs)),

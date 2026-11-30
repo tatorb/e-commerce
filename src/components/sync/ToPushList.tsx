@@ -173,7 +173,7 @@ export function ToPushList({ accountSlug, rows }: { accountSlug: string; rows: T
                 </div>
                 {row.ficha.length > 0 ? (
                   <p className="text-xs text-muted-foreground">
-                    De la ficha: {row.ficha.map((f) => `${f.label} ${f.from ? `«${f.from}»` : 'vacío'} → «${f.to}»`).join(', ')}
+                    De la ficha: {row.ficha.map((f) => `${f.label} ${f.from ? `«${f.from}»` : 'vacío'} → ${f.to === null ? 'se borra, la ficha lo tiene vacío' : `«${f.to}»`}`).join(', ')}
                   </p>
                 ) : null}
                 {row.campaigns

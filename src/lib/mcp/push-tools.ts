@@ -190,7 +190,7 @@ function pushFieldTool(field: Field) {
             confirmado_en_el_canal: r.confirmed,
             ...(r.ficha
               ? {
-                  de_la_ficha: r.ficha.sent.map((f) => ({ dato: f.label, en_el_canal_antes: f.from, se_mando: f.to, lo_tomo: r.confirmed ? !r.ficha!.notTaken.some((n) => n.field === f.field) : 'sin confirmar' })),
+                  de_la_ficha: r.ficha.sent.map((f) => ({ dato: f.label, en_el_canal_antes: f.from, se_mando: f.to ?? 'borrarlo, porque la ficha lo tiene vacío', lo_tomo: r.confirmed ? !r.ficha!.notTaken.some((n) => n.field === f.field) : 'sin confirmar' })),
                 }
               : {}),
             ...(field === 'photos' && sent ? { _id: id } : {}),
