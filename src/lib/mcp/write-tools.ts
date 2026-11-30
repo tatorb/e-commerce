@@ -1,3 +1,4 @@
+import { CatalogError } from '@/domain/catalog-data';
 import { z } from 'zod';
 import { noteTitleNotPushed } from '@/lib/title-push-state';
 import { logActivity } from '@/lib/activity';
@@ -991,6 +992,57 @@ const saveCatalogTool = defineTool({
   },
 });
 
+const saveCatalogBulkTool = defineTool({
+  name: 'save_catalog_values',
+  section: ['pipeline', 'publicaciones'],
+  title: 'Guardar datos de catálogo en varias publicaciones',
+  description:
+    'Carga los mismos datos de catálogo en varias publicaciones de una sola vez: en una lista de publicaciones, o en todas las publicaciones de un producto con sus opciones de venta. Por ejemplo, la marca de la correa en todas las formas de cobro de un kit. Es save_catalog_data para muchas: los mismos campos y las mismas reglas, y se guarda en cada publicación pedida, sin pasar a las demás de su familia. La respuesta es corta: por publicación, si quedó o por qué no. Lo que no se manda queda como está; null lo borra en la app y lo deja para borrar en el canal. No sube nada: después, push_catalog_data. Para ver el formulario de una categoría, get_publication. Usá solo datos de la ficha, del fabricante o que te dio la persona, nunca supuestos.',
+  input: z.object({
+    cuenta: accountArg,
+    publicaciones: z.array(z.string().min(1)).min(1).max(100).optional().describe('Las publicaciones: su id en la app, su código en el canal o su link, hasta 100.'),
+    producto: z.string().min(1).max(200).optional().describe('En lugar de la lista: un producto, por su id, su número de pieza, un SKU o el código de una de sus publicaciones. Van todas sus publicaciones que no están eliminadas, con sus opciones de venta.'),
+    valores: z
+      .record(z.string(), z.union([z.string(), z.array(z.string()), z.null()]))
+      .describe('Por campo, con su código (por ejemplo TIMING_BELTS_BRAND) o su nombre: el valor, el mismo para todas.'),
+  }),
+  readOnly: false,
+  destructive: true,
+  async run(ctx, args) {
+    const account = await resolveAccount(ctx, args.cuenta);
+    if (Object.keys(args.valores).length === 0) throw new McpToolError('Mandá al menos un valor.');
+    if (!args.publicaciones && !args.producto) throw new McpToolError('Decí en cuáles: con publicaciones o con producto.');
+    const out: { publicacion: string; resultado: 'guardado' | 'no_se_pudo'; motivo?: string }[] = [];
+    const targets: { id: string; code: string }[] = [];
+    if (args.producto) {
+      const product = await ctx.db.$transaction((tx) => findProduct(tx, account.id, args.producto!));
+      const pubs = await ctx.db.publication.findMany({ where: { productId: product.id, channelStatus: { not: 'DELETED' } }, orderBy: { createdAt: 'asc' }, select: { id: true, externalId: true } });
+      for (const p of pubs) targets.push({ id: p.id, code: p.externalId ?? p.id });
+    }
+    for (const ref of args.publicaciones ?? []) {
+      try {
+        const id = await resolvePublication(ctx, account.id, ref);
+        if (!targets.some((t) => t.id === id)) targets.push({ id, code: ref });
+      } catch (e) {
+        if (!(e instanceof McpToolError)) throw e;
+        out.push({ publicacion: ref, resultado: 'no_se_pudo', motivo: e.message });
+      }
+    }
+    for (const t of targets) {
+      try {
+        // Solo en esta: la lista dice exactamente cuáles.
+        await saveCatalogData(ctx.db, { publicationId: t.id, values: args.valores, onlyThis: true });
+        out.push({ publicacion: t.code, resultado: 'guardado' });
+      } catch (e) {
+        if (!(e instanceof CatalogError)) throw e;
+        out.push({ publicacion: t.code, resultado: 'no_se_pudo', motivo: e.message });
+      }
+    }
+    const saved = out.filter((x) => x.resultado === 'guardado').length;
+    return { guardadas: saved, no_se_pudo: out.length - saved, publicaciones: out, ...(saved > 0 ? { como_sigue: 'Quedaron en Por subir: push_catalog_data las manda al canal, con la confirmación de la persona.' } : {}) };
+  },
+});
+
 // ───────────────────────────── Ficha técnica y contenido del kit ─────────────────────────────
 
 async function sheetResult(ctx: McpContext, account: AccountRef, productId: string, publicationId: string) {
@@ -1511,6 +1563,7 @@ const updateTitleRulesTool = defineTool({
 });
 
 export const WRITE_TOOLS = [
+  saveCatalogBulkTool,
   addToPipelineTool,
   createPublicationTool,
   addFamilyMeasureTool,

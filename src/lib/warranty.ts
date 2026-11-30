@@ -1,6 +1,8 @@
+import { runInGroups } from '@/lib/pool';
+import { readOne } from '@/lib/channel-sync';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import { familyMemberIds } from '@/domain/family-members';
-import { parseWarranty, sameWarranty, WarrantyError, warrantyFromText, warrantyLabel, type Warranty } from '@/domain/warranty';
+import { parseWarranty, sameWarranty, WarrantyError, warrantyFromText, warrantyKey, warrantyLabel, type Warranty } from '@/domain/warranty';
 
 export { WarrantyError };
 
@@ -143,3 +145,43 @@ export async function warrantyOverview(db: Db, args: { accountId: string; public
 }
 
 export type WarrantyOverview = NonNullable<Awaited<ReturnType<typeof warrantyOverview>>>;
+
+/**
+ * La garantía propia que no coincide con la que tiene el canal, aunque la app
+ * crea que no hay nada por subir: pasa cuando el canal la cambió por su
+ * cuenta, por ejemplo entre las opciones de venta de un mismo producto. La
+ * garantía que se puso en la app manda: se vuelve a leer del canal y, si es
+ * distinta, queda por subir. Devuelve las que quedaron por subir.
+ */
+export async function markWarrantyMismatch(db: PrismaClient, args: { accountId: string; publicationIds: string[]; budgetMs: number }): Promise<string[]> {
+  const started = Date.now();
+  const rows = await db.publication.findMany({
+    where: { id: { in: args.publicationIds }, product: { accountId: args.accountId }, externalId: { not: null }, channelStatus: { not: 'DELETED' } },
+    select: { id: true, warranty: true },
+  });
+  const marked: string[] = [];
+  const own = rows.filter((r) => parseWarranty(r.warranty) !== null);
+  // De a varias a la vez: cada una es un pedido al canal.
+  const { done } = await runInGroups(
+    own.map((r) => r.id),
+    (id) => id,
+    async (id) => {
+      // La que puso la app, antes de leer: al leer, un cambio del canal la pisaría.
+      const mine = parseWarranty(own.find((r) => r.id === id)!.warranty);
+      // Leída de nuevo, para comparar con lo que el canal tiene de verdad.
+      await readOne(db, { accountId: args.accountId, publicationId: id }).catch(() => null);
+      const p = await db.publication.findUnique({ where: { id }, select: { warranty: true, channelCopy: { select: { warranty: true, fingerprints: true, agreed: true } } } });
+      if (!p?.channelCopy || mine === null || sameWarranty(mine, parseWarranty(p.channelCopy.warranty))) return false;
+      // La de la app sigue siendo la que se puso.
+      if (!sameWarranty(mine, parseWarranty(p.warranty))) await db.publication.update({ where: { id }, data: { warranty: mine } });
+      // Lo acordado pasa a ser lo que tiene el canal: así lo de la app queda como un cambio por subir.
+      const prints = (p.channelCopy.fingerprints ?? {}) as Record<string, unknown>;
+      const agreed = { ...((p.channelCopy.agreed ?? {}) as Record<string, unknown>), warranty: prints.warranty ?? warrantyKey(parseWarranty(p.channelCopy.warranty)) };
+      await db.channelCopy.update({ where: { publicationId: id }, data: { agreed: agreed as Prisma.InputJsonValue } });
+      return true;
+    },
+    { concurrency: 4, budgetMs: Math.max(0, args.budgetMs - (Date.now() - started)) },
+  );
+  for (const [id, yes] of done) if (yes) marked.push(id);
+  return marked;
+}

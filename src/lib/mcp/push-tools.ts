@@ -1,3 +1,4 @@
+import { markWarrantyMismatch } from '@/lib/warranty';
 import { z } from 'zod';
 import { ConnectError } from '@/channels/connect';
 import { logActivity } from '@/lib/activity';
@@ -18,6 +19,10 @@ import { McpToolError, accountArg, defineTool, findPublication, resolveAccount }
 // Cuántas publicaciones se suben a la vez: cada una hace varios pedidos al
 // canal (subir y volver a leer), y Mercado Libre pide esperar si llegan demasiados juntos.
 export const PUSH_CONCURRENCY = 4;
+// Lo mínimo que se sube en cada vuelta, aunque armar la lista haya llevado mucho.
+const MIN_PUSH_MS = 12_000;
+// Lo que se usa como mucho para volver a leer del canal las garantías pedidas.
+const REREAD_BUDGET_MS = 12_000;
 
 type Field = 'title' | 'description' | 'warranty' | 'photos' | 'attributes';
 
@@ -74,6 +79,7 @@ const TEXTS: Record<Field, { name: string; title: string; the: string; it: strin
     done: 'Subió la garantía',
     none: 'No hay garantías por subir en la cuenta.',
     from: 'set_warranty o la publicación',
+    more: 'La garantía puesta en la app manda: las publicaciones pedidas que figuran sin nada por subir se vuelven a leer del canal y, si allá hay otra garantía, se suben igual (distintas_en_el_canal dice cuántas).',
     show: 'qué garantía se va a mandar y a cuántas',
   },
 };
@@ -101,7 +107,7 @@ function pushFieldTool(field: Field) {
     run: async (ctx, args) => {
       const account = await resolveAccount(ctx, args.cuenta);
       const started = Date.now();
-      const pending = new Map((await listToPush(account.id, ctx.db)).map((r) => [r.id, r]));
+      let pending = new Map((await listToPush(account.id, ctx.db)).map((r) => [r.id, r]));
       // draft: cambió en la app; choose: cambió también en el canal y hay que elegir.
       const stateOf = (id: string) => {
         const row = pending.get(id);
@@ -135,6 +141,18 @@ function pushFieldTool(field: Field) {
           })
         ).map((p) => [p.id, p]),
       );
+
+      // La garantía puesta en la app manda. Las pedidas que figuran sin nada por subir se vuelven a leer
+      // del canal: si allá hay otra, quedan por subir. Pasa cuando el canal la cambia por su cuenta.
+      let releidas = 0;
+      if (field === 'warranty' && args.publicaciones) {
+        const check = ids.filter((id) => stateOf(id) !== 'draft' && pubs.get(id)?.externalId && parseWarranty(pubs.get(id)!.warranty) !== null);
+        if (check.length > 0) {
+          const marked = await markWarrantyMismatch(ctx.db, { accountId: account.id, publicationIds: check, budgetMs: REREAD_BUDGET_MS });
+          releidas = marked.length;
+          if (marked.length > 0) pending = new Map((await listToPush(account.id, ctx.db)).map((r) => [r.id, r]));
+        }
+      }
 
       // Primero lo que se saltea; lo que hay que subir va a la cola, en el orden pedido.
       const queue: string[] = [];
@@ -211,7 +229,8 @@ function pushFieldTool(field: Field) {
       // una misma familia de a una (comparten lo que se lee del canal).
       const { done, left } = await runInGroups(queue, (id) => pubs.get(id)!.familyId ?? id, pushOne, {
         concurrency: PUSH_CONCURRENCY,
-        budgetMs: PUSH_BUDGET_MS - (Date.now() - started),
+        // Armar la lista puede llevar su tiempo con muchas: igual queda un rato para subir, así cada vuelta avanza.
+        budgetMs: Math.max(MIN_PUSH_MS, PUSH_BUDGET_MS - (Date.now() - started)),
       });
       const subidas = queue.flatMap((id) => (done.has(id) ? [done.get(id)!] : []));
       const quedan = left.map((id) => pubs.get(id)!.externalId!);
@@ -231,6 +250,7 @@ function pushFieldTool(field: Field) {
       }
       return {
         subidas,
+        ...(releidas > 0 ? { distintas_en_el_canal: releidas, aviso_de_garantia: `Releídas del canal, ${releidas} tenían otra garantía que la de la app: quedaron por subir.` } : {}),
         ...(salteadas.length > 0 ? { salteadas } : {}),
         ...(quedan.length > 0 ? { quedan, aviso: 'No entraron todas en esta vuelta: volvé a llamar con la lista de quedan.' } : {}),
         ...(ids.length === 0 && salteadas.length === 0 ? { aviso: t.none } : {}),

@@ -833,6 +833,36 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     expect((await pub('MLA1')).channelCopy?.attributes).toContainEqual({ name: 'Tipo de embrague', value: 'Monodisco' });
   });
 
+  it('desde Claude: save_catalog_values carga el mismo dato en varias publicaciones, con una respuesta corta', async () => {
+    for (const code of ['MLA2', 'MLA3']) Object.assign(items[code], { category_id: 'MLA373460', attributes: [], last_updated: '2026-11-30T10:00:00.000Z' });
+    const [a, b, c] = [await pub('MLA1'), await pub('MLA2'), await pub('MLA3')];
+    for (const x of [b, c]) await readOne(db, { accountId, publicationId: x.id });
+    await db.user.create({ data: { id: 'u-varias', email: 'varias@ejemplo.com', name: 'Persona de prueba', isAdmin: true } });
+    const ctx: McpContext = { db, userId: 'u-varias', access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+    const { WRITE_TOOLS } = await import('@/lib/mcp/write-tools');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const run = async (name: string, args: Record<string, unknown>): Promise<any> => {
+      const t = WRITE_TOOLS.find((x) => x.name === name)!;
+      return t.run(ctx, t.input.parse({ cuenta: 'prueba', ...args }));
+    };
+    for (const x of [a, b, c]) await saveCatalogData(db, { publicationId: x.id, category: 'MLA373460', values: {}, onlyThis: true });
+    const clutch = async (code: string) => ((await pub(code)).attributes as { name: string; value: string }[]).find((x) => x.name === 'Tipo de embrague')?.value ?? null;
+
+    // A una lista: las dos pedidas, y una que no existe vuelve con su motivo.
+    const r = await run('save_catalog_values', { publicaciones: [a.id, b.id, 'MLA9999999999'], valores: { CLUTCH_TYPE: 'Bidisco' } });
+    expect(r).toMatchObject({ guardadas: 2, no_se_pudo: 1 });
+    expect(r.publicaciones.map((x: { resultado: string }) => x.resultado)).toEqual(['no_se_pudo', 'guardado', 'guardado']);
+    expect(Object.keys(r)).not.toContain('datos_de_catalogo');
+    expect([await clutch('MLA1'), await clutch('MLA2'), await clutch('MLA3')]).toEqual(['Bidisco', 'Bidisco', null]);
+    // A todas las de un producto, con sus opciones de venta.
+    const all = await run('save_catalog_values', { producto: productId, valores: { CLUTCH_TYPE: 'Monodisco' } });
+    expect(all.guardadas).toBe(3);
+    expect([await clutch('MLA1'), await clutch('MLA2'), await clutch('MLA3')]).toEqual(['Monodisco', 'Monodisco', 'Monodisco']);
+    // Un valor que no vale: por publicación, por qué no.
+    const bad = await run('save_catalog_values', { publicaciones: [a.id], valores: { CLUTCH_TYPE: 'Tridisco' } });
+    expect(bad).toMatchObject({ guardadas: 0, publicaciones: [{ resultado: 'no_se_pudo', motivo: expect.stringContaining('no es una opción') }] });
+  });
+
   it('lo único distinto es un dato que la app sacó: si el canal cambia otro, sigue para subir y no para elegir', async () => {
     const p = await pub('MLA1');
     await saveCatalogData(db, { publicationId: p.id, category: 'MLA373460', values: { INCLUDES_DISC: null } });
@@ -1917,6 +1947,38 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     expect(after.warranty).toBeNull();
     expect(after.channelCopy?.warranty).toEqual({ type: 'factory', amount: 6, unit: 'months' });
     expect((await state('MLA1')).draft).toEqual([]);
+  });
+
+  it('la garantía de la app manda: si el canal la cambió por su cuenta, push_warranties la vuelve a leer y la sube igual', async () => {
+    process.env.DATABASE_URL ??= url;
+    const { WARRANTY_TOOLS } = await import('@/lib/mcp/warranty-tools');
+    const { PUSH_TOOLS } = await import('@/lib/mcp/push-tools');
+    await db.user.create({ data: { id: 'u-garantia', name: 'Persona', email: 'garantia@example.com', isAdmin: true } });
+    const ctx: McpContext = { db, userId: 'u-garantia', access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const run = async (name: string, args: Record<string, unknown>): Promise<any> => {
+      const t = [...WARRANTY_TOOLS, ...PUSH_TOOLS].find((x) => x.name === name)!;
+      return t.run(ctx, t.input.parse({ cuenta: 'prueba', ...args }));
+    };
+    const p = await pub('MLA1');
+    // Sin garantía, puesta en la app y ya en el canal: no hay nada por subir.
+    await db.publication.update({ where: { id: p.id }, data: { warranty: { type: 'none', amount: null, unit: null } } });
+    await readOne(db, { accountId, publicationId: p.id });
+    expect((await state('MLA1')).draft).toEqual([]);
+    // El canal le pone otra por su cuenta, y la app todavía no lo leyó.
+    items.MLA1.saleTerms = [{ id: 'WARRANTY_TYPE', value_name: 'Garantía de fábrica' }, { id: 'WARRANTY_TIME', value_name: '15 días' }];
+    items.MLA1.last_updated = '2026-11-30T10:00:00.000Z';
+    writes.length = 0;
+    const pushed = await run('push_warranties', { publicaciones: [p.id] });
+    expect(pushed.distintas_en_el_canal).toBe(1);
+    expect(pushed.subidas).toEqual([expect.objectContaining({ publicacion: 'MLA1', garantia: 'Sin garantía', resultado: 'subida', confirmado_en_el_canal: true })]);
+    expect(writes.at(-1)!.body).toMatchObject({ sale_terms: expect.arrayContaining([{ id: 'WARRANTY_TYPE', value_name: 'Sin garantía' }]) });
+    // La de la app no se perdió, y el canal quedó igual.
+    const after = await pub('MLA1');
+    expect(after.warranty).toEqual({ type: 'none', amount: null, unit: null });
+    expect(after.channelCopy?.warranty).toEqual({ type: 'none', amount: null, unit: null });
+    // Otra vez: ya coincide, no sube nada.
+    expect((await run('push_warranties', { publicaciones: [p.id] })).salteadas).toEqual([{ publicacion: 'MLA1', motivo: 'No tiene la garantía por subir.' }]);
   });
 
   it('la garantía en una familia: se carga en todas sus medidas, y sin tiempo no se guarda', async () => {

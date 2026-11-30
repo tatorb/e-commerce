@@ -21,6 +21,9 @@ type Db = PrismaClient;
 
 // Cuántas medidas se revisan por pedido: cada una es una consulta al canal.
 const MEASURES_PER_RUN = 40;
+// Cuántas medidas se le piden al canal por tanda, y cuánto dura como mucho una vuelta.
+const CHUNK = 8;
+const RUN_BUDGET_MS = 25_000;
 
 export type ReconcileOptionView = {
   externalId: string;
@@ -66,6 +69,7 @@ export async function reconcile(
   const report: ReconcileReport = { checked: 0, measures: [], remaining: 0, unread: [] };
   let skip = args.from ?? 0;
   let budget = MEASURES_PER_RUN;
+  const started = Date.now();
 
   for (const store of stores) {
     const listings = getChannelListings(store.channel.kind);
@@ -76,89 +80,95 @@ export async function reconcile(
     // Las que ya se revisaron en pedidos anteriores.
     const pending = productIds.slice(Math.min(skip, productIds.length));
     skip = Math.max(0, skip - productIds.length);
-    const now = pending.slice(0, budget);
-    report.remaining += pending.length - now.length;
-    budget -= now.length;
-    if (now.length === 0) continue;
+    const allowed = pending.slice(0, budget);
+    // De a tandas chicas y dentro del tiempo: cada medida es un pedido al canal. Lo que no entra queda para la vuelta siguiente.
+    let taken = 0;
+    while (taken < allowed.length) {
+      if (report.checked > 0 && Date.now() - started > RUN_BUDGET_MS) break;
+      const now = allowed.slice(taken, taken + CHUNK);
+      taken += now.length;
 
-    const read = await withAccessToken(db, store.id, async (token, userId) => {
-      const options = await listings.listOptions!(token, userId, now);
-      const known = new Set(rows.map((r) => r.externalId));
-      const unknown = [...new Set([...options.values()].flat())].filter((id) => !known.has(id));
-      const found: ChannelListing[] = [];
-      for (let i = 0; i < unknown.length; i += LISTINGS_BATCH) {
-        found.push(...(await listings.readListings(token, userId, unknown.slice(i, i + LISTINGS_BATCH))).listings);
-      }
-      return { options, found: new Map(found.map((l) => [l.externalId, l])) };
-    });
-
-    for (const productId of now) {
-      report.checked++;
-      const inApp = rows.filter((r) => r.channelProductId === productId);
-      const codes = read.options.get(productId);
-      if (!codes) {
-        report.unread.push(productId);
-        continue;
-      }
-      const mainId = inApp.find((r) => !r.mainOptionId)?.id ?? inApp[0]?.id ?? null;
-      const fresh = codes.filter((c) => !inApp.some((r) => r.externalId === c)).flatMap((c) => read.found.get(c) ?? []);
-      const options: ReconcileOption[] = [
-        ...inApp.map((r) => ({
-          id: r.id,
-          externalId: r.externalId,
-          status: r.status,
-          statusReason: r.statusReason,
-          plan: r.plan,
-          price: r.price,
-          main: r.id === mainId,
-          needsFix: r.needsFix,
-          blocked: r.blocked,
-        })),
-        ...fresh.map((l) => ({
-          id: null,
-          externalId: l.externalId,
-          status: l.status,
-          statusReason: l.statusReason ?? null,
-          plan: l.installments,
-          price: l.price,
-          main: false,
-          needsFix: l.statusNeedsFix ?? false,
-          blocked: l.statusBlocked ?? false,
-        })),
-      ];
-      const findings = reconcileMeasure(options).map((f) => {
-        if (f.kind !== 'no_replacement') return f;
-        // Finalizada a propósito, por ejemplo porque la familia se recreó: si el producto vende esa
-        // misma medida en otra publicación activa, no hay nada que volver a publicar.
-        const main = inApp.find((r) => r.externalId === f.codes[0]);
-        const elsewhere = main
-          ? rows.filter((r) => r.productId === main.productId && r.variantKey === main.variantKey && r.channelProductId !== productId && ['ACTIVE', 'PAUSED'].includes(r.status) && !r.blocked)
-          : [];
-        if (elsewhere.length === 0) return f;
-        const codes = elsewhere.slice(0, 3).map((r) => r.externalId).join(', ');
-        return { ...f, kind: 'replaced' as const, text: `La principal ${f.codes[0]} está finalizada, y el producto sigue vendiendo esta medida en ${codes}: no hace falta volver a publicarla ni crear una tarea.` };
+      const read = await withAccessToken(db, store.id, async (token, userId) => {
+        const options = await listings.listOptions!(token, userId, now);
+        const known = new Set(rows.map((r) => r.externalId));
+        const unknown = [...new Set([...options.values()].flat())].filter((id) => !known.has(id));
+        const found: ChannelListing[] = [];
+        for (let i = 0; i < unknown.length; i += LISTINGS_BATCH) {
+          found.push(...(await listings.readListings(token, userId, unknown.slice(i, i + LISTINGS_BATCH))).listings);
+        }
+        return { options, found: new Map(found.map((l) => [l.externalId, l])) };
       });
-      if (findings.length === 0) continue;
-      const first = inApp[0];
-      const entry: MeasureReport = {
-        channelProductId: productId,
-        product: first?.productName ?? '',
-        measure: first?.measure ?? null,
-        options: options.map((o) => ({
-          externalId: o.externalId,
-          status: o.status,
-          statusReason: o.statusReason,
-          plan: optionPlan(o.plan),
-          price: o.price,
-          main: o.main,
-          inApp: o.id !== null,
-        })),
-        findings,
-      };
-      if (args.apply && first) await applyFindings(db, { accountId: args.accountId, userId: args.userId, channelName: getChannelAdapter(store.channel.kind, store.channel.name).name, mainId, inApp, fresh, entry });
-      report.measures.push(entry);
+
+      for (const productId of now) {
+        report.checked++;
+        const inApp = rows.filter((r) => r.channelProductId === productId);
+        const codes = read.options.get(productId);
+        if (!codes) {
+          report.unread.push(productId);
+          continue;
+        }
+        const mainId = inApp.find((r) => !r.mainOptionId)?.id ?? inApp[0]?.id ?? null;
+        const fresh = codes.filter((c) => !inApp.some((r) => r.externalId === c)).flatMap((c) => read.found.get(c) ?? []);
+        const options: ReconcileOption[] = [
+          ...inApp.map((r) => ({
+            id: r.id,
+            externalId: r.externalId,
+            status: r.status,
+            statusReason: r.statusReason,
+            plan: r.plan,
+            price: r.price,
+            main: r.id === mainId,
+            needsFix: r.needsFix,
+            blocked: r.blocked,
+          })),
+          ...fresh.map((l) => ({
+            id: null,
+            externalId: l.externalId,
+            status: l.status,
+            statusReason: l.statusReason ?? null,
+            plan: l.installments,
+            price: l.price,
+            main: false,
+            needsFix: l.statusNeedsFix ?? false,
+            blocked: l.statusBlocked ?? false,
+          })),
+        ];
+        const findings = reconcileMeasure(options).map((f) => {
+          if (f.kind !== 'no_replacement') return f;
+          // Finalizada a propósito, por ejemplo porque la familia se recreó: si el producto vende esa
+          // misma medida en otra publicación activa, no hay nada que volver a publicar.
+          const main = inApp.find((r) => r.externalId === f.codes[0]);
+          const elsewhere = main
+            ? rows.filter((r) => r.productId === main.productId && r.variantKey === main.variantKey && r.channelProductId !== productId && ['ACTIVE', 'PAUSED'].includes(r.status) && !r.blocked)
+            : [];
+          if (elsewhere.length === 0) return f;
+          const codes = elsewhere.slice(0, 3).map((r) => r.externalId).join(', ');
+          return { ...f, kind: 'replaced' as const, text: `La principal ${f.codes[0]} está finalizada, y el producto sigue vendiendo esta medida en ${codes}: no hace falta volver a publicarla ni crear una tarea.` };
+        });
+        if (findings.length === 0) continue;
+        const first = inApp[0];
+        const entry: MeasureReport = {
+          channelProductId: productId,
+          product: first?.productName ?? '',
+          measure: first?.measure ?? null,
+          options: options.map((o) => ({
+            externalId: o.externalId,
+            status: o.status,
+            statusReason: o.statusReason,
+            plan: optionPlan(o.plan),
+            price: o.price,
+            main: o.main,
+            inApp: o.id !== null,
+          })),
+          findings,
+        };
+        if (args.apply && first) await applyFindings(db, { accountId: args.accountId, userId: args.userId, channelName: getChannelAdapter(store.channel.kind, store.channel.name).name, mainId, inApp, fresh, entry });
+        report.measures.push(entry);
+      }
     }
-    if (args.apply) await assignSaleOptions(db, store.id);
+    report.remaining += pending.length - taken;
+    budget -= taken;
+    if (args.apply && taken > 0) await assignSaleOptions(db, store.id);
   }
   return report;
 }
