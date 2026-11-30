@@ -60,7 +60,15 @@ export async function productChannelCategories(db: Db, args: { productId: string
     g.measures![r.externalId!] = measureLabelOf(r.product.variants, r.variantKey);
     groups.set(id, g);
   }
-  return [...groups.values()].sort((a, b) => b.externalIds.length - a.externalIds.length);
+  return [...groups.values()].map(withoutEmptyMeasures).sort((a, b) => b.externalIds.length - a.externalIds.length);
+}
+
+/** Sin las medidas si el producto no tiene: no hay nada que decir de cada código. */
+function withoutEmptyMeasures(g: ChannelCategoryGroup): ChannelCategoryGroup {
+  if (g.measures && Object.values(g.measures).some(Boolean)) return g;
+  const { measures: _none, ...rest } = g;
+  void _none;
+  return rest;
 }
 
 /** El aviso cuando el producto tiene opciones activas en categorías distintas. */
@@ -154,6 +162,7 @@ export async function listCategoryClashes(db: Db, accountId: string): Promise<Ca
         externalIds: list.filter((r) => r.channelCopy!.categoryId === id).map((r) => r.externalId!),
         measures: Object.fromEntries(list.filter((r) => r.channelCopy!.categoryId === id).map((r) => [r.externalId!, measureLabelOf(r.product.variants, r.variantKey)])),
       }))
+      .map(withoutEmptyMeasures)
       .sort((a, b) => b.externalIds.length - a.externalIds.length);
     out.push({ productId: first.productId, product: first.product.name, store: first.store.name, channelName: adapter.name, groups });
   }
