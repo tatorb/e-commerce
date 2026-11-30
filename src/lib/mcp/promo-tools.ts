@@ -25,6 +25,8 @@ import { McpToolError, accountArg, defineTool, findPublication, resolveAccount, 
 // confirmación de la persona.
 
 const BUDGET_MS = 40_000;
+// Cambiar el modo de un producto lleva varios segundos: se corta antes para que la respuesta llegue.
+const MODE_BUDGET_MS = 25_000;
 const CONFIRM = 'Antes, mostrale a la persona exactamente qué vas a hacer y esperá que confirme.';
 
 const LIFECYCLE_IN = { nueva: 'NEW', en_crecimiento: 'GROWING', madurada: 'MATURE', a_liquidar: 'CLEARANCE' } as const;
@@ -364,7 +366,7 @@ const setModeTool = defineTool({
   name: 'set_promotion_mode',
   section: ['promociones', 'subir'],
   title: 'Pasar un producto a Manual o a Automático',
-  description: `Cambia quién arma el almanaque de promociones de unos productos. En los dos modos lo ejecuta la app, sola, en cada fecha. manual (así nacen todos): el almanaque lo arma una persona; nace con las promociones en las que el producto ya está inscripto en el canal y con su descuento propio como una franja sin fin; las etiquetas no se usan. automatico: la regla le pone las etiquetas en ese momento (se pueden cambiar con set_promotion_tags, y al cambiarlas el almanaque se rehace) y las reglas arman el almanaque; el almanaque no se toca a mano. Al pasar a automatico, las franjas armadas a mano que no empezaron se reemplazan por las de las reglas; de lo que ya está prendido o anotado en el canal y las reglas no incluirían hay que preguntarle a la persona: con solo_mostrar devuelve esa lista (hay_que_decidir) sin cambiar nada; después, en sacar_del_canal van las franjas que se sacan ahora, y las demás siguen hasta que terminen. Al pasar a manual, las franjas de las reglas quedan para editarlas; con borrar_lo_planeado se borran las que no empezaron. Nunca saca nada del canal por su cuenta. ${CONFIRM}`,
+  description: `Cambia quién arma el almanaque de promociones de unos productos. En los dos modos lo ejecuta la app, sola, en cada fecha. manual (así nacen todos): el almanaque lo arma una persona; nace con las promociones en las que el producto ya está inscripto en el canal y con su descuento propio como una franja sin fin; las etiquetas no se usan. automatico: la regla le pone las etiquetas en ese momento (se pueden cambiar con set_promotion_tags, y al cambiarlas el almanaque se rehace) y las reglas arman el almanaque; el almanaque no se toca a mano. Al pasar a automatico, las franjas armadas a mano que no empezaron se reemplazan por las de las reglas; de lo que ya está prendido o anotado en el canal y las reglas no incluirían hay que preguntarle a la persona: con solo_mostrar devuelve esa lista (hay_que_decidir) sin cambiar nada; después, en sacar_del_canal van las franjas que se sacan ahora, y las demás siguen hasta que terminen. Al pasar a manual, las franjas de las reglas quedan para editarlas; con borrar_lo_planeado se borran las que no empezaron. Nunca saca nada del canal por su cuenta. Trabaja por tandas, también con solo_mostrar: saltea los productos que ya están en el modo pedido y, si no entran todos, devuelve falta: true y productos_que_quedan, con una publicación de cada uno para retomar; volver a llamar con el mismo pedido sigue con los que faltan. ${CONFIRM}`,
   input: z.object({
     cuenta: accountArg,
     ...productsArg,
@@ -383,23 +385,59 @@ const setModeTool = defineTool({
       if (args.sacar_del_canal?.length && productIds.length > 1) throw new McpToolError('Para sacar franjas del canal al cambiar de modo, hacelo de a un producto.');
       const mode = args.modo === 'automatico' ? 'AUTO' : 'MANUAL';
       const names = new Map((await ctx.db.product.findMany({ where: { id: { in: productIds } }, select: { id: true, name: true } })).map((p) => [p.id, p.name]));
+      // Los que ya están en el modo pedido se saltean: así cada vuelta sigue con los que faltan.
+      // Todos nacen en Manual. Si además se pide sacar o borrar franjas, se procesan igual.
+      const current = new Map((await ctx.db.productPromotion.findMany({ where: { productId: { in: productIds } }, select: { productId: true, mode: true } })).map((r) => [r.productId, r.mode]));
+      const force = Boolean(args.sacar_del_canal?.length || args.borrar_lo_planeado);
+      const pending = productIds.filter((id) => force || (current.get(id) ?? 'MANUAL') !== mode);
+      const already = productIds.length - pending.length;
+      /** Lo que falta, con una publicación de cada producto para retomar pasándolas en publicaciones. */
+      const leftOut = async (left: string[]) => {
+        if (left.length === 0) return {};
+        const pubs = await ctx.db.publication.findMany({ where: { productId: { in: left } }, orderBy: [{ mainOptionId: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }], select: { id: true, productId: true, externalId: true } });
+        const refOf = (productId: string) => {
+          const own = pubs.filter((x) => x.productId === productId);
+          const one = own.find((x) => x.externalId) ?? own[0];
+          return one ? (one.externalId ?? one.id) : null;
+        };
+        return {
+          falta: true,
+          quedan: left.length,
+          productos_que_quedan: left.slice(0, 100).flatMap((id) => (refOf(id) ? [{ producto: names.get(id), publicacion: refOf(id) }] : [])),
+          aviso: 'No entraron todos en esta vuelta. Volvé a llamar con el mismo pedido, o con publicaciones: las de productos_que_quedan.',
+        };
+      };
+      const started = Date.now();
       if (args.solo_mostrar) {
         const out = [];
-        for (const productId of productIds.slice(0, 30)) {
+        const left: string[] = [];
+        for (const productId of pending) {
+          // Por tandas, dentro del tiempo: mirar cada producto lleva unos segundos.
+          if (Date.now() - started > MODE_BUDGET_MS) {
+            left.push(productId);
+            continue;
+          }
           const conflicts = mode === 'AUTO' ? await modeConflicts(ctx.db, { accountId: account.id, productId }) : [];
           out.push({
             producto: names.get(productId),
             hay_que_decidir: conflicts.map((c) => ({ franja: c.slotId, oferta: c.name, hasta: c.finish ? when(c.finish, account) : 'sin fin', publicaciones: c.publications.map((x) => x.externalId) })),
           });
         }
-        return { vista_previa: true, modo: args.modo, productos: out, como_sigue: 'Mostrale a la persona lo que hay que decidir. Lo que no vaya en sacar_del_canal sigue en el canal hasta que termine.' };
+        return {
+          vista_previa: true,
+          modo: args.modo,
+          productos_pedidos: productIds.length,
+          ya_estaban_en_ese_modo: already,
+          productos: out,
+          ...(await leftOut(left)),
+          como_sigue: 'Mostrale a la persona lo que hay que decidir. Lo que no vaya en sacar_del_canal sigue en el canal hasta que termine.',
+        };
       }
-      const started = Date.now();
       const done = [];
-      let left = 0;
-      for (const productId of productIds) {
-        if (Date.now() - started > BUDGET_MS) {
-          left++;
+      const left: string[] = [];
+      for (const productId of pending) {
+        if (Date.now() - started > MODE_BUDGET_MS) {
+          left.push(productId);
           continue;
         }
         const r = await setMode(ctx.db, { accountId: account.id, productId, mode, takeOut: args.sacar_del_canal, clear: args.borrar_lo_planeado, userId: ctx.userId });
@@ -410,7 +448,7 @@ const setModeTool = defineTool({
           ...(r.takenOut.length > 0 ? { sacadas_del_canal: r.takenOut.map(actionOut) } : {}),
         });
       }
-      return { modo: args.modo, productos: done, ...(left > 0 ? { quedan: left, aviso: 'No entraron todos en esta vuelta: volvé a llamar con el mismo pedido.' } : {}) };
+      return { modo: args.modo, productos_pedidos: productIds.length, ya_estaban_en_ese_modo: already, productos: done, ...(await leftOut(left)) };
     }),
 });
 

@@ -516,4 +516,56 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     // No se mide dos veces.
     expect((await measureDue(db, { accountId, budgetMs: 60_000, now: day(10) })).measured).toEqual([]);
   });
+
+  it('desde Claude: set_promotion_mode trabaja por tandas, saltea los que ya están en el modo y dice cuáles quedan', async () => {
+    const { PROMO_TOOLS } = await import('@/lib/mcp/promo-tools');
+    const tool = PROMO_TOOLS.find((t) => t.name === 'set_promotion_mode')!;
+    const ctx = { db, userId: null as unknown as string, access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- lo que devuelve cambia según el pedido
+    const call = async (args: Record<string, unknown>): Promise<any> => tool.run(ctx, tool.input.parse({ cuenta: 'prueba', ...args }));
+    // Cuatro productos más, en Manual, cada uno con su publicación.
+    const storeId = (await db.store.findFirstOrThrow()).id;
+    const pubs: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const p = await db.product.create({ data: { accountId, name: `Producto ${i + 1}`, replacementCost: COST } });
+      const pub = await db.publication.create({ data: { productId: p.id, storeId, externalId: `MLA900000${i}`, title: `Producto ${i + 1}`, price: listOf(0), installments: 0, discount: 0, channelStatus: 'ACTIVE' } });
+      await db.channelCopy.create({ data: { publicationId: pub.id, readAt: now, status: 'ACTIVE', installments: 0, price: listOf(0), discount: 0 } });
+      pubs.push(pub.id);
+    }
+    // El reloj avanza de a saltos: en cada vuelta entra uno solo, como cuando cada producto tarda.
+    let ticks = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => 1_800_000_000_000 + ticks++ * 20_000);
+    try {
+      const seen: string[] = [];
+      // Con solo_mostrar tampoco se cuelga: corta a tiempo y dice cuáles quedan.
+      const preview = await call({ publicaciones: [flat, ...pubs], modo: 'automatico', solo_mostrar: true });
+      expect(preview).toMatchObject({ vista_previa: true, productos_pedidos: 5, ya_estaban_en_ese_modo: 1, falta: true });
+      expect(preview.productos.length + preview.quedan).toBe(4);
+      expect(await db.productPromotion.count({ where: { mode: 'AUTO' } })).toBe(1);
+
+      let turns = 0;
+      for (;;) {
+        ticks = 0;
+        const r = await call({ publicaciones: [flat, ...pubs], modo: 'automatico' });
+        turns++;
+        const names = r.productos.map((x: { producto: string }) => x.producto);
+        // Nunca repite uno que ya pasó.
+        expect(names.filter((n: string) => seen.includes(n))).toEqual([]);
+        seen.push(...names);
+        expect(r.ya_estaban_en_ese_modo).toBe(1 + seen.length - names.length);
+        if (!r.falta) break;
+        // Lo que queda sirve para retomar: una publicación de cada producto.
+        expect(r.productos_que_quedan).toHaveLength(r.quedan);
+        expect(r.productos_que_quedan.every((x: { publicacion: string }) => /^MLA9/.test(x.publicacion))).toBe(true);
+        expect(turns).toBeLessThan(8);
+      }
+      expect(turns).toBeGreaterThan(1);
+      expect(seen.sort()).toEqual(['Producto 1', 'Producto 2', 'Producto 3', 'Producto 4']);
+      expect(await db.productPromotion.count({ where: { mode: 'AUTO' } })).toBe(5);
+      // Otra vuelta: no queda nada por hacer.
+      expect(await call({ publicaciones: [flat, ...pubs], modo: 'automatico' })).toMatchObject({ productos: [], ya_estaban_en_ese_modo: 5 });
+    } finally {
+      clock.mockRestore();
+    }
+  });
 });
