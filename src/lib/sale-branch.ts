@@ -10,8 +10,9 @@ import { stockTaskRecipients } from '@/lib/stock-task-recipients';
 
 // Las ventas que no son Flex en una cuenta con sucursales: bajan el total del
 // stock enseguida, pero de qué sucursal salieron lo dice una persona. Mientras
-// tanto queda una tarea abierta, que se cierra sola al elegirla o si la venta
-// se cancela antes. Recibe la base por parámetro para poder probarlo.
+// tanto queda una tarea abierta, que se cierra sola al elegirla, si la venta
+// se cancela antes, o cuando la lectura del sistema de Insur corrige el stock
+// de ese producto (src/lib/insur.ts). Recibe la base por parámetro para poder probarlo.
 
 type Db = PrismaClient;
 
@@ -81,7 +82,7 @@ export async function openSaleBranchTask(db: Db, args: { storeId: string; orderI
   const description = [
     `Entró la venta ${sale.orderId} en ${channelName}, que no es Flex: ${parts.map(partText).join('; ')}.`,
     `Ya se descontó del stock total. Elegí de qué sucursal sale (${branches.map((b) => b.name).join(' o ')}) en esta tarea, o pedíselo a Claude.`,
-    'La tarea se cierra sola al elegirla, o si la venta se cancela antes.',
+    'La tarea se cierra sola al elegirla, si la venta se cancela antes, o cuando la lectura del sistema de Insur actualiza el stock de ese producto: desde ahí manda Insur.',
   ].join(' ');
   const publicationIds = [...new Set(parts.flatMap((p) => (p.publication ? [p.publication.id] : [])))];
   const task = await db.task.create({

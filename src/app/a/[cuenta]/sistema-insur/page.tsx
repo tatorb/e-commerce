@@ -122,6 +122,7 @@ function RunFacts({ run, when }: { run: InsurRunView; when: (d: Date) => string 
     ['No aparecieron en Insur', String(s.missing.length)],
     ['Errores', String(run.errors.length)],
   ];
+  if (s.settledSales) facts.push(['Ventas sin sucursal que resolvió', String(s.settledSales)]);
   if (s.pendingFichas) facts.push(['Fichas para la próxima corrida', String(s.pendingFichas)]);
   if (s.sync) facts.push(['Cantidades subidas a Mercado Libre', `${s.sync.sent}${s.sync.failed > 0 ? `, ${s.sync.failed} no se pudieron` : ''}${s.sync.pending ? ', el resto lo termina la pasada de cada hora' : ''}`]);
   return (

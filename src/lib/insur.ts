@@ -25,6 +25,7 @@ import { MAX_QUANTITY } from '@/domain/quantities';
 import { StockError, stockSlots, type StockSlot } from '@/domain/stock';
 import { accountBranches } from '@/lib/branches';
 import { CostError, costMap, setProductCosts } from '@/lib/costs';
+import { settleSaleBranchTask } from '@/lib/sale-branch';
 import { affectedPublications, setProductStock, syncStock } from '@/lib/stock';
 
 // El sistema de Insur. La extensión de Chrome "Insur → E-commerce" lee el
@@ -318,6 +319,8 @@ export type RunSummary = {
   suspiciousAgainst: Record<CostAgainst, number>;
   sales: { sales: number; units: number } | null;
   sync: { sent: number; failed: number; pending: boolean } | null;
+  // Ventas que esperaban sucursal y la corrida resolvió, cerrando su tarea.
+  settledSales?: number;
 };
 
 const emptySummary = (): RunSummary => ({
@@ -490,6 +493,20 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
     throw new InsurError(`La cuenta tiene sucursales (${branches.map((b) => b.name).join(', ')}), pero hacen falta una que se llame Córdoba y otra Santa Fe para cargar el stock de cada depósito de Insur.`);
   }
   const depots = cordoba && santaFe ? [cordoba, santaFe] : null;
+  // Las ventas que esperaban que alguien eligiera la sucursal, de las medidas
+  // que esta corrida corrige: desde acá manda Insur. Dejan de esperar, lo que
+  // se vendió sale del depósito que más tiene y su tarea se cierra.
+  const settled = new Set<string>();
+  const settledSales = new Set<string>();
+  if (depots && !run.preview && productIds.length > 0) {
+    const crossedKeys = new Set([...byProduct].flatMap(([productId, entries]) => entries.map((e) => slotKey(productId, e.key))));
+    const pending = await db.stockMovement.findMany({ where: { productId: { in: productIds }, branchPending: true }, select: { id: true, productId: true, key: true, saleId: true, note: true } });
+    for (const m of pending.filter((x) => crossedKeys.has(slotKey(x.productId, x.key)))) {
+      await db.stockMovement.update({ where: { id: m.id }, data: { branchPending: false, note: `${(m.note ?? '').replace(', falta elegir la sucursal', '')}, la sucursal la resolvió la lectura del sistema de Insur`.replace(/^, /, '') } });
+      settled.add(slotKey(m.productId, m.key));
+      if (m.saleId) settledSales.add(m.saleId);
+    }
+  }
   const sold = (await soldSince(db, args.accountId, settings.cutoffAt)).byKey;
   const inBranch = new Map<string, number>();
   const waiting = new Map<string, number>();
@@ -534,10 +551,11 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
         // Entre las sucursales suman el stock más lo vendido que todavía espera sucursal, que la app descuenta aparte.
         const targets = branchTargets([a.cordoba, a.santaFe], assigned, unknown, after + (waiting.get(id) ?? 0)).map((n) => Math.min(MAX_QUANTITY, n));
         const current = depots.map((b) => inBranch.get(`${id}|${b.id}`) ?? 0);
-        stockChanged = starting || targets.some((n, i) => n !== current[i]);
+        // Si había ventas esperando sucursal, el total se vuelve a calcular aunque las sucursales queden igual.
+        stockChanged = starting || settled.has(id) || targets.some((n, i) => n !== current[i]);
         branchText = depots.map((b, i) => `${b.name} ${targets[i]}`).join(' · ');
         targets.forEach((n, i) => {
-          if (starting || n !== current[i]) stockLoads[i][key] = n;
+          if (starting || n !== current[i] || (i === 0 && settled.has(id))) stockLoads[i][key] = n;
         });
       } else {
         stockChanged = before !== after;
@@ -597,6 +615,9 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
     }
   }
 
+  // Las tareas de esas ventas se cierran solas, si ya no les queda nada por elegir.
+  for (const saleId of settledSales) await settleSaleBranchTask(db, { saleId, now });
+  summary.settledSales = (summary.settledSales ?? 0) + settledSales.size;
   summary.touched = [...touched];
   await db.insurSyncRun.update({
     where: { id: run.id },

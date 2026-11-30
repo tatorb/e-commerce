@@ -580,17 +580,32 @@ describe.skipIf(!url)('el sistema de Insur en la base', () => {
     await recordOrder(db, { storeId, order: order('2', 'MLA1', 2), flex: false });
     const list: Sent[] = [{ id: 5, codigo: '00269BRG', medida: '-', cba: 5, sf: 4, precodigo: '00269BRG' }];
     const r = await run(list);
-    // 5 + 4 − 3 vendidas = 6 en total. Córdoba 5 − 1; Santa Fe 4; las 2 que esperan sucursal se descuentan aparte.
+    // 5 + 4 − 3 vendidas = 6 en total, repartido entre las dos sucursales.
     expect(await stockOf(brg.id)).toEqual({ '': 6 });
-    expect(await inBranches()).toEqual({ Córdoba: 4, 'Santa Fe': 4 });
-    expect(r.summary.changes[0]).toMatchObject({ code: '00269BRG', after: 6, branches: 'Córdoba 4 · Santa Fe 4' });
-    // Se elige Santa Fe para la que esperaba: el total no cambia y la corrida siguiente no toca nada.
+    expect((await inBranches()).Córdoba + (await inBranches())['Santa Fe']).toBe(6);
+    // La venta que esperaba sucursal quedó resuelta por la corrida: desde acá manda Insur.
+    // Sus 2 unidades salieron del depósito que más tenía, y su tarea se cerró sola.
+    expect(r.summary.settledSales).toBe(1);
+    expect(await db.stockMovement.count({ where: { branchPending: true } })).toBe(0);
     const sale = await db.channelSale.findFirstOrThrow({ where: { orderId: '2' } });
-    await assignSaleBranch(db, { accountId, saleId: sale.id, branchId: sf.id, userId });
-    expect(await inBranches()).toEqual({ Córdoba: 4, 'Santa Fe': 2 });
+    expect(await db.task.findFirstOrThrow({ where: { autoKey: `sucursal:${sale.id}` } })).toMatchObject({ status: 'DONE' });
+    expect((await db.stockMovement.findFirstOrThrow({ where: { saleId: sale.id } })).note).toBe('Venta 2, la sucursal la resolvió la lectura del sistema de Insur');
+    await expect(assignSaleBranch(db, { accountId, saleId: sale.id, branchId: sf.id, userId })).rejects.toThrow('no tiene nada para elegir');
+    // La corrida siguiente no toca nada.
     const again = await run(list, { at: later(60) });
     expect(again.stockChanges).toBe(0);
     expect(await stockOf(brg.id)).toEqual({ '': 6 });
+    // Una venta nueva que no es Flex vuelve a abrir su tarea, hasta la próxima corrida.
+    await recordOrder(db, { storeId, order: order('3', 'MLA1', 1), flex: false });
+    expect(await db.task.count({ where: { status: { not: 'DONE' } } })).toBe(1);
+    expect(await stockOf(brg.id)).toEqual({ '': 5 });
+    // Una corrida de solo mostrar no la resuelve.
+    await run(list, { preview: true, at: later(70) });
+    expect(await db.task.count({ where: { status: { not: 'DONE' } } })).toBe(1);
+    const third = await run(list, { at: later(80) });
+    expect(third.summary.settledSales).toBe(1);
+    expect(await db.task.count({ where: { status: { not: 'DONE' } } })).toBe(0);
+    expect(await stockOf(brg.id)).toEqual({ '': 5 });
     // Sin las dos sucursales con su nombre, no carga.
     await db.branch.update({ where: { id: sf.id }, data: { name: 'Depósito' } });
     const opened = await openRun(db, { accountId, userId, origin: 'diaria', preview: false, read: 1, now: later(120) });

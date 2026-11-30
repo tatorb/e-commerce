@@ -27,6 +27,7 @@ function runForClaude(run: InsurRunView, lists: readonly (typeof LISTS)[number][
     costos_que_cambiaron_mas_de_30_por_ciento: s.bigCosts,
     ventas_restadas: s.sales ? { ventas: s.sales.sales, unidades: s.sales.units } : null,
     fichas_que_quedaron_para_la_proxima: s.pendingFichas,
+    ...(s.settledSales ? { ventas_sin_sucursal_que_resolvio_la_corrida: s.settledSales } : {}),
     // Los nombres de los campos que trae Insur, sin valores: para saber qué hay, por ejemplo la moneda.
     campos_del_listado_de_insur: s.listFields,
     campos_de_la_ficha_de_insur: s.fichaFields,
