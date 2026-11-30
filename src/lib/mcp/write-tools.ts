@@ -1340,7 +1340,7 @@ const copyResearchTool = defineTool({
   title: 'Copiar datos de otra publicación del mismo producto',
   description: `Copia a una publicación los datos que son de cada publicación desde otra del mismo producto, eligiendo qué copiar: ${Object.entries(COPYABLE)
     .map(([k, v]) => `${k} (${v})`)
-    .join(', ')}. Lo que se copia reemplaza lo que tenía la de destino; lo que la de origen no tiene no se toca. Las fotos del canal de la otra solo se copian si esta también las tiene; las corregidas y las del producto, siempre. Las fotos quedan en el borrador hasta que se suben. La ficha y la investigación del producto no hace falta copiarlas: ya las comparten. Confirmalo con la persona antes.`,
+    .join(', ')}. Lo que se copia reemplaza lo que tenía la de destino; lo que la de origen no tiene no se toca. Las corregidas y las del producto se copian siempre. Las fotos del canal de la otra se copian si esta también las tiene; si esta todavía no está publicada, pasan a ser fotos del producto por su link en el canal, quedan elegidas en el mismo orden y create_in_channel las manda al crear. Las fotos quedan en el borrador hasta que se suben. La ficha y la investigación del producto no hace falta copiarlas: ya las comparten. Confirmalo con la persona antes.`,
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg.describe('La publicación a la que se copia: su id, su código en el canal o su link.'),
@@ -1419,6 +1419,10 @@ const copyResearchTool = defineTool({
         if (media.fotos) copied.fotos = media.fotos;
         else if (wanted.includes('fotos')) skipped.push(COPYABLE.fotos);
         if (media.fotos_que_no_estan_en_esta) copied.fotos_del_canal_de_la_otra_que_esta_no_tiene = media.fotos_que_no_estan_en_esta;
+        if (media.fotos_del_canal_que_pasaron_al_producto) {
+          copied.fotos_del_canal_que_pasaron_a_fotos_del_producto = media.fotos_del_canal_que_pasaron_al_producto;
+          copied.aviso_de_fotos = 'Esta publicación todavía no está en el canal: las fotos del canal de la otra quedaron como fotos del producto y elegidas en el mismo orden. get_publication_media las muestra en para_elegir, del_producto. Al crear la publicación, el canal las toma de su link.';
+        }
         if (media.clips) copied.clips = media.clips;
         else if (wanted.includes('clips')) skipped.push(COPYABLE.clips);
       } catch (e) {

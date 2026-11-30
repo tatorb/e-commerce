@@ -132,6 +132,45 @@ describe.skipIf(!url)('fotos y videos desde Claude', () => {
     expect(await db.publicationClip.count({ where: { publicationId: otherId } })).toBe(1);
   });
 
+  it('a una publicación sin publicar le copia también las fotos del canal de la otra: quedan como fotos del producto, en el mismo orden, y van al crear', async () => {
+    const product = await db.product.findFirstOrThrow();
+    const fresh = await db.publication.create({ data: { productId: product.id, storeId: (await db.store.findFirstOrThrow()).id, title: 'Aros nuevos', channelStatus: 'UNPUBLISHED' } });
+    // Sin nada para elegir de la otra, no se puede usar su foto del canal.
+    expect((await call('set_publication_media', { publicacion: fresh.id, fotos: [{ foto: 'canal:F1' }] })).text).toContain('No hay una foto');
+    // La de origen sigue a las del canal: F1 y F2, cada una con su lugar.
+    await call('set_publication_media', { publicacion: 'MLA1110001', fotos: [{ foto: 'canal:F2' }, { foto: 'link:https://fotos.ejemplo.com/aro.jpg' }, { foto: 'canal:F1', medidas: ['STD'] }] });
+
+    const r = await call('copy_publication_data', { publicacion: fresh.id, desde: 'MLA1110001', copiar: ['fotos'] });
+    expect(r.data.copiado).toMatchObject({ fotos: 3, fotos_del_canal_que_pasaron_a_fotos_del_producto: 2 });
+    expect(r.data.copiado).not.toHaveProperty('fotos_del_canal_de_la_otra_que_esta_no_tiene');
+    // Quedaron como fotos del producto, sin repetir la que ya estaba.
+    expect((await db.asset.findMany({ where: { productId: product.id }, orderBy: { position: 'asc' }, select: { url: true } })).map((a) => a.url)).toEqual([
+      'https://fotos.ejemplo.com/aro.jpg',
+      'https://ml.ejemplo.com/F2.jpg',
+      'https://ml.ejemplo.com/F1.jpg',
+    ]);
+    // Elegidas en el mismo orden y con sus medidas, y a la vista para reordenar.
+    const media = await call('get_publication_media', { publicacion: fresh.id });
+    expect(media.data.elegidas.map((f: { foto: string; medidas: unknown }) => [f.foto, f.medidas])).toEqual([
+      ['link:https://ml.ejemplo.com/F2.jpg', 'todas'],
+      ['link:https://fotos.ejemplo.com/aro.jpg', 'todas'],
+      ['link:https://ml.ejemplo.com/F1.jpg', ['STD']],
+    ]);
+    expect(media.data.para_elegir.del_producto.map((f: { foto: string }) => f.foto)).toEqual(['link:https://fotos.ejemplo.com/aro.jpg', 'link:https://ml.ejemplo.com/F2.jpg', 'link:https://ml.ejemplo.com/F1.jpg']);
+    // Se pueden reordenar.
+    expect((await call('set_publication_media', { publicacion: fresh.id, fotos: [{ foto: 'link:https://ml.ejemplo.com/F1.jpg' }, { foto: 'link:https://ml.ejemplo.com/F2.jpg' }] })).data.listo).toBe(true);
+    // Al crear, van al canal por su link: no se bajan ni se vuelven a subir.
+    const { picturesFor } = await import('@/lib/media');
+    const saved = (await db.publication.findUniqueOrThrow({ where: { id: fresh.id } })).media as never;
+    expect((await picturesFor(db, product.id, saved)).pictures).toEqual([{ kind: 'link', url: 'https://ml.ejemplo.com/F1.jpg' }, { kind: 'link', url: 'https://ml.ejemplo.com/F2.jpg' }]);
+    // Ya no falta la foto para crear.
+    const { createChecks } = await import('@/lib/channel-create');
+    expect((await createChecks(db, { accountId: product.accountId, publicationId: fresh.id })).checks.find((c) => c.label === 'Fotos')).toMatchObject({ ok: true });
+    // Copiar otra vez no duplica las fotos del producto.
+    await call('copy_publication_data', { publicacion: fresh.id, desde: 'MLA1110001', copiar: ['fotos'] });
+    expect(await db.asset.count({ where: { productId: product.id } })).toBe(3);
+  });
+
   it('usar tal cual: solo fotos de la línea del producto', async () => {
     expect((await call('set_photo_as_is', { publicacion: 'MLA1110001', foto: 'no-existe', tal_cual: true })).text).toContain('No hay una foto');
   });

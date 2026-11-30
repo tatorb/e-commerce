@@ -2,6 +2,7 @@ import { syncDriveTextImagesFor } from '@/lib/text-images/drive-files';
 import { z } from 'zod';
 import { loadFamilyMedia, saveFamilyMedia } from '@/lib/family-media';
 import type { PrismaClient } from '@/generated/prisma/client';
+import { getChannelAdapter } from '@/channels';
 import { photoKey, photoVariants, withMarks, withVariants, type PhotoRef } from '@/domain/media';
 import { loadMediaSources, MediaError, saveMedia, type MediaItem, type MediaSources } from '@/lib/media';
 import { addChannelPhotosDetail, setPhotoAsIs, tidyCorrected } from '@/lib/photo-commands';
@@ -357,25 +358,51 @@ const redoWithoutAiTool = defineTool({
 
 /**
  * Copia las fotos elegidas (con sus medidas) y los clips de otra publicación
- * del mismo producto. Las fotos del canal de la otra solo se copian si esta
- * también las tiene; las demás son del producto y sirven igual.
+ * del mismo producto. Las corregidas y las del producto sirven igual. Las del
+ * canal de la otra se copian si esta también las tiene; si esta todavía no
+ * está publicada, pasan a ser fotos del producto, por su link en el canal, en
+ * el mismo orden: al crear la publicación, el canal las toma de ese link.
  */
 export async function copyMedia(
   db: PrismaClient,
   args: { accountId: string; fromId: string; toId: string; photos: boolean; clips: boolean; userId: string },
-): Promise<{ fotos?: number; fotos_que_no_estan_en_esta?: number; clips?: number }> {
+): Promise<{ fotos?: number; fotos_que_no_estan_en_esta?: number; fotos_del_canal_que_pasaron_al_producto?: number; clips?: number }> {
   const [from, target] = await Promise.all([loadMediaSources(db, args.accountId, args.fromId), loadMediaSources(db, args.accountId, args.toId)]);
-  const out: { fotos?: number; fotos_que_no_estan_en_esta?: number; clips?: number } = {};
+  const out: { fotos?: number; fotos_que_no_estan_en_esta?: number; fotos_del_canal_que_pasaron_al_producto?: number; clips?: number } = {};
   let refs: PhotoRef[] | undefined;
   if (args.photos) {
     const usable = new Map([...target.available.channel, ...target.available.corrected, ...target.available.assets].map((m) => [m.key, m.ref]));
     const wanted = from.current.map((m) => m.ref);
+    // La de destino todavía no está en el canal: las fotos del canal de la otra van como fotos del producto.
+    const to = await db.publication.findFirstOrThrow({
+      where: { id: args.toId, product: { accountId: args.accountId } },
+      select: { externalId: true, productId: true, store: { select: { channel: { select: { kind: true, name: true } } } } },
+    });
+    let moved = 0;
+    if (!to.externalId) {
+      const adapter = getChannelAdapter(to.store.channel.kind, to.store.channel.name);
+      const have = new Set((await db.asset.findMany({ where: { productId: to.productId, kind: 'PHOTO' }, select: { url: true } })).map((a) => a.url));
+      let position = (await db.asset.aggregate({ where: { productId: to.productId }, _max: { position: true } }))._max.position ?? -1;
+      for (const r of wanted) {
+        if (r.kind !== 'channel' || usable.has(photoKey(r)) || !/^https?:\/\//.test(r.url)) continue;
+        // La más grande que guarda el canal, para no perder calidad.
+        const url = adapter.fullSizePhotoUrl(r.url) ?? r.url;
+        if (!have.has(url)) {
+          await db.asset.create({ data: { productId: to.productId, kind: 'PHOTO', url, position: ++position } });
+          have.add(url);
+        }
+        const ref: PhotoRef = { kind: 'asset', url };
+        usable.set(photoKey(r), ref);
+        moved++;
+      }
+    }
     const kept = wanted.flatMap((r) => {
       const ref = usable.get(photoKey(r));
       return ref ? [withMarks(ref, r)] : [];
     });
     if (kept.length > 0) refs = kept;
     out.fotos = kept.length;
+    if (moved > 0) out.fotos_del_canal_que_pasaron_al_producto = moved;
     if (kept.length < wanted.length) out.fotos_que_no_estan_en_esta = wanted.length - kept.length;
   }
   const clips = args.clips ? from.clipIds : undefined;
