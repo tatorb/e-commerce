@@ -223,6 +223,19 @@ const listAccounts = defineTool({
 
 // ───────────────────────────── Publicaciones ─────────────────────────────
 
+// Un valor suelto, o varios separados por coma, valen como lista: hay clientes que mandan texto donde va una lista.
+const oneOrMany = (v: unknown) => {
+  if (typeof v !== 'string') return v;
+  if (v.trim().startsWith('[')) {
+    try {
+      return JSON.parse(v);
+    } catch {
+      // No era una lista escrita: sigue como texto.
+    }
+  }
+  return v.split(',').map((x) => x.trim()).filter(Boolean);
+};
+
 const searchCatalog = defineTool({
   name: 'search_catalog',
   section: ['publicaciones', 'pipeline'],
@@ -301,12 +314,10 @@ const searchCatalog = defineTool({
       .optional()
       .describe('true = solo las que tienen el último título aprobado en el paso Título distinto del que está en el canal: sin subir o rechazado por el canal. titulo_sin_subir dice cuál y por qué.'),
     fotos_nuevas: z
-      .array(asEnum(NEW_PHOTOS_OPTIONS.map((o) => o.value)))
-      .optional()
+      .preprocess(oneOrMany, z.array(asEnum(NEW_PHOTOS_OPTIONS.map((o) => o.value))).optional())
       .describe('Fotos corregidas en el paso Fotos: en el canal = alguna está entre las fotos de la publicación en el canal; sin subir = el producto tiene fotos corregidas y ninguna está en el canal; no = el producto no tiene fotos corregidas.'),
     video_nuevo: z
-      .array(asEnum(NEW_VIDEO_OPTIONS.map((o) => o.value)))
-      .optional()
+      .preprocess(oneOrMany, z.array(asEnum(NEW_VIDEO_OPTIONS.map((o) => o.value))).optional())
       .describe('Video del producto: clip en el canal = tiene un clip subido al canal; editado sin subir = tiene un video editado por el editor y ninguno subido como clip; no = ninguno.'),
     incluir_tipos: z
       .boolean()

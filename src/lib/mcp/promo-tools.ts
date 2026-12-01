@@ -640,7 +640,7 @@ const generate = defineTool({
     cuenta: accountArg,
     ...productsArg,
     solo_mostrar: z.boolean().optional(),
-    desde: z.number().int().min(0).optional().describe('Cuántos productos saltear, para seguir cuando no entraron todos. Con solo_mostrar hace falta: sin guardar, la lista no avanza sola.'),
+    desde: z.coerce.number().int().min(0).optional().describe('Cuántos productos saltear, para seguir cuando no entraron todos. Con solo_mostrar hace falta: sin guardar, la lista no avanza sola.'),
   }),
   readOnly: false,
   destructive: false,
