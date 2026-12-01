@@ -108,6 +108,21 @@ export async function settleSaleBranchTask(db: Db, args: { saleId: string; now?:
   await db.task.updateMany({ where: { autoKey: saleBranchKey(args.saleId), status: { in: [...OPEN_STATUSES] } }, data: { status: 'DONE', doneAt: args.now ?? new Date() } });
 }
 
+/**
+ * Cierra las tareas de elegir sucursal que quedaron abiertas sin nada para elegir: pasa cuando una corrida que
+ * ya había resuelto la venta se cortó antes de cerrar su tarea. accountId: solo las de esa cuenta.
+ */
+export async function closeSettledBranchTasks(db: Db, args: { accountId?: string; now?: Date } = {}): Promise<number> {
+  const prefix = saleBranchKey('');
+  const open = await db.task.findMany({ where: { ...(args.accountId ? { accountId: args.accountId } : {}), autoKey: { startsWith: prefix }, status: { in: [...OPEN_STATUSES] } }, select: { id: true, autoKey: true } });
+  if (open.length === 0) return 0;
+  const saleIds = open.map((t) => t.autoKey!.slice(prefix.length));
+  const waiting = new Set((await db.stockMovement.findMany({ where: { saleId: { in: saleIds }, branchPending: true }, distinct: ['saleId'], select: { saleId: true } })).map((m) => m.saleId));
+  const done = open.filter((t) => !waiting.has(t.autoKey!.slice(prefix.length))).map((t) => t.id);
+  if (done.length > 0) await db.task.updateMany({ where: { id: { in: done } }, data: { status: 'DONE', doneAt: args.now ?? new Date() } });
+  return done.length;
+}
+
 export type SaleWithoutBranch = { saleId: string; orderId: string; orderedAt: Date; parts: PendingPart[]; taskId: string | null };
 
 /** Las ventas de la cuenta que esperan que se elija la sucursal, las más viejas primero. */

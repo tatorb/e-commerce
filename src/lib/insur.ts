@@ -24,7 +24,7 @@ import { MAX_QUANTITY } from '@/domain/quantities';
 import { StockError, stockSlots, type StockSlot } from '@/domain/stock';
 import { accountBranches } from '@/lib/branches';
 import { CostError, costMap, setProductCosts } from '@/lib/costs';
-import { settleSaleBranchTask } from '@/lib/sale-branch';
+import { closeSettledBranchTasks, settleSaleBranchTask } from '@/lib/sale-branch';
 import { affectedPublications, setProductStock, syncStock } from '@/lib/stock';
 
 // El sistema de Insur. La extensión de Chrome "Insur → E-commerce" lee el
@@ -731,6 +731,8 @@ export async function closeRun(
     );
   }
   await pool(marks, WRITERS);
+  // Las tareas de elegir sucursal que una corrida cortada dejó abiertas sin nada para elegir.
+  if (!run.preview) summary.settledSales = (summary.settledSales ?? 0) + (await closeSettledBranchTasks(db, { accountId: args.accountId, now }));
   let sync: RunSummary['sync'] = null;
   if (!run.preview && summary.touched.length > 0) {
     const r = await syncStock(db, { publicationIds: await affectedPublications(db, summary.touched), userId: args.userId, note: 'Por la lectura del sistema de Insur.', budgetMs: SYNC_MS });

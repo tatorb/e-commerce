@@ -615,6 +615,10 @@ describe.skipIf(!url)('el sistema de Insur en la base', () => {
     expect(await db.task.findFirstOrThrow({ where: { autoKey: `sucursal:${sale.id}` } })).toMatchObject({ status: 'DONE' });
     expect((await db.stockMovement.findFirstOrThrow({ where: { saleId: sale.id } })).note).toBe('Venta 2, la sucursal la resolvió la lectura del sistema de Insur');
     await expect(assignSaleBranch(db, { accountId, saleId: sale.id, branchId: sf.id, userId })).rejects.toThrow('no tiene nada para elegir');
+    // Si una corrida se cortó después de resolver la venta y antes de cerrar su tarea, la corrida siguiente la cierra igual.
+    await db.task.updateMany({ where: { autoKey: `sucursal:${sale.id}` }, data: { status: 'PENDING', doneAt: null } });
+    await run(list, { at: later(30) });
+    expect(await db.task.findFirstOrThrow({ where: { autoKey: `sucursal:${sale.id}` } })).toMatchObject({ status: 'DONE' });
     // La corrida siguiente no toca nada.
     const again = await run(list, { at: later(60) });
     expect(again.stockChanges).toBe(0);

@@ -1,4 +1,5 @@
 import { closePendingPass } from '@/lib/recreate';
+import { closeSettledBranchTasks } from '@/lib/sale-branch';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
@@ -117,6 +118,8 @@ export async function GET(request: Request) {
   });
   const ledger = await readAllSales(prisma, { budgetMs: budget(LEDGER_BUDGET_MS) });
   const saleTasks = await saleAlarmPass(prisma);
+  // Las tareas de elegir sucursal que quedaron abiertas sin nada para elegir.
+  await closeSettledBranchTasks(prisma).catch((e) => console.error('No se pudieron cerrar las tareas de sucursal ya resueltas.', e instanceof Error ? e.message : e));
   const sold = await importSoldListings(prisma, { budgetMs: budget(SOLD_BUDGET_MS) });
   const closings = await closePendingPass(prisma, { budgetMs: budget(CLOSE_BUDGET_MS) }).catch((e) => {
     console.error('No se pudieron reintentar las publicaciones por finalizar.', e);
