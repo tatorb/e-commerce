@@ -84,6 +84,49 @@ describe.skipIf(!url)('fotos y videos desde Claude', () => {
     return { text, isError: r.result.isError === true, data: r.result.isError ? null : JSON.parse(text) };
   }
 
+  it('una familia: cada medida con sus fotos, marcadas por medida', async () => {
+    const product = await db.product.findFirstOrThrow({ include: { variants: { orderBy: { position: 'asc' } } } });
+    const { measuresOf } = await import('@/lib/media');
+    const [std, half] = measuresOf(product.variants);
+    const store = await db.store.findFirstOrThrow();
+    // Cada medida es una publicación sin medidas en el canal, con sus propias fotos.
+    await db.channelCopy.update({ where: { publicationId: kitId }, data: { variations: [] } });
+    await db.channelCopy.update({ where: { publicationId: otherId }, data: { variations: [] } });
+    await db.publication.update({ where: { id: kitId }, data: { variantKey: std.key } });
+    await db.publication.update({ where: { id: otherId }, data: { variantKey: half.key } });
+    const family = await db.listingFamily.create({ data: { storeId: store.id, productId: product.id, leadId: kitId } });
+    await db.publication.updateMany({ where: { id: { in: [kitId, otherId] } }, data: { familyId: family.id } });
+
+    // La vista es la de la familia: sus dos medidas y las fotos del canal de cada una, con su medida.
+    const view = (await call('get_publication_media', { publicacion: 'MLA1110001' })).data;
+    expect(view.medidas.map((m: { nombre: string }) => m.nombre)).toEqual(['STD', '0.50']);
+    expect(view.para_elegir.en_el_canal.map((f: { foto: string; en_el_canal_en_la_medida: string[] }) => [f.foto, f.en_el_canal_en_la_medida])).toEqual([
+      ['canal:F1', ['STD']],
+      ['canal:F2', ['STD']],
+      ['canal:G1', ['0.50']],
+    ]);
+    const r = await call('set_publication_media', {
+      publicacion: 'MLA1110001',
+      fotos: [
+        { foto: 'canal:F1', medidas: ['STD'] },
+        { foto: 'canal:G1', medidas: ['0.50'] },
+        { foto: 'link:https://fotos.ejemplo.com/aro.jpg' },
+        { foto: 'canal:F2', medidas: ['STD'] },
+      ],
+    });
+    // Cada medida con las suyas, y la de todas en el lugar 2 de cada una, no al final.
+    expect(r.data.por_medida.map((m: { medida: string; publicacion: string; fotos: { foto: string }[] }) => [m.medida, m.publicacion, m.fotos.map((f) => f.foto)])).toEqual([
+      ['STD', 'MLA1110001', ['canal:F1', 'link:https://fotos.ejemplo.com/aro.jpg', 'canal:F2']],
+      ['0.50', 'MLA1110002', ['canal:G1', 'link:https://fotos.ejemplo.com/aro.jpg']],
+    ]);
+    expect(r.data.elegidas.map((e: { foto: string; medidas: string[] | string }) => [e.foto, e.medidas])).toEqual([
+      ['canal:F1', ['STD']],
+      ['link:https://fotos.ejemplo.com/aro.jpg', 'todas'],
+      ['canal:F2', ['STD']],
+      ['canal:G1', ['0.50']],
+    ]);
+  });
+
   it('muestra lo que hay para elegir, con claves que sirven para elegir', async () => {
     const r = await call('get_publication_media', { publicacion: 'MLA1110001' });
     expect(r.data.sigue_a_las_del_canal).toBe(true);

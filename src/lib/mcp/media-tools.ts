@@ -1,9 +1,10 @@
 import { syncDriveTextImagesFor } from '@/lib/text-images/drive-files';
 import { z } from 'zod';
 import { loadFamilyMedia, saveFamilyMedia } from '@/lib/family-media';
+import { familyOf } from '@/lib/families';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { getChannelAdapter } from '@/channels';
-import { photoKey, photoVariants, withMarks, withVariants, type PhotoRef } from '@/domain/media';
+import { arrangedMedia, photoKey, photoVariants, withMarks, withVariants, type PhotoRef } from '@/domain/media';
 import { loadMediaSources, MediaError, saveMedia, type MediaItem, type MediaSources } from '@/lib/media';
 import { addChannelPhotosDetail, setPhotoAsIs, tidyCorrected } from '@/lib/photo-commands';
 import { PhotoError } from '@/lib/photos';
@@ -71,6 +72,7 @@ function mediaOut(
     link: linkOf(ctx, m.thumb),
     elegida: chosen.has(m.key),
     ...origin(m),
+    ...(m.inChannelOf && m.inChannelOf.length > 0 ? { en_el_canal_en_la_medida: m.inChannelOf } : {}),
     ...(m.blocked ? { no_se_puede_usar: m.blocked } : {}),
     ...(m.note && m.ref.kind === 'channel' ? { nota: m.note } : {}),
   });
@@ -81,6 +83,8 @@ function mediaOut(
     canal: sources.channelName,
     sigue_a_las_del_canal: sources.following,
     medidas: sources.measures.map((m) => ({ clave: m.key, nombre: m.label })),
+    ...(sources.family ? { familia: 'Es una familia: cada medida es una publicación en el canal. Las fotos se eligen una vez para todas, marcando en qué medidas va cada una, y cada publicación queda con las de su medida.' } : {}),
+    ...(sources.measureIssue ? { aviso_de_medidas: sources.measureIssue } : {}),
     ...(sources.soleMeasure ? { vende_solo_la_medida: sources.soleMeasure.label } : {}),
     ...(sources.channelWithoutVariants ? { aviso: 'En el canal la publicación no tiene medidas: todas las fotos se ven juntas.' } : {}),
     ...(sources.sharedWith.length > 0 ? { comparten_las_fotos_en_el_canal: sources.sharedWith } : {}),
@@ -143,10 +147,25 @@ function mediaOut(
   };
 }
 
+/** En una familia, las fotos con que quedó cada medida: la publicación principal de la medida y su lista, en orden. */
+async function familyResult(ctx: McpContext, accountId: string, publicationId: string) {
+  const family = await familyOf(ctx.db, publicationId);
+  if (!family) return [];
+  const out: { medida: string | null; publicacion: string | null; sigue_a_las_del_canal: boolean; fotos: { orden: number; foto: string; nombre: string }[] }[] = [];
+  for (const m of family.members) {
+    // Las otras formas de cobro comparten las fotos con la principal de su medida.
+    if (m.mainOptionId) continue;
+    const s = await loadMediaSources(ctx.db, accountId, m.id);
+    out.push({ medida: m.measure, publicacion: m.externalId, sigue_a_las_del_canal: s.following, fotos: s.current.map((x, i) => ({ orden: i + 1, foto: x.key, nombre: x.note ? `${x.label} (${x.note})` : x.label })) });
+  }
+  return out;
+}
+
 async function loadOut(ctx: McpContext, accountId: string, publicationId: string) {
   // Antes, las imágenes subidas a mano a la carpeta Imágenes con texto del Drive.
   await syncDriveTextImagesFor(ctx.db, { accountId, publicationId });
-  const sources = await loadMediaSources(ctx.db, accountId, publicationId);
+  // En una familia, como la pantalla: todas sus medidas juntas, cada foto con las medidas donde va.
+  const sources = (await loadFamilyMedia(ctx.db, accountId, publicationId)) ?? (await loadMediaSources(ctx.db, accountId, publicationId));
   const lines = await ctx.db.photoEdit.findMany({
     where: { productId: sources.publication.productId, archivedAt: null },
     orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
@@ -180,7 +199,7 @@ const getMediaTool = defineTool({
   section: ['pipeline', 'publicaciones'],
   title: 'Ver las fotos y los videos de una publicación',
   description:
-    'Muestra las fotos y los videos de una publicación como en Organización de multimedia: las fotos elegidas en orden (la primera es la portada) con sus medidas, las que hay para elegir (las que tiene en el canal, las corregidas en el paso Fotos y las demás del producto), la línea del paso Fotos, las medidas que se pueden marcar, y los videos del producto con cuáles son clips. Cada foto tiene una clave en «foto» que se usa para elegirla con set_publication_media. De cada foto dice de dónde sale: el producto, el protocolo y el paso con que se sacó y el lugar de ese paso en multimedia (paso_del_protocolo), la medida para la que se sacó (medida) y, en las imágenes con texto, su lugar fijo (lugar_fijo_en_multimedia), que le gana al orden del protocolo. Con eso se puede ordenar como pide la persona.',
+    'Muestra las fotos y los videos de una publicación como en Organización de multimedia: las fotos elegidas en orden (la primera es la portada) con sus medidas, las que hay para elegir (las que tiene en el canal, las corregidas en el paso Fotos y las demás del producto), la línea del paso Fotos, las medidas que se pueden marcar, y los videos del producto con cuáles son clips. En una familia muestra todas sus medidas juntas: en_el_canal trae las fotos que cada medida tiene hoy en el canal, con en_el_canal_en_la_medida. Cada foto tiene una clave en «foto» que se usa para elegirla con set_publication_media. De cada foto dice de dónde sale: el producto, el protocolo y el paso con que se sacó y el lugar de ese paso en multimedia (paso_del_protocolo), la medida para la que se sacó (medida) y, en las imágenes con texto, su lugar fijo (lugar_fijo_en_multimedia), que le gana al orden del protocolo. Con eso se puede ordenar como pide la persona.',
   input: z.object({ cuenta: accountArg, publicacion: publicationArg }),
   readOnly: true,
   async run(ctx, args) {
@@ -194,7 +213,7 @@ const setMediaTool = defineTool({
   section: ['pipeline', 'publicaciones'],
   title: 'Elegir y ordenar las fotos y los videos de una publicación',
   description:
-    'Elige qué fotos lleva la publicación y en qué orden (la primera es la portada), en qué medidas va cada una, qué videos son clips y de qué medidas es cada video. Usá las claves de get_publication_media. Lo que no mandes queda como está; «fotos» reemplaza la lista entera. ordenar_como_el_protocolo pone las fotos corregidas en el orden del protocolo de Registro de productos, cada una en su medida (el orden_del_protocolo de get_publication_media). Sin medidas, o con «todas», la foto va en todas. En una familia, como Organización de multimedia: se elige una vez para todas sus medidas, y cada publicación de la familia queda con las fotos de su medida. usar_las_del_canal vuelve a las que tiene en el canal. Queda en el borrador: se sube al canal desde la app, con Subir. Mostrale a la persona cómo va a quedar y esperá que confirme.',
+    'Elige qué fotos lleva la publicación y en qué orden (la primera es la portada), en qué medidas va cada una, qué videos son clips y de qué medidas es cada video. Usá las claves de get_publication_media. Lo que no mandes queda como está; «fotos» reemplaza la lista entera. ordenar_como_el_protocolo pone las fotos corregidas en el orden del protocolo de Registro de productos, cada una en su medida (el orden_del_protocolo de get_publication_media). Sin medidas, o con «todas», la foto va en todas. Cada medida ve sus fotos y las de todas en el orden de la lista: una foto de todas puesta segunda queda segunda en cada medida. En una familia, como Organización de multimedia: se elige una vez para todas sus medidas, y cada publicación de la familia queda con las fotos de su medida; por_medida dice cómo quedó cada una. Si una foto pedida no queda en ninguna medida, da error y lo dice. usar_las_del_canal vuelve a las que tiene en el canal. Queda en el borrador: se sube al canal desde la app, con Subir. Mostrale a la persona cómo va a quedar y esperá que confirme.',
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
@@ -242,11 +261,14 @@ const setMediaTool = defineTool({
         const byKey = new Map(
           [...sources.available.channel, ...sources.available.corrected, ...sources.available.text, ...sources.available.assets].map((m) => [m.key, m.ref]),
         );
-        refs = args.fotos.map((f) => {
+        const picked = args.fotos.map((f) => {
           const ref = byKey.get(f.foto.trim());
           if (!ref) throw new McpToolError(`No hay una foto «${f.foto}» para esta publicación. Pedí la lista con get_publication_media.`);
-          return withVariants(ref, measureKeys(f.medidas, sources));
+          return { ref, use: measureKeys(f.medidas, sources) };
         });
+        // Cada medida ve sus fotos y las de todas en el orden de la lista, mezcladas: una foto de todas
+        // puesta en el lugar 2 queda en el lugar 2 de cada medida, no al final.
+        refs = sources.measures.length >= 2 ? arrangedMedia(picked, sources.measures.map((m) => m.key)) : picked.map((x) => withVariants(x.ref, x.use));
       }
       const knownVideos = new Set(sources.videos.map((v) => v.id));
       const checkVideo = (v: string) => {
@@ -260,9 +282,20 @@ const setMediaTool = defineTool({
       if (familySources) await saveFamilyMedia(ctx.db, { accountId: account.id, publicationId: id, refs, videos, clips, userId: ctx.userId });
       else await saveMedia(ctx.db, { accountId: account.id, publicationId: id, refs, videos, clips, userId: ctx.userId });
       const out = await loadOut(ctx, account.id, id);
+      // En una familia, cómo quedó cada medida: lo que va a subir cada publicación.
+      const perMeasure = familySources ? await familyResult(ctx, account.id, id) : null;
+      // Ninguna foto pedida se pierde sin decirlo.
+      if (refs && args.fotos) {
+        const saved = new Set(perMeasure ? perMeasure.flatMap((m) => m.fotos.map((f) => f.foto)) : out.elegidas.map((e) => e.foto));
+        const lost = args.fotos.map((f) => f.foto.trim()).filter((k) => !saved.has(k));
+        if (lost.length > 0) {
+          throw new McpToolError(`Se guardó, pero ${lost.length === 1 ? 'esta foto no quedó' : 'estas fotos no quedaron'} en ninguna medida: ${lost.join(', ')}. Revisá en qué medidas la marcaste y volvé a mandar la lista.`);
+        }
+      }
       return {
         listo: true,
         nota: 'Quedó en el borrador: para que llegue al canal, se sube desde la app con Subir.',
+        ...(perMeasure ? { por_medida: perMeasure } : {}),
         elegidas: out.elegidas,
         sigue_a_las_del_canal: out.sigue_a_las_del_canal,
         clips: out.videos.filter((v) => v.es_clip).map((v) => v.nombre),

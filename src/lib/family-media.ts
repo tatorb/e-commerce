@@ -50,8 +50,16 @@ export async function loadFamilyMedia(db: Db, accountId: string, publicationId: 
     const variants = knownVariants([...keys], measures);
     return { ...item, ref: withMarks(item.ref, { ...item.ref, variants, positions }) };
   });
+  // Las fotos que cada medida tiene hoy en el canal, juntas: cada una dice en qué medidas está.
   const channel = new Map<string, MediaItem>();
-  for (const s of sources) for (const c of s.available.channel) if (!channel.has(c.key)) channel.set(c.key, c);
+  sources.forEach((s, i) => {
+    const label = all.find((x) => x.key === members[i].variantKey)?.label ?? null;
+    for (const c of s.available.channel) {
+      const entry = channel.get(c.key) ?? { ...c, inChannelOf: [] };
+      if (label && !entry.inChannelOf!.includes(label)) entry.inChannelOf!.push(label);
+      channel.set(c.key, entry);
+    }
+  });
   const leadRow = await db.publication.findUniqueOrThrow({ where: { id: lead.publication.id }, select: { videoVariants: true } });
   const videoMarks = parseVideoVariants(leadRow.videoVariants);
   const clipIds = [...new Set(sources.flatMap((s) => s.clipIds))];

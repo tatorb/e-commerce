@@ -54,6 +54,8 @@ export type MediaItem = {
   note: string | null;
   // Por qué no se puede elegir para este canal, por ejemplo un original que no acepta tal cual.
   blocked?: string;
+  // En una familia: en qué medidas está hoy esta foto en el canal, por su nombre.
+  inChannelOf?: string[];
   // Las fotos del paso Fotos que se sacaron en Registro de productos: el paso del protocolo y la medida.
   shot?: {
     step: string | null;
