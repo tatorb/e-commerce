@@ -51,6 +51,24 @@ const LIST_MAX = 2000;
 const UNMATCHED_MAX = 3000;
 // Lo que tarda como mucho en subir las cantidades al canal al cerrar; lo demás lo termina la pasada de cada hora.
 const SYNC_MS = 20_000;
+// El tope de artículos por pedido que se le dice a la extensión. Ella arma tandas de unos 120 sin partir las
+// medidas de un mismo producto, y para eso el tope tiene que ser mayor que 120.
+export const PER_REQUEST = 150;
+// Cuánto dura como mucho la carga de stock y costo de un pedido: lo que no entra queda para la próxima corrida.
+const APPLY_MS = 38_000;
+// Cuántos se guardan a la vez.
+const WRITERS = 8;
+const APPLIERS = 6;
+
+/** Corre las tareas de a unas pocas a la vez. */
+async function pool(jobs: (() => Promise<void>)[], size: number): Promise<void> {
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(size, jobs.length) }, async () => {
+      while (next < jobs.length) await jobs[next++]();
+    }),
+  );
+}
 const NOTE = 'Sistema de Insur';
 
 export const STATUS_LABEL: Record<InsurLinkStatus, string> = {
@@ -117,7 +135,7 @@ export async function insurCatalog(db: Db, accountId: string) {
   return {
     modo_prueba: settings.approvedAt === null,
     ficha_cada_dias: settings.fichaEveryDays,
-    articulos_por_pedido: BATCH_MAX,
+    articulos_por_pedido: PER_REQUEST,
     // Los números de pieza y SKU de la app, normalizados: la extensión manda solo los artículos que coinciden.
     claves: catalogKeys(slots),
     marcas: [...new Set([...products.values()].map((p) => (p.brand ?? '').trim().toUpperCase()).filter(Boolean))].sort(),
@@ -396,6 +414,7 @@ const doubtful = (reason: string, candidates: SlotRef[]): Decision => ({ status:
  * ni stock ni costo: anota qué haría.
  */
 export async function receiveArticles(db: Db, args: { accountId: string; runId: string; userId: string; articles: InsurArticle[]; now?: Date }): Promise<{ received: number; linked: number }> {
+  const begun = Date.now();
   const now = args.now ?? new Date();
   const run = await openRunRow(db, args.accountId, args.runId);
   if (args.articles.length > BATCH_MAX) throw new InsurError(`Como mucho ${BATCH_MAX} artículos por pedido.`);
@@ -447,12 +466,14 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
   type Entry = { article: InsurArticle; key: string };
   const byProduct = new Map<string, Entry[]>();
   let linked = 0;
+  // Lo que hay que guardar de cada artículo: se decide en orden y se guarda de a varios a la vez.
+  const writes: (() => Promise<void>)[] = [];
   for (const a of articles) {
     const d = decide(a);
     const old = existing.get(a.id) ?? null;
     if (!d) {
       // Ya no coincide con nada de la app: el cruce sobra.
-      if (old) await db.insurArticleLink.delete({ where: { id: old.id } });
+      if (old) writes.push(() => db.insurArticleLink.delete({ where: { id: old.id } }).then(() => undefined));
       continue;
     }
     const data = {
@@ -472,17 +493,21 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
       seenAt: now,
       missingSince: null,
     };
-    const link = old ? await db.insurArticleLink.update({ where: { id: old.id }, data, select: { id: true } }) : await db.insurArticleLink.create({ data: { accountId: args.accountId, insurId: a.id, ...data }, select: { id: true } });
-    if (a.ficha) {
-      const changes = old?.data ? fichaChanges(old.data, a.ficha) : [];
-      const changed = changes.length > 0 ? { changes: changes as Prisma.InputJsonValue, changedAt: now } : {};
-      await db.insurArticleData.upsert({ where: { linkId: link.id }, create: { linkId: link.id, ...a.ficha, readAt: now }, update: { ...a.ficha, readAt: now, ...changed } });
-    }
+    writes.push(async () => {
+      const link = old ? await db.insurArticleLink.update({ where: { id: old.id }, data, select: { id: true } }) : await db.insurArticleLink.create({ data: { accountId: args.accountId, insurId: a.id, ...data }, select: { id: true } });
+      if (a.ficha) {
+        const changes = old?.data ? fichaChanges(old.data, a.ficha) : [];
+        const changed = changes.length > 0 ? { changes: changes as Prisma.InputJsonValue, changedAt: now } : {};
+        await db.insurArticleData.upsert({ where: { linkId: link.id }, create: { linkId: link.id, ...a.ficha, readAt: now }, update: { ...a.ficha, readAt: now, ...changed } });
+      }
+    });
     if (d.status !== 'AUTO' && d.status !== 'CONFIRMED') continue;
     linked++;
     taken.set(slotKey(d.productId!, d.key!), { insurId: a.id, code: a.code, productId: d.productId, key: d.key });
     byProduct.set(d.productId!, [...(byProduct.get(d.productId!) ?? []), { article: a, key: d.key! }]);
   }
+
+  await pool(writes, WRITERS);
 
   // ── El stock y el costo de los cruzados.
   const productIds = [...byProduct.keys()];
@@ -528,6 +553,8 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
     if (list.length < max) list.push(item);
   };
 
+  const applies: (() => Promise<void>)[] = [];
+  let late = 0;
   for (const [productId, entries] of byProduct) {
     const p = products.get(productId)!;
     const starting = p.stockSince === null;
@@ -599,21 +626,31 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
     }
     for (const r of rows) push(summary.changes, r);
     if (run.preview) continue;
-    try {
-      if (!partial) {
-        for (const [i, stock] of stockLoads.entries()) {
-          if (Object.keys(stock).length === 0) continue;
-          await setProductStock(db, { accountId: args.accountId, productId, userId: args.userId, stock, branchId: depots ? depots[i].id : null, sync: false, note: NOTE, now });
-          touched.add(productId);
-        }
+    if ((partial || stockLoads.every((x) => Object.keys(x).length === 0)) && Object.keys(costLoads).length === 0) continue;
+    applies.push(async () => {
+      // Lo que no entra en el tiempo del pedido no se pierde: la próxima corrida lo vuelve a comparar y lo carga.
+      if (Date.now() - begun > APPLY_MS) {
+        late++;
+        return;
       }
-      if (Object.keys(costLoads).length > 0) await setProductCosts(db, { accountId: args.accountId, productId, costs: costLoads, keepMissing: true });
-    } catch (e) {
-      if (!(e instanceof StockError) && !(e instanceof CostError)) throw e;
-      // Solo códigos y el motivo: nunca un monto.
-      if (errors.length < 200) errors.push(`${entries.map((x) => x.article.code).join(', ')}: ${e.message}`);
-    }
+      try {
+        if (!partial) {
+          for (const [i, stock] of stockLoads.entries()) {
+            if (Object.keys(stock).length === 0) continue;
+            await setProductStock(db, { accountId: args.accountId, productId, userId: args.userId, stock, branchId: depots ? depots[i].id : null, sync: false, note: NOTE, now });
+            touched.add(productId);
+          }
+        }
+        if (Object.keys(costLoads).length > 0) await setProductCosts(db, { accountId: args.accountId, productId, costs: costLoads, keepMissing: true });
+      } catch (e) {
+        if (!(e instanceof StockError) && !(e instanceof CostError)) throw e;
+        // Solo códigos y el motivo: nunca un monto.
+        if (errors.length < 200) errors.push(`${entries.map((x) => x.article.code).join(', ')}: ${e.message}`);
+      }
+    });
   }
+  await pool(applies, APPLIERS);
+  if (late > 0 && errors.length < 200) errors.push(`${late} ${late === 1 ? 'producto quedó' : 'productos quedaron'} sin cargar en esta tanda por tiempo: los carga la próxima corrida.`);
 
   // Las tareas de esas ventas se cierran solas, si ya no les queda nada por elegir.
   for (const saleId of settledSales) await settleSaleBranchTask(db, { saleId, now });
@@ -662,6 +699,7 @@ export async function closeRun(
     where: { accountId: args.accountId, status: { not: 'IGNORED' }, OR: [{ seenAt: null }, { seenAt: { lt: run.startedAt } }] },
     select: { id: true, code: true, status: true, productId: true, key: true, product: { select: { name: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } } },
   });
+  const marks: (() => Promise<void>)[] = [];
   for (const l of gone) {
     const crossed = l.status === 'AUTO' || l.status === 'CONFIRMED';
     if (crossed) {
@@ -670,7 +708,9 @@ export async function closeRun(
         summary.missing.push({ code: l.code, product: l.product?.name ?? null, measure: slots.length > 1 ? (slots.find((s) => s.key === l.key)?.label ?? null) : null, reason: 'No apareció en la lectura de Insur: su stock y su costo no se tocaron.' });
       }
     }
-    await db.insurArticleLink.update({
+    marks.push(() =>
+      db.insurArticleLink
+        .update({
       where: { id: l.id },
       data: {
         missingSince: now,
@@ -678,8 +718,11 @@ export async function closeRun(
           ? { status: 'DOUBTFUL' as const, reason: 'No apareció en la última lectura de Insur.', candidates: (l.productId && l.key !== null ? [{ productId: l.productId, key: l.key }] : []) as Prisma.InputJsonValue, key: null }
           : {}),
       },
-    });
+        })
+        .then(() => undefined),
+    );
   }
+  await pool(marks, WRITERS);
   let sync: RunSummary['sync'] = null;
   if (!run.preview && summary.touched.length > 0) {
     const r = await syncStock(db, { publicationIds: await affectedPublications(db, summary.touched), userId: args.userId, note: 'Por la lectura del sistema de Insur.', budgetMs: SYNC_MS });
