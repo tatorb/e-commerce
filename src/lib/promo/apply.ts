@@ -28,6 +28,10 @@ const MAX_ATTEMPTS = 4;
 const WORKERS = 3;
 // Cuánto queda tomada una forma de cobro por la corrida que la está mandando.
 const CLAIM_MS = 10 * 60_000;
+// La ventana de precios de una publicación vale estas horas: pasado eso se relee antes de anotar.
+const WINDOW_FRESH_MS = 6 * HOUR;
+// Cuánto más que el tiempo de la vuelta se espera a que un producto termine de prepararse.
+const PREP_GRACE_MS = 4_000;
 
 
 export type DueAction = {
@@ -293,17 +297,30 @@ export async function applyDue(
       let promo: ProductPromo | null = null;
       if (actions.some((a) => a.action === 'ON')) {
         const productId = actions[0].productId;
-        promo = await loadProductPromo(db, args.accountId, productId);
-        if (promo) {
-          // Antes de anotar en una campaña se relee del canal la ventana de precios de hoy: lo que no entra en ella
-          // no se manda. También un intento anterior que quedó dudoso, por si entró.
-          const retry = [...new Set(actions.filter((d) => d.attempts > 0 || (d.action === 'ON' && d.kind === 'CAMPAIGN')).map((d) => d.publicationId))];
+        const prepare = async () => {
+          let loaded = await loadProductPromo(db, args.accountId, productId);
+          if (!loaded) return null;
+          // Antes de anotar en una campaña hace falta la ventana de precios del canal al día: lo que no entra en ella
+          // no se manda. Se relee la de las publicaciones que no se leyeron en las últimas horas, y la de un intento
+          // anterior que quedó dudoso, por si entró. Cada publicación por separado y todas a la vez.
+          const joining = [...new Set(actions.filter((d) => d.action === 'ON' && d.kind === 'CAMPAIGN').map((d) => d.publicationId))];
+          const seen = joining.length > 0 ? await db.channelPromotionItem.groupBy({ by: ['publicationId'], where: { publicationId: { in: joining } }, _min: { seenAt: true } }) : [];
+          const fresh = new Set(seen.filter((r) => r._min.seenAt && now.getTime() - r._min.seenAt.getTime() < WINDOW_FRESH_MS).map((r) => r.publicationId));
+          const retry = [...new Set([...joining.filter((id) => !fresh.has(id)), ...actions.filter((d) => d.attempts > 0).map((d) => d.publicationId)])];
           if (retry.length > 0) {
-            await refreshPublications(db, { accountId: args.accountId, publicationIds: retry, now }).catch(() => null);
-            promo = (await loadProductPromo(db, args.accountId, productId)) ?? promo;
+            await Promise.all(retry.map((id) => refreshPublications(db, { accountId: args.accountId, publicationIds: [id], now }).catch(() => null)));
+            loaded = (await loadProductPromo(db, args.accountId, productId)) ?? loaded;
           }
-          await evaluateProduct(db, { promo, settings, now });
+          await evaluateProduct(db, { promo: loaded, settings, now });
+          return loaded;
+        };
+        // Si la preparación no entra en el tiempo, el producto queda para la vuelta siguiente: lo que ya leyó no se pierde.
+        const waited = await Promise.race([prepare().then((v) => ({ v })), new Promise<null>((r) => setTimeout(() => r(null), Math.max(1_000, args.budgetMs - (Date.now() - started) + PREP_GRACE_MS)))]);
+        if (waited === null) {
+          result.pending += actions.length;
+          continue;
         }
+        promo = waited.v;
       }
       for (const [index, a] of actions.entries()) {
         if (late()) {
