@@ -158,7 +158,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     ]);
     // Se mandó el descuento nuevo, más grande, y nunca un 0 para apagar el anterior.
     expect(sent.map((s) => s.what)).toEqual(['discount', 'discount']);
-    sent.forEach((s, i) => expect(s.value).toBeGreaterThan(before[i]));
+    sent.forEach((s, i) => expect(Number(s.value)).toBeGreaterThan(Number(before[i])));
   });
 
   it('sin tramo siguiente, al terminar se saca el descuento', async () => {
