@@ -70,12 +70,17 @@ const classifySchema = z.object({
   // Por marca del producto (la de la ficha), las marcas de la competencia que cuentan: con lista, la regla y el precio
   // objetivo de "Pelea por precio" miran solo los competidores de esas marcas. Sin lista, cuentan todos.
   competitorBrands: z.record(z.string().trim().min(1).max(80), z.array(z.string().trim().min(1).max(80)).max(40)).default({}),
+  // Margen sobre el competidor: con "Pelea por precio", la base deja la forma sin cuotas a este % por encima del
+  // competidor más barato (0 es igualarlo), sin bajar del piso de rentabilidad.
+  competitorOverPct: z.number().min(0).max(100).default(10),
+  // Ese mismo margen para algunas marcas del producto (la de la ficha): { "Valeo": 5 }. Las demás usan el general.
+  competitorOverByBrand: z.record(z.string().trim().min(1).max(80), z.number().min(0).max(100)).default({}),
 });
 export type ClassifyRules = z.infer<typeof classifySchema>;
 
 // Calibrado con las ventas de una tienda de repuestos, donde vender pocas unidades es lo normal: madurada desde 3 en 90 días,
 // y "a liquidar" solo a mano. Lo que no vendió nada arranca como en crecimiento: un producto pasa a Automático porque alguien lo decide.
-const CLASSIFY: ClassifyRules = { newDays: 60, matureUnits90: 3, matureGrowthPct: 30, clearanceAuto: false, clearanceDays: 120, priceFightPct: 10, competitorDays: 14, competitorBrands: {} };
+const CLASSIFY: ClassifyRules = { newDays: 60, matureUnits90: 3, matureGrowthPct: 30, clearanceAuto: false, clearanceDays: 120, priceFightPct: 10, competitorDays: 14, competitorBrands: {}, competitorOverPct: 10, competitorOverByBrand: {} };
 
 const timingSchema = z.object({
   // Hasta cuántos días adelante se arma el almanaque.
@@ -165,4 +170,11 @@ export function countedBrands(rules: ClassifyRules, productBrand: string | null 
   const entry = Object.entries(rules.competitorBrands ?? {}).find(([brand]) => brandKey(brand) === mine);
   if (!entry || entry[1].length === 0) return null;
   return { keys: new Set(entry[1].map(brandKey)), names: entry[1] };
+}
+
+/** Cuánto por encima del competidor más barato queda la forma sin cuotas de un producto de esa marca, en %. */
+export function competitorOverPct(rules: ClassifyRules, productBrand: string | null | undefined): number {
+  const mine = brandKey(productBrand);
+  const entry = mine ? Object.entries(rules.competitorOverByBrand ?? {}).find(([brand]) => brandKey(brand) === mine) : undefined;
+  return entry ? entry[1] : (rules.competitorOverPct ?? 10);
 }

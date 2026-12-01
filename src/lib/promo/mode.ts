@@ -132,7 +132,7 @@ async function plannedBy(db: Db, accountId: string, promo: ProductPromo, now: Da
     events: await loadEvents(db, accountId, today),
     campaigns: campaignInfos(promo.campaigns),
     hasSales: [...sold.values()].some((n) => n > 0),
-    ...competitorMargins(promo),
+    ...competitorMargins(promo, settings.rules.classify),
     existing: [],
   });
   return { groups: new Set(planned.filter((s) => s.group).map((s) => s.group!)), base: planned.some((s) => s.kind === 'OWN_DISCOUNT') };

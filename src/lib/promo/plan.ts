@@ -1,6 +1,7 @@
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { decideCampaign, decideOwnDiscount, decideVolume, marginAt, type Decision, type OutReason } from '@/domain/promo/entry';
 import { diffSlots, planSlots, type CalendarEvent, type ChannelCampaignInfo, type EventTier, type ExistingSlot, type Layer, type PlannedSlot, type SlotKind } from '@/domain/promo/plan';
+import { competitorOverPct, type ClassifyRules } from '@/domain/promo/rules';
 import { unitsLast90 } from '@/lib/sales/units';
 import { loadProductPromo, type ProductPromo, type PromoOption, type StoredCampaign } from './product';
 import { loadPromoSettings, PromoError, type PromoSettings } from './settings';
@@ -57,13 +58,18 @@ export function campaignInfos(campaigns: StoredCampaign[]): ChannelCampaignInfo[
   return [...byGroup.values()];
 }
 
-/** Lo que deja igualar al competidor más barato y lo que deja hoy el precio publicado, medido en la forma sin cuotas. */
-export function competitorMargins(promo: ProductPromo): { competitorMarginPct: number | null; listMarginPct: number | null } {
+/**
+ * Lo que deja quedar al margen sobre el competidor más barato que piden las reglas (por defecto, 10 % por encima)
+ * y lo que deja hoy el precio publicado, medido en la forma sin cuotas.
+ */
+export function competitorMargins(promo: ProductPromo, classify: ClassifyRules): { competitorMarginPct: number | null; listMarginPct: number | null; competitorOverPct: number } {
+  const over = competitorOverPct(classify, promo.brand);
   const flat = promo.options.find((o) => o.plan === 0 && o.eco.cost !== null && o.eco.listPrice !== null);
-  if (!flat) return { competitorMarginPct: null, listMarginPct: null };
+  if (!flat) return { competitorMarginPct: null, listMarginPct: null, competitorOverPct: over };
   return {
-    competitorMarginPct: promo.competitor ? marginAt(flat.eco, promo.competitor.price) : null,
+    competitorMarginPct: promo.competitor ? marginAt(flat.eco, Math.round(promo.competitor.price * (1 + over / 100))) : null,
     listMarginPct: marginAt(flat.eco, flat.eco.listPrice!),
+    competitorOverPct: over,
   };
 }
 
@@ -231,6 +237,8 @@ export type PlanResult = {
   skipped: string | null;
   created: number;
   updated: number;
+  // De las cambiadas, las que cambian de rentabilidad buscada: las que mueven el precio.
+  repriced: number;
   removed: number;
   slots: number;
 };
@@ -248,7 +256,7 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   if (!promo) throw new PromoError('El producto no es de esta cuenta.');
   const settings = await loadPromoSettings(db, args.accountId);
   const today = startOfDay(now, account.timezone);
-  const result: PlanResult = { productId: promo.productId, name: promo.name, skipped: null, created: 0, updated: 0, removed: 0, slots: 0 };
+  const result: PlanResult = { productId: promo.productId, name: promo.name, skipped: null, created: 0, updated: 0, repriced: 0, removed: 0, slots: 0 };
   const rows = await db.promotionSlot.findMany({ where: { productId: promo.productId, finish: { gt: now } }, include: { items: true } });
   const existing = rows.map((s) => existingOf(s, now));
   let planned: PlannedSlot[] = [];
@@ -265,7 +273,7 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
       events: await loadEvents(db, args.accountId, today),
       campaigns: campaignInfos(promo.campaigns),
       hasSales: [...sold.values()].some((n) => n > 0),
-      ...competitorMargins(promo),
+      ...competitorMargins(promo, settings.rules.classify),
       existing,
     });
   }
@@ -278,6 +286,7 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
     const old = rows.find((r) => r.id === u.id)!;
     return old.start.getTime() !== u.slot.start.getTime() || old.finish.getTime() !== u.slot.finish.getTime() || Number(old.targetMarginPct) !== u.slot.targetMarginPct || old.name !== u.slot.name;
   }).length;
+  result.repriced = diff.update.filter((u) => Number(rows.find((r) => r.id === u.id)!.targetMarginPct) !== u.slot.targetMarginPct).length;
   result.slots = existing.length - diff.remove.length + diff.create.length;
   if (args.preview) return result;
 

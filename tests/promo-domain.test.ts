@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { PRICING_DEFAULTS, marginOf } from '@/domain/pricing';
 import { decideCampaign, decideOwnDiscount, decideVolume, marginAt, priceForMargin, volumeEffectivePct, type Invite, type OptionEconomics } from '@/domain/promo/entry';
 import { diffSlots, eventOf, layerOfType, planSlots, targetMargin, type CalendarEvent, type ExistingSlot, type PlanInput } from '@/domain/promo/plan';
-import { DEFAULT_RULES, DEFAULT_THRESHOLDS, patchRules, readRules, thresholdsProblem } from '@/domain/promo/rules';
+import { DEFAULT_RULES, competitorOverPct, DEFAULT_THRESHOLDS, patchRules, readRules, thresholdsProblem } from '@/domain/promo/rules';
 import { NO_TAGS, objectiveOf, readTags, tagsText } from '@/domain/promo/tags';
 import { parsePromotionItems, parseSellerPromotions } from '@/channels/mercadolibre/promotions';
 import { proposeCompetition, proposeLifecycle, type ProductFacts } from '@/domain/promo/classify';
@@ -201,6 +201,16 @@ describe('promociones: el almanaque', () => {
     expect(targetMargin(null, DEFAULT_THRESHOLDS)).toBe(15);
   });
 
+  it('el margen sobre el competidor: el general, o el de la marca del producto', () => {
+    const rules = { ...DEFAULT_RULES.classify, competitorOverPct: 10, competitorOverByBrand: { Valeo: 5, 'Ks ': 0 } };
+    expect(competitorOverPct(rules, 'Persan')).toBe(10);
+    expect(competitorOverPct(rules, 'VALEO')).toBe(5);
+    expect(competitorOverPct(rules, 'ks')).toBe(0);
+    expect(competitorOverPct(rules, null)).toBe(10);
+    // Unas reglas guardadas antes de que existiera el dato usan 10.
+    expect(readRules({ classify: { newDays: 30 } }).classify).toMatchObject({ newDays: 30, competitorOverPct: 10, competitorOverByBrand: {} });
+  });
+
   it('la competencia prende la base y fija cuánto baja', () => {
     // Madurada no lleva base, salvo que pelee por precio y el competidor esté más barato.
     const mature = { ...NO_TAGS, lifecycle: 'MATURE' as const, competition: 'PRICE_FIGHT' as const };
@@ -209,6 +219,9 @@ describe('promociones: el almanaque', () => {
     expect(fight[0]).toMatchObject({ targetMarginPct: 17, name: 'Descuento propio, para igualar a la competencia' });
     // Nunca debajo del piso, aunque el competidor esté más abajo.
     expect(planSlots(input({ tags: mature, competitorMarginPct: 4, events: [] })).find((s) => s.layer === 'BASE')!.targetMarginPct).toBe(10);
+    // Con margen sobre el competidor, el nombre dice a cuánto queda; si frena en el piso, también.
+    expect(planSlots(input({ tags: mature, competitorMarginPct: 17, competitorOverPct: 10, events: [] })).find((s) => s.layer === 'BASE')!.name).toBe('Descuento propio, para quedar 10 % arriba de la competencia');
+    expect(planSlots(input({ tags: mature, competitorMarginPct: 4, competitorOverPct: 10, events: [] })).find((s) => s.layer === 'BASE')!.name).toBe('Descuento propio, por la competencia: al piso de rentabilidad');
     // Si ya está más barata que el competidor, no hace falta base.
     expect(planSlots(input({ tags: mature, competitorMarginPct: 35, events: [] }))).toEqual([]);
   });

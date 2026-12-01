@@ -242,7 +242,7 @@ const getSettings = defineTool({
         freno_de_emergencia: s.paused,
         reglas: s.rules,
         como_leer_las_reglas:
-          'recipes: la receta de cada ciclo de vida (NEW nueva, GROWING en crecimiento, MATURE madurada, CLEARANCE a liquidar): base (descuento propio), baseMarginPct, baseSteps (a tantos días o menos del próximo evento, esa rentabilidad), events (always, with_sales, never), eventMarginPct, peaks (relámpago y oferta del día), peakMarginPct, volume (por cantidad). Una rentabilidad en null es la saludable. classify: los números de la regla que propone etiquetas (newDays, matureUnits90, matureGrowthPct, growingMinUnits90: con menos ventas que esas en 90 días queda sin ciclo de vida; clearanceAuto: si la regla propone a liquidar; clearanceDays, priceFightPct, competitorDays; competitorBrands: por marca del producto, la de la ficha, las marcas de la competencia que cuentan, por ejemplo {"RIK": ["Mahle", "Perfect Circle", "NPR", "Centrinel"]}: con lista, la regla de competencia y el precio a igualar de Pelea por precio miran solo los competidores cargados con esas marcas; si ninguno es de esas marcas, propone Sin competencia; una marca sin lista usa todos. Al cambiarlo se manda el objeto entero, con todas las marcas). timing: horizonDays, baseDays, pushStepPct, baseOverEventPct, stockMin, joinLeadDays, measureDays, reclassifyDays.',
+          'recipes: la receta de cada ciclo de vida (NEW nueva, GROWING en crecimiento, MATURE madurada, CLEARANCE a liquidar): base (descuento propio), baseMarginPct, baseSteps (a tantos días o menos del próximo evento, esa rentabilidad), events (always, with_sales, never), eventMarginPct, peaks (relámpago y oferta del día), peakMarginPct, volume (por cantidad). Una rentabilidad en null es la saludable. classify: los números de la regla que propone etiquetas (newDays, matureUnits90, matureGrowthPct, growingMinUnits90: con menos ventas que esas en 90 días queda sin ciclo de vida; clearanceAuto: si la regla propone a liquidar; clearanceDays, priceFightPct, competitorDays; competitorBrands: por marca del producto, la de la ficha, las marcas de la competencia que cuentan, por ejemplo {"RIK": ["Mahle", "Perfect Circle", "NPR", "Centrinel"]}: con lista, la regla de competencia y el precio a igualar de Pelea por precio miran solo los competidores cargados con esas marcas; si ninguno es de esas marcas, propone Sin competencia; una marca sin lista usa todos. Al cambiarlo se manda el objeto entero, con todas las marcas; competitorOverPct: el margen sobre el competidor, en %: con Pelea por precio, la franja base deja la forma sin cuotas a ese % por encima del competidor más barato, sin bajar del piso de rentabilidad (por defecto 10; 0 es igualarlo), y las otras formas de cobro salen de la misma rentabilidad; competitorOverByBrand: ese margen para algunas marcas del producto, por ejemplo {\"Valeo\": 5}, las demás usan el general; se manda el objeto entero). timing: horizonDays, baseDays, pushStepPct, baseOverEventPct, stockMin, joinLeadDays, measureDays, reclassifyDays.',
         invitaciones_leidas: when(s.sweptAt, account),
         ultima_clasificacion: when(s.classifiedAt, account),
         corridas_automaticas: {
@@ -635,14 +635,19 @@ const generate = defineTool({
   name: 'generate_promotion_plan',
   section: 'promociones',
   title: 'Armar el almanaque de promociones',
-  description: `Arma o rearma el almanaque de unos productos, de hoy en adelante: las franjas que les tocan por sus etiquetas (la receta de su ciclo de vida), el calendario de eventos y las campañas a las que el canal los invita, y decide para cada forma de cobro de cada medida si entra, a qué precio y con qué rentabilidad, o por qué queda afuera. Las seis formas de cobro siguen el mismo almanaque; la que no puede entrar a una campaña queda afuera de esa, con el motivo. Lo que ya empezó, lo que ya se mandó al canal y lo decidido a mano no se toca. Solo para productos en Automático (set_promotion_mode): en Manual el almanaque lo arma una persona y esto no lo toca. No sube nada al canal en el momento: la app lo ejecuta sola en cada fecha, salvo con el freno de emergencia puesto, y con apply_promotion_changes se manda ahora. Con solo_mostrar, cuenta lo que cambiaría sin guardar. Un producto sin ciclo de vida no lleva almanaque.`,
-  input: z.object({ cuenta: accountArg, ...productsArg, solo_mostrar: z.boolean().optional() }),
+  description: `Arma o rearma el almanaque de unos productos, de hoy en adelante: las franjas que les tocan por sus etiquetas (la receta de su ciclo de vida), el calendario de eventos y las campañas a las que el canal los invita, y decide para cada forma de cobro de cada medida si entra, a qué precio y con qué rentabilidad, o por qué queda afuera. Las seis formas de cobro siguen el mismo almanaque; la que no puede entrar a una campaña queda afuera de esa, con el motivo. Lo que ya empezó, lo que ya se mandó al canal y lo decidido a mano no se toca. Solo para productos en Automático (set_promotion_mode): en Manual el almanaque lo arma una persona y esto no lo toca. No sube nada al canal en el momento: la app lo ejecuta sola en cada fecha, salvo con el freno de emergencia puesto, y con apply_promotion_changes se manda ahora. Con solo_mostrar, cuenta lo que cambiaría sin guardar; cambian_de_rentabilidad son las franjas que mueven el precio. Un producto sin ciclo de vida no lleva almanaque.`,
+  input: z.object({
+    cuenta: accountArg,
+    ...productsArg,
+    solo_mostrar: z.boolean().optional(),
+    desde: z.number().int().min(0).optional().describe('Cuántos productos saltear, para seguir cuando no entraron todos. Con solo_mostrar hace falta: sin guardar, la lista no avanza sola.'),
+  }),
   readOnly: false,
   destructive: false,
   run: (ctx, args) =>
     run(async () => {
       const account = await resolveAccount(ctx, args.cuenta);
-      const productIds = await resolveProducts(ctx, account, args);
+      const productIds = (await resolveProducts(ctx, account, args)).slice(args.desde ?? 0);
       const started = Date.now();
       const done = [];
       const left: string[] = [];
@@ -655,8 +660,8 @@ const generate = defineTool({
       }
       return {
         guardado: args.solo_mostrar !== true,
-        productos: done.map((r) => ({ producto: r.name, ...(r.skipped ? { no_se_armo: r.skipped } : { franjas: r.slots, nuevas: r.created, cambiadas: r.updated, sacadas: r.removed }) })),
-        ...(left.length > 0 ? { quedan: left.length, aviso: 'No entraron todos en esta vuelta: volvé a llamar con el mismo pedido; los que ya se armaron no cambian.' } : {}),
+        productos: done.map((r) => ({ producto: r.name, ...(r.skipped ? { no_se_armo: r.skipped } : { franjas: r.slots, nuevas: r.created, cambiadas: r.updated, cambian_de_rentabilidad: r.repriced, sacadas: r.removed }) })),
+        ...(left.length > 0 ? { quedan: left.length, seguir_desde: (args.desde ?? 0) + done.length, aviso: 'No entraron todos en esta vuelta: volvé a llamar con el mismo pedido y desde = seguir_desde.' } : {}),
       };
     }),
 });

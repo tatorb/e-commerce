@@ -91,8 +91,11 @@ export type PlanInput = {
   campaigns: ChannelCampaignInfo[];
   // Si vendió en los últimos 90 días.
   hasSales: boolean;
-  // La rentabilidad que deja igualar al competidor más barato, comparado contra el sin cuotas. Null si no hay competidor o no pelea por precio.
+  // La rentabilidad que deja la forma sin cuotas al precio que piden las reglas frente al competidor más barato
+  // (ese competidor más el margen sobre el competidor). Null si no hay competidor.
   competitorMarginPct: number | null;
+  // Ese margen sobre el competidor, en %, para nombrar la franja. Sin dato, 0: igualarlo.
+  competitorOverPct?: number;
   // La rentabilidad que deja hoy el precio publicado sin cuotas, para saber si la competencia pide base.
   listMarginPct: number | null;
   existing: ExistingSlot[];
@@ -168,7 +171,7 @@ export function planSlots(input: PlanInput): PlannedSlot[] {
       const overEvent = fromRecipe !== null && next ? Math.max(fromRecipe, eventMargin + rules.timing.baseOverEventPct) : fromRecipe;
       const fromFight = fight ? Math.max(t.floorMarginPct, Math.round(input.competitorMarginPct! * 100) / 100) : null;
       const margin = overEvent !== null && fromFight !== null ? Math.min(overEvent, fromFight) : (overEvent ?? fromFight)!;
-      out.push({ layer: 'BASE', kind: 'OWN_DISCOUNT', group: null, name: fromFight !== null && margin === fromFight ? 'Descuento propio, para igualar a la competencia' : 'Descuento propio', eventId: null, start: cursor, finish, targetMarginPct: margin });
+      out.push({ layer: 'BASE', kind: 'OWN_DISCOUNT', group: null, name: fromFight !== null && margin === fromFight ? fightName(input.competitorOverPct ?? 0, fromFight === t.floorMarginPct && input.competitorMarginPct! < t.floorMarginPct) : 'Descuento propio', eventId: null, start: cursor, finish, targetMarginPct: margin });
       cursor = finish;
     }
   }
@@ -176,6 +179,12 @@ export function planSlots(input: PlanInput): PlannedSlot[] {
 }
 
 /** Con qué franja existente se corresponde una planeada: la misma campaña, la misma fecha propia o el mismo tramo de base. */
+/** El nombre de la base que sale de la competencia: a cuánto del competidor queda, o que frenó en el piso. */
+function fightName(overPct: number, atFloor: boolean): string {
+  if (atFloor) return 'Descuento propio, por la competencia: al piso de rentabilidad';
+  return overPct > 0 ? `Descuento propio, para quedar ${overPct.toLocaleString('es-AR')} % arriba de la competencia` : 'Descuento propio, para igualar a la competencia';
+}
+
 export const slotKey = (s: { layer: Layer; kind: SlotKind; group: string | null; eventId: string | null; start: Date }) =>
   s.kind === 'OWN_DISCOUNT' ? (s.layer === 'EVENT' ? `own:${s.eventId}` : `base:${s.start.toISOString().slice(0, 10)}`) : `${s.kind}:${s.group}`;
 

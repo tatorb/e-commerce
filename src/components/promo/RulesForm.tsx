@@ -53,6 +53,12 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
       .map(([brand, list]) => `${brand}: ${list.join(', ')}`)
       .join('\n'),
   );
+  // Una marca por renglón: "Valeo: 5".
+  const [overByBrand, setOverByBrand] = useState(() =>
+    Object.entries(rules.classify.competitorOverByBrand ?? {})
+      .map(([brand, pct]) => `${brand}: ${pct}`)
+      .join('\n'),
+  );
   const [timing, setTiming] = useState(() => Object.fromEntries(Object.entries(rules.timing).map(([k, v]) => [k, String(v)])) as Record<keyof PromoRules['timing'], string>);
   const setRecipe = (l: Lifecycle, patch: Partial<(typeof recipes)[Lifecycle]>) => setRecipes((r) => ({ ...r, [l]: { ...r[l], ...patch } }));
 
@@ -83,7 +89,7 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
         classify: {
           ...Object.fromEntries(
             Object.entries(classify)
-              .filter(([k]) => k !== 'clearanceAuto' && k !== 'competitorBrands')
+              .filter(([k]) => k !== 'clearanceAuto' && k !== 'competitorBrands' && k !== 'competitorOverByBrand')
               .map(([k, v]) => [k, num(v)]),
           ),
           clearanceAuto,
@@ -94,6 +100,13 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
               .filter((parts) => parts.length >= 2 && parts[0].trim())
               .map(([brand, ...rest]) => [brand.trim(), rest.join(':').split(',').map((x) => x.trim()).filter(Boolean)] as const)
               .filter(([, list]) => list.length > 0),
+          ),
+          competitorOverByBrand: Object.fromEntries(
+            overByBrand
+              .split('\n')
+              .map((line) => line.split(':'))
+              .filter((parts) => parts.length >= 2 && parts[0].trim() && parts[1].trim() !== '')
+              .map(([brand, pct]) => [brand.trim(), num(pct)] as const),
           ),
         },
         timing: Object.fromEntries(Object.entries(timing).map(([k, v]) => [k, num(v)])),
@@ -217,6 +230,7 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
             {clearanceAuto ? <Field label="A liquidar" suffix="días sin vender" value={classify.clearanceDays} onChange={(v) => setClassify((c) => ({ ...c, clearanceDays: v }))} hint="Sin ventas en ese plazo y con stock." /> : null}
           </div>
           <Field label="Pelea por precio" suffix="%" value={classify.priceFightPct} onChange={(v) => setClassify((c) => ({ ...c, priceFightPct: v }))} hint="El competidor más barato está a este % o menos por encima del sin cuotas." />
+          <Field label="Margen sobre el competidor" suffix="%" value={classify.competitorOverPct} onChange={(v) => setClassify((c) => ({ ...c, competitorOverPct: v }))} hint="Con «Pelea por precio», la base deja la forma sin cuotas a este % por encima del competidor más barato, sin bajar del piso. 0 es igualarlo." />
           <Field label="Relevar la competencia" suffix="días" value={classify.competitorDays} onChange={(v) => setClassify((c) => ({ ...c, competitorDays: v }))} hint="Cada cuánto hay que volver a mirar los precios de la competencia." />
           <label className="block space-y-1 text-sm sm:col-span-2">
             <span className="font-medium">Marcas de competencia que cuentan</span>
@@ -229,6 +243,16 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
             <span className="block text-xs text-muted-foreground">
               Una marca de producto por renglón, con las marcas de la competencia contra las que se compara. Para esa marca, «Pelea por precio» mira solo los competidores cargados con esas marcas. Una marca sin renglón se compara contra todos.
             </span>
+          </label>
+          <label className="block space-y-1 text-sm sm:col-span-2">
+            <span className="font-medium">Margen sobre el competidor, por marca</span>
+            <textarea
+              className="min-h-16 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+              value={overByBrand}
+              onChange={(e) => setOverByBrand(e.target.value)}
+              placeholder="Valeo: 5"
+            />
+            <span className="block text-xs text-muted-foreground">Una marca de producto por renglón, con su %. Las marcas sin renglón usan el margen general.</span>
           </label>
         </div>
       </SectionCard>
