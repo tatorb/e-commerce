@@ -171,6 +171,8 @@ export async function loadProductPromo(db: Db, accountId: string, productId: str
         const push = (plan: InstallmentPlan | null, o: (typeof m.modes)[number]['options'][number]) => {
           if (options.some((x) => x.publicationId === o.id)) return;
           const eco: OptionEconomics = { cost: g.cost, params: table.params, plan, listPrice: o.priceNow };
+          // Una publicación entra una sola vez, aunque la tabla la traiga por dos lados.
+          if (options.some((x) => x.publicationId === o.id)) return;
           options.push({
             publicationId: o.id,
             externalId: o.externalId,
