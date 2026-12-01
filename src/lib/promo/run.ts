@@ -26,6 +26,8 @@ const SWEEP_EVERY_MS = 6 * HOUR;
 const RUN_STALE_MS = 90_000;
 // De cada corrida, la parte del tiempo que se reserva para leer invitaciones, armar almanaques y medir.
 const REST_SHARE = 0.25;
+// Cuánto de cada vuelta se usa, como mucho, en rearmar almanaques por un cambio de precio.
+const REPLAN_MS = 6_000;
 // Reclasificar la cuenta entera es largo: solo arranca con este tiempo por delante, en una vuelta sin ofertas esperando.
 const CLASSIFY_NEEDS_MS = 25_000;
 // Las corridas se guardan estos días.
@@ -61,7 +63,7 @@ export async function promotionsPass(db: Db, args: { budgetMs: number; trigger?:
     let more = false;
     try {
       // 0. Los productos en Automático a los que les cambió el precio: su almanaque se rearma antes de mandar nada.
-      const replanned = await replanChangedPrices(db, { accountId: a.accountId, now, limit: 15 }).catch((e) => {
+      const replanned = await replanChangedPrices(db, { accountId: a.accountId, now, limit: 15, budgetMs: REPLAN_MS }).catch((e) => {
         console.error('Promociones: no se pudo rearmar por un cambio de precio.', e instanceof Error ? e.message : e);
         return 0;
       });

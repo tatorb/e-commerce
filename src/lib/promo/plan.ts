@@ -281,8 +281,9 @@ export async function evaluateProduct(db: Db, args: { promo: ProductPromo; setti
  * Rearma el almanaque de los productos en Automático a los que se les guardó un precio después del último armado:
  * sus casilleros quedan decididos con el precio nuevo, listos para la próxima corrida. productIds: solo esos.
  */
-export async function replanChangedPrices(db: Db, args: { accountId: string; productIds?: string[]; now?: Date; limit?: number }): Promise<number> {
+export async function replanChangedPrices(db: Db, args: { accountId: string; productIds?: string[]; now?: Date; limit?: number; budgetMs?: number }): Promise<number> {
   const now = args.now ?? new Date();
+  const started = Date.now();
   const rows = await db.$queryRaw<{ productId: string }[]>`
     SELECT pp."productId"
     FROM product_promotions pp
@@ -294,6 +295,12 @@ export async function replanChangedPrices(db: Db, args: { accountId: string; pro
       )
     LIMIT ${args.limit ?? 50}`;
   const ids = rows.map((r) => r.productId).filter((id) => !args.productIds || args.productIds.includes(id));
-  for (const productId of ids) await generatePlan(db, { accountId: args.accountId, productId, now });
-  return ids.length;
+  let done = 0;
+  for (const productId of ids) {
+    // Lo que no entra en el tiempo lo rearma la vuelta siguiente.
+    if (args.budgetMs !== undefined && Date.now() - started > args.budgetMs) break;
+    await generatePlan(db, { accountId: args.accountId, productId, now });
+    done++;
+  }
+  return done;
 }
