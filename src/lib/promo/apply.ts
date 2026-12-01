@@ -40,7 +40,7 @@ const WINDOW_FRESH_MS = 6 * HOUR;
 // Cuánto más que el tiempo de la vuelta se espera a que un producto termine de prepararse.
 const PREP_GRACE_MS = 4_000;
 // Cuánto se espera, como mucho, la lectura de las ventanas de precios de un producto antes de seguir con lo demás.
-const REFRESH_CAP_MS = 10_000;
+const REFRESH_CAP_MS = 7_000;
 
 
 export type DueAction = {
@@ -219,7 +219,7 @@ async function send(db: Db, a: DueAction, item: ItemRow, ctx: { accountId: strin
   }
 }
 
-export type ApplyResult = { done: AppliedAction[]; pending: number; due: number; ahead: number; transient: number; skipped: { itemId: string; publicationId: string; externalId: string | null; name: string; why: string }[] };
+export type ApplyResult = { done: AppliedAction[]; pending: number; due: number; ahead: number; transient: number; slow: string[]; skipped: { itemId: string; publicationId: string; externalId: string | null; name: string; why: string }[] };
 
 /**
  * Hace lo que toca ahora, hasta budgetMs. auto: lo hace la app sola (queda
@@ -235,7 +235,7 @@ export async function applyDue(
   const settings = await loadPromoSettings(db, args.accountId);
   const due = await dueActions(db, { ...args, joinLeadDays: settings.rules.timing.joinLeadDays, now });
   // due: lo vigente hoy. ahead: las campañas a las que se entra por adelantado. transient: fallas pasajeras del canal.
-  const result: ApplyResult = { done: [], pending: 0, skipped: [], due: due.filter((d) => d.current).length, ahead: due.filter((d) => !d.current).length, transient: 0 };
+  const result: ApplyResult = { done: [], pending: 0, skipped: [], due: due.filter((d) => d.current).length, ahead: due.filter((d) => !d.current).length, transient: 0, slow: [] };
   const ctx = { accountId: args.accountId, userId: args.userId, now };
   // Por producto, en el orden en que tocan: varios productos a la vez, y dentro de cada uno, de a una.
   const groups = new Map<string, DueAction[]>();
@@ -362,7 +362,7 @@ export async function applyDue(
                 }),
               );
               await Promise.race([reading, sleep(REFRESH_CAP_MS)]);
-              loaded = (await loadProductPromo(db, args.accountId, productId)) ?? loaded;
+              if (read.size > 0) loaded = (await loadProductPromo(db, args.accountId, productId)) ?? loaded;
             }
             await evaluateProduct(db, { promo: loaded, settings, now });
             // Las campañas de las publicaciones cuya ventana no se llegó a leer a tiempo quedan para la vuelta siguiente.
@@ -371,6 +371,7 @@ export async function applyDue(
           // Si la preparación no entra en el tiempo, el producto queda para la vuelta siguiente: lo que ya leyó no se pierde.
           const waited = await Promise.race([prepare().then((v) => ({ v })), new Promise<null>((r) => setTimeout(() => r(null), Math.max(1_000, args.budgetMs - (Date.now() - started) + PREP_GRACE_MS)))]);
           if (waited === null) {
+            result.slow.push(actions[0].productName);
             result.pending += actions.length;
             continue;
           }
@@ -389,6 +390,7 @@ export async function applyDue(
           await one(a, promo);
         }
       } catch (e) {
+        result.slow.push(`${actions[0].productName} (${e instanceof Error ? e.message.replace(/\s+/g, ' ').slice(0, 160) : 'error'})`);
         result.pending += actions.length;
         console.error('Promociones: un producto no se pudo trabajar en esta vuelta.', actions[0].productId, e instanceof Error ? e.message.slice(0, 300) : e);
       }

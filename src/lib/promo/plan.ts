@@ -148,6 +148,8 @@ export function decideItem(args: {
   return done(d, { ref: invite?.ref ?? null });
 }
 
+const sameNumber = (a: { toString(): string } | null, b: number | null) => (a === null || b === null ? a === null && b === null : Math.abs(Number(a.toString()) - b) < 0.005);
+
 /** Guarda lo decidido para cada forma de cobro de una franja. Lo que ya se hizo en el canal o se sacó a mano no se pisa. */
 export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: ProductPromo; settings: PromoSettings; now: Date; redecide?: boolean; reset?: boolean }): Promise<void> {
   const { slot, promo, settings, now } = args;
@@ -201,7 +203,23 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
       // Si ya estaba en el canal sin que la app lo mandara, cuenta desde que se vio.
       ...(inChannel && !applied ? { appliedAt: now, measureAt: new Date(now.getTime() + settings.rules.timing.measureDays * DAY) } : {}),
     };
-    if (prev) await db.promotionSlotItem.update({ where: { id: prev.id }, data });
+    if (prev) {
+      // Si quedó decidido igual que antes no se escribe nada: un producto con muchas publicaciones y muchas franjas
+      // son cientos de casilleros, y volver a guardarlos todos en cada vuelta lo dejaba sin tiempo para mandar.
+      const same =
+        !rejected &&
+        !('appliedAt' in data) &&
+        prev.state === data.state &&
+        prev.capped === data.capped &&
+        prev.reason === data.reason &&
+        prev.reasonText === data.reasonText &&
+        prev.ref === data.ref &&
+        prev.stock === data.stock &&
+        sameNumber(prev.price, data.price) &&
+        sameNumber(prev.discountPct, data.discountPct) &&
+        sameNumber(prev.marginPct, data.marginPct);
+      if (!same) await db.promotionSlotItem.update({ where: { id: prev.id }, data });
+    }
     else await db.promotionSlotItem.create({ data: { slotId: slot.id, publicationId: o.publicationId, ...data } });
   }
 }

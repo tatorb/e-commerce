@@ -75,6 +75,7 @@ export async function promotionsPass(db: Db, args: { budgetMs: number; trigger?:
         const r = await applyDue(db, { accountId: a.accountId, auto: true, userId: null, budgetMs: left() * (1 - REST_SHARE), now });
         row.due = r.due;
         if (r.ahead > 0) notes.push(`Además, ${r.ahead} para anotar por adelantado en campañas que empiezan en los próximos días.`);
+        if (r.slow.length > 0) notes.push(`No se llegó a trabajar en esta vuelta: ${r.slow.slice(0, 5).join('; ')}.`);
         if (r.transient > 0) notes.push(`El canal falló ${r.transient} ${r.transient === 1 ? 'vez' : 'veces'}: se reintenta en unos minutos.`);
         row.applied = r.done.filter((d) => d.ok).length;
         row.failed = r.done.filter((d) => !d.ok).length;
