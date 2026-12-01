@@ -33,7 +33,7 @@ No muevas ni borres la carpeta después: Chrome la lee de ahí. Para actualizarl
 
 - A la app le manda solo los artículos que coinciden con un producto de la app, y un listado informativo de los que tienen stock y son de una marca que la app ya tiene.
 - De cada artículo manda el código, la medida, la marca, el rubro, el detalle, el stock de Córdoba, el stock de Santa Fe y el costo de reposición. El depósito Rosario no se suma.
-- No manda el precio del proveedor, el precio de lista ni el precio final. Si el costo es mayor que el precio del proveedor, avisa que el costo es sospechoso, sin mandar ese precio.
+- No manda ni mira el precio del proveedor, el precio de lista ni el precio final. Si un costo se carga solo o espera aprobación lo decide la app, comparándolo con el costo que ya tiene.
 - Los precios viven en la memoria mientras dura la corrida y se descartan. No se guardan en Chrome.
 
 ## Probarla sin Insur

@@ -5,7 +5,6 @@ import {
   branchTargets,
   catalogKeys,
   checkCost,
-  COST_AGAINST_TEXT,
   depositOf,
   depositUnits,
   fichaChanges,
@@ -555,6 +554,9 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
 
   const applies: (() => Promise<void>)[] = [];
   let late = 0;
+  // Los costos que esperan aprobación, y los que ya no esperan nada.
+  const waitingCosts: { insurId: number; cost: number; note: string }[] = [];
+  const settledCosts: number[] = [];
   for (const [productId, entries] of byProduct) {
     const p = products.get(productId)!;
     const starting = p.stockSince === null;
@@ -589,21 +591,20 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
         if (stockChanged) stockLoads[0][key] = after;
       }
       if (partial) stockChanged = false;
-      const cost = checkCost({ cost: a.cost, suspicious: a.suspicious, current: costOf(costs, general, key) });
+      const cost = checkCost({ cost: a.cost, current: costOf(costs, general, key) });
       const measure = slotLabel(p, key);
       if (!cost.apply) {
         suspicious++;
-        // Sin montos: cómo queda contra el costo de la app y, a grandes rasgos, contra el precio del proveedor.
-        const notes = [cost.reason];
-        if (cost.against) {
-          summary.suspiciousAgainst[cost.against]++;
-          notes.push(COST_AGAINST_TEXT[cost.against]);
-          if (a.timesSupplier) notes.push(`El costo es ${a.timesSupplier} veces el precio del proveedor.`);
-        }
-        push(summary.suspicious, { code: a.code, product: p.name, measure, reason: notes.join(' ') });
+        if (cost.against) summary.suspiciousAgainst[cost.against]++;
+        // Sin montos: solo el motivo.
+        push(summary.suspicious, { code: a.code, product: p.name, measure, reason: cost.reason });
+        // El que espera aprobación queda guardado en su cruce, para cargarlo sin volver a leer Insur.
+        if (cost.pending !== undefined) waitingCosts.push({ insurId: a.id, cost: cost.pending, note: cost.reason });
+        else settledCosts.push(a.id);
       } else if (cost.changed) {
         costLoads[key] = cost.cost;
         costChanges++;
+        settledCosts.push(a.id);
         if (cost.big) summary.bigCosts++;
       }
       const jump = stockChanged && stockJumps(before, after);
@@ -650,6 +651,13 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
     });
   }
   await pool(applies, APPLIERS);
+  if (!run.preview) {
+    await pool(
+      waitingCosts.map((w) => () => db.insurArticleLink.updateMany({ where: { accountId: args.accountId, insurId: w.insurId }, data: { pendingCost: w.cost, pendingNote: w.note } }).then(() => undefined)),
+      WRITERS,
+    );
+    if (settledCosts.length > 0) await db.insurArticleLink.updateMany({ where: { accountId: args.accountId, insurId: { in: settledCosts }, pendingCost: { not: null } }, data: { pendingCost: null, pendingNote: null } });
+  }
   if (late > 0 && errors.length < 200) errors.push(`${late} ${late === 1 ? 'producto quedó' : 'productos quedaron'} sin cargar en esta tanda por tiempo: los carga la próxima corrida.`);
 
   // Las tareas de esas ventas se cierran solas, si ya no les queda nada por elegir.
@@ -1014,4 +1022,56 @@ export async function findSlot(db: Db, args: { accountId: string; product: strin
   const slot = wanted ? p.slots.find((s) => s.key === wanted || plain(s.label) === plain(wanted) || plain(s.measure) === plain(wanted) || normPart(s.sku) === normPart(wanted)) : !byId && byPart.length === 0 ? p.slots.find((s) => s.key === bySku[0].key) : undefined;
   if (!slot) throw new InsurError(`${wanted ? `"${wanted}" no es una medida del producto.` : 'El producto tiene medidas: falta la medida.'} Medidas: ${p.slots.map((s) => s.label).join(', ')}.`);
   return { productId: p.id, key: slot.key };
+}
+
+// ───────────────────────────── Costos por aprobar ─────────────────────────────
+
+export type PendingCost = { linkId: string; code: string; productId: string; product: string; measure: string | null; reason: string };
+
+const codeKey = (s: string) => s.trim().toUpperCase().replace(/\s+/g, ' ');
+
+/** Los costos de Insur que esperan aprobación. Sin montos: el código, el producto y el motivo. */
+export async function pendingInsurCosts(db: Db, accountId: string): Promise<PendingCost[]> {
+  const links = await db.insurArticleLink.findMany({
+    where: { accountId, pendingCost: { not: null }, status: { in: ['AUTO', 'CONFIRMED'] }, productId: { not: null }, key: { not: null } },
+    orderBy: { code: 'asc' },
+    select: { id: true, code: true, key: true, pendingNote: true, productId: true, product: { select: { name: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } } },
+  });
+  return links.map((l) => {
+    const slots = l.product ? stockSlots(l.product.variants) : [];
+    return { linkId: l.id, code: l.code, productId: l.productId!, product: l.product?.name ?? '', measure: slots.length > 1 ? (slots.find((x) => x.key === l.key)?.label ?? null) : null, reason: l.pendingNote ?? 'Difiere más de 30 % del costo que ya tiene la app.' };
+  });
+}
+
+/**
+ * Carga los costos que esperaban aprobación: los de esos códigos o esos cruces, o todos. El costo va solo al costo
+ * del producto; en ningún registro queda un monto.
+ */
+export async function approveInsurCosts(db: Db, args: { accountId: string; codes?: string[]; linkIds?: string[]; all?: boolean }): Promise<{ approved: { code: string; product: string }[]; notFound: string[]; failed: { code: string; why: string }[] }> {
+  const wanted = args.codes ? new Set(args.codes.map(codeKey)) : null;
+  const links = (
+    await db.insurArticleLink.findMany({
+      where: { accountId: args.accountId, pendingCost: { not: null }, status: { in: ['AUTO', 'CONFIRMED'] }, productId: { not: null }, key: { not: null }, ...(args.linkIds ? { id: { in: args.linkIds } } : {}) },
+      select: { id: true, code: true, key: true, pendingCost: true, productId: true, product: { select: { name: true } } },
+    })
+  ).filter((l) => args.all || args.linkIds || (wanted?.has(codeKey(l.code)) ?? false));
+  const approved: { code: string; product: string }[] = [];
+  const failed: { code: string; why: string }[] = [];
+  const byProduct = new Map<string, typeof links>();
+  for (const l of links) byProduct.set(l.productId!, [...(byProduct.get(l.productId!) ?? []), l]);
+  await pool(
+    [...byProduct].map(([productId, list]) => async () => {
+      try {
+        await setProductCosts(db, { accountId: args.accountId, productId, costs: Object.fromEntries(list.map((l) => [l.key!, Number(l.pendingCost)])), keepMissing: true });
+        await db.insurArticleLink.updateMany({ where: { id: { in: list.map((l) => l.id) } }, data: { pendingCost: null, pendingNote: null } });
+        for (const l of list) approved.push({ code: l.code, product: l.product?.name ?? '' });
+      } catch (e) {
+        if (!(e instanceof CostError)) throw e;
+        for (const l of list) failed.push({ code: l.code, why: e.message });
+      }
+    }),
+    APPLIERS,
+  );
+  const found = new Set(links.map((l) => codeKey(l.code)));
+  return { approved: approved.sort((a, b) => a.code.localeCompare(b.code)), notFound: (args.codes ?? []).filter((c) => !found.has(codeKey(c))), failed };
 }

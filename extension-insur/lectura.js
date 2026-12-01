@@ -29,18 +29,14 @@ export function stockDe(articulo) {
 }
 
 /**
- * El costo de reposición sin IVA (precioCosto) y si es sospechoso: vacío, 0,
- * negativo, o mayor que el precio del proveedor. El precio del proveedor se
- * mira acá y no sale de Chrome.
+ * El costo de reposición sin IVA (precioCosto). Vacío, 0 o negativo no sirve y va
+ * sin costo. El precio del proveedor ya no se mira: en lo importado Insur lo
+ * guarda en otra moneda. Si un costo se carga solo o espera aprobación lo decide
+ * la app, contra el costo que ya tiene.
  */
 export function costoDe(articulo) {
   const costo = typeof articulo?.precioCosto === 'number' && Number.isFinite(articulo.precioCosto) ? articulo.precioCosto : null;
-  if (costo === null || costo <= 0) return { costo: null, sospechoso: true, veces: null };
-  const proveedor = typeof articulo?.precioProveedor === 'number' && Number.isFinite(articulo.precioProveedor) ? articulo.precioProveedor : null;
-  // Cuántas veces el precio del proveedor es el costo, en tramos anchos: sirve
-  // para ver si están en monedas distintas, sin que se pueda deducir el precio.
-  const veces = proveedor !== null && proveedor > 0 && costo > proveedor ? (costo / proveedor <= 2 ? 'hasta 2' : costo / proveedor <= 100 ? 'entre 2 y 100' : 'más de 100') : null;
-  return { costo, sospechoso: proveedor !== null && costo > proveedor, veces };
+  return { costo: costo === null || costo <= 0 ? null : costo };
 }
 
 const texto = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
@@ -60,8 +56,7 @@ export function paraLaApp(articulo, conCosto) {
     stock_santa_fe: stock.santaFe,
   };
   if (!conCosto) return base;
-  const { costo, sospechoso, veces } = costoDe(articulo);
-  return { ...base, costo, costo_sospechoso: sospechoso, ...(veces ? { costo_veces_proveedor: veces } : {}) };
+  return { ...base, costo: costoDe(articulo).costo };
 }
 
 /**

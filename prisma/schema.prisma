@@ -3011,6 +3011,10 @@ model InsurArticleLink {
   // La última lectura en que apareció, y desde cuándo no aparece.
   seenAt       DateTime?
   missingSince DateTime?
+  // El costo de Insur que no se cargó solo porque difiere mucho del de la app: espera que alguien lo apruebe.
+  // pendingNote dice por qué, sin montos.
+  pendingCost  Decimal?         @db.Decimal(14, 2)
+  pendingNote  String?
   decidedById  String?
   decidedAt    DateTime?
   createdAt    DateTime         @default(now())

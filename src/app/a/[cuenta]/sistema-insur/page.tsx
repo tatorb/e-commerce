@@ -4,12 +4,12 @@ import { PageHeader } from '@/components/dashboard/PageHeader';
 import { PageBody } from '@/components/dashboard/PageBody';
 import { Badge } from '@/components/ui/badge';
 import { SectionBody, SectionCard } from '@/components/ui/section-card';
-import { InsurApproveCard, InsurDoubtfulList, InsurExtensionCard, InsurSettingsForm } from '@/components/insur/InsurControls';
+import { InsurApproveCard, InsurDoubtfulList, InsurExtensionCard, InsurPendingCosts, InsurSettingsForm } from '@/components/insur/InsurControls';
 import { can } from '@/domain/access';
 import { accountForTitle, requireAccount } from '@/lib/auth/account';
 import { prisma } from '@/lib/db';
 import { formatDateTime, plural } from '@/lib/format';
-import { INSUR_SLUG, loadInsurScreen, type InsurRunView } from '@/lib/insur';
+import { INSUR_SLUG, loadInsurScreen, pendingInsurCosts, type InsurRunView } from '@/lib/insur';
 import { toZonedInput } from '@/lib/zoned-input';
 
 // Sistema de Insur: la última corrida de la extensión que lee el stock, el
@@ -32,6 +32,7 @@ export default async function InsurSystemPage({ params }: { params: Promise<{ cu
   const { user, account } = await requireAccount(cuenta, 'productos');
   if (account.slug !== INSUR_SLUG) notFound();
   const screen = await loadInsurScreen(prisma, account.id);
+  const pendingCosts = await pendingInsurCosts(prisma, account.id);
   const canEdit = can(user.access, 'productos', 'write');
   const testMode = screen.settings.approvedAt === null;
   const done = screen.last?.status === 'DONE' ? screen.last : screen.lastDone;
@@ -86,6 +87,16 @@ export default async function InsurSystemPage({ params }: { params: Promise<{ cu
               Cruces: {screen.links.auto} automáticos, {screen.links.confirmed} confirmados a mano, {screen.links.pending} esperando su ficha de Insur para confirmarse,{' '}
               {screen.links.doubtful} dudosos y {screen.links.ignored} ignorados.
             </p>
+          </SectionBody>
+        </SectionCard>
+
+        <SectionCard
+          title="Costos por aprobar"
+          count={pendingCosts.length}
+          description="El costo de Insur difiere más de 30 % del que ya tiene la app, así que no se cargó solo. Al aprobarlo se carga en el momento, sin volver a leer Insur."
+        >
+          <SectionBody>
+            <InsurPendingCosts accountSlug={account.slug} costs={pendingCosts} canEdit={canEdit} />
           </SectionBody>
         </SectionCard>
 
@@ -159,7 +170,7 @@ function RunLists({ run, accountSlug }: { run: InsurRunView; accountSlug: string
   const flagged = s.changes.filter((c) => c.jump || c.cost === 'big');
   return (
     <>
-      <SectionCard title="Cambios para mirar" count={flagged.length} description="Se aplican igual: stock que cambió más de 50 unidades en una medida, o costo que cambió más de 30 %." collapsible defaultOpen={flagged.length > 0}>
+      <SectionCard title="Cambios para mirar" count={flagged.length} description="Se aplican igual: stock que cambió más de 50 unidades en una medida." collapsible defaultOpen={flagged.length > 0}>
         <SectionBody>
           <Changes rows={flagged.slice(0, SHOWN)} accountSlug={accountSlug} />
           {more(Math.min(flagged.length, SHOWN), flagged.length)}
@@ -171,7 +182,7 @@ function RunLists({ run, accountSlug }: { run: InsurRunView; accountSlug: string
           {more(Math.min(s.changes.length, SHOWN), s.changesTotal)}
         </SectionBody>
       </SectionCard>
-      <SectionCard title="Costos sospechosos" count={s.suspicious.length} description="No se aplicaron: el costo de Insur está vacío, en 0, o es mayor que su precio del proveedor." collapsible>
+      <SectionCard title="Costos sospechosos" count={s.suspicious.length} description="No se cargaron solos: el costo de Insur está vacío o en 0, o difiere más de 30 % del que ya tiene la app. Estos últimos se aprueban arriba, en Costos por aprobar." collapsible>
         <SectionBody>
           {s.suspicious.length > 0 ? (
             <p className="text-sm">

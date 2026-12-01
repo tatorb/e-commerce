@@ -3,7 +3,7 @@
 import { revalidatePath } from 'next/cache';
 import { prisma } from '@/lib/db';
 import { act } from '@/lib/auth/guard';
-import { approveInsur, InsurError, INSUR_SLUG, saveInsurSettings, setInsurLink } from '@/lib/insur';
+import { approveInsur, approveInsurCosts, InsurError, INSUR_SLUG, saveInsurSettings, setInsurLink } from '@/lib/insur';
 import { fromZonedInput } from '@/lib/zoned-input';
 
 // La pantalla Sistema de Insur: aprobar la primera corrida, mover la fecha de
@@ -22,6 +22,19 @@ export async function approveInsurAction(accountSlug: string) {
     await approveInsur(prisma, { accountId: account.id, userId: user.id });
     revalidatePath(`/a/${account.slug}/sistema-insur`);
     return { ok: true, message: 'Aprobado. Desde ahora cada corrida de la extensión corrige el stock y el costo.' };
+  });
+}
+
+/** Carga los costos de Insur que esperaban aprobación: los de esos cruces, o todos. */
+export async function approveInsurCostsAction(accountSlug: string, linkIds: string[] | 'todos') {
+  const spec = { section: 'productos', does: 'Aprobó costos sospechosos del sistema de Insur' } as const;
+  return act<Result>(accountSlug, spec, async ({ account }) => {
+    const no = onlyInsur(account.slug);
+    if (no) return no;
+    const r = await approveInsurCosts(prisma, { accountId: account.id, ...(linkIds === 'todos' ? { all: true } : { linkIds: linkIds.slice(0, 2000).map(String) }) });
+    revalidatePath(`/a/${account.slug}/sistema-insur`);
+    if (r.approved.length === 0) return { ok: false, error: r.failed[0]?.why ?? 'No había ningún costo esperando aprobación.' };
+    return { ok: true, message: `${r.approved.length === 1 ? 'Se cargó 1 costo' : `Se cargaron ${r.approved.length} costos`}${r.failed.length > 0 ? `, ${r.failed.length} no se pudieron` : ''}.` };
   });
 }
 

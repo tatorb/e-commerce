@@ -243,10 +243,10 @@ export const stockJumps = (before: number | null, after: number): boolean => Mat
 export const COST_JUMP = 0.3;
 
 export type CostCheck =
-  // No se aplica: vacío, 0, negativo, o marcado como sospechoso al leerlo.
-  // against: cómo queda el costo de Insur contra el que ya tiene la app, sin montos.
-  | { apply: false; reason: string; against?: CostAgainst }
-  // Se aplica. changed: es distinto del que tenía. big: cambió más de 30 %.
+  // No se aplica solo. Sin pending: Insur no tiene un costo que sirva (vacío, 0 o negativo). Con pending: el costo
+  // difiere más de 30 % del que ya tiene la app y espera que alguien lo apruebe. against dice hacia dónde, sin montos.
+  | { apply: false; reason: string; against?: CostAgainst; pending?: number }
+  // Se aplica. changed: es distinto del que tenía.
   | { apply: true; cost: number; changed: boolean; big: boolean };
 
 /** El costo de Insur contra el de la app: parecido (hasta 30 % de diferencia), mucho menor, mucho mayor, o la app no tiene. */
@@ -266,18 +266,19 @@ export const COST_AGAINST_TEXT: Record<CostAgainst, string> = {
 };
 
 /**
- * Si el costo de Insur se aplica. suspicious lo calcula la extensión: el costo
- * es mayor que el precio del proveedor, que no viaja a la app.
+ * Si el costo de Insur se aplica solo. El control es contra el costo que ya tiene la app: si la app no tiene
+ * ninguno, el de Insur entra directo; si difiere más de 30 %, espera que alguien lo apruebe. El precio del
+ * proveedor no se usa: en lo importado Insur lo guarda en otra moneda y la comparación no sirve.
  */
-export function checkCost(args: { cost: unknown; suspicious: boolean; current: number | null }): CostCheck {
+export function checkCost(args: { cost: unknown; current: number | null }): CostCheck {
   const cost = typeof args.cost === 'number' && Number.isFinite(args.cost) ? Math.round(args.cost * 100) / 100 : null;
   if (cost === null) return { apply: false, reason: 'Insur no tiene el costo cargado.' };
   if (cost <= 0) return { apply: false, reason: 'El costo de Insur es 0 o negativo.' };
-  if (args.suspicious) return { apply: false, reason: 'El costo de Insur es mayor que su precio del proveedor.', against: costAgainst(cost, args.current) };
-  const current = args.current;
-  const changed = current === null || Math.round(current * 100) !== Math.round(cost * 100);
-  const big = changed && current !== null && current > 0 && Math.abs(cost - current) / current > COST_JUMP;
-  return { apply: true, cost, changed, big };
+  const current = args.current !== null && args.current > 0 ? args.current : null;
+  if (current === null) return { apply: true, cost, changed: true, big: false };
+  const against = costAgainst(cost, current);
+  if (against === 'lower' || against === 'higher') return { apply: false, reason: `El costo de Insur es más de 30 % ${against === 'lower' ? 'menor' : 'mayor'} que el que ya tiene la app: hay que aprobarlo.`, against, pending: cost };
+  return { apply: true, cost, changed: Math.round(current * 100) !== Math.round(cost * 100), big: false };
 }
 
 // ───────────────────────────── La ficha de Insur ─────────────────────────────

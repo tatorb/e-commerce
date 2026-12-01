@@ -33,7 +33,7 @@ vi.hoisted(() => {
   process.env.DATABASE_URL = process.env.TEST_DATABASE_URL ?? 'postgresql://sin-base@localhost/sin-base';
 });
 
-const { approveInsur, closeRun, DEFAULT_CUTOFF, doubtfulLinks, failRun, findSlot, insurCatalog, insurProductData, loadInsurScreen, openRun, parseArticles, receiveArticles, receiveUnmatched, saveInsurSettings, setInsurLink } =
+const { approveInsur, approveInsurCosts, pendingInsurCosts, closeRun, DEFAULT_CUTOFF, doubtfulLinks, failRun, findSlot, insurCatalog, insurProductData, loadInsurScreen, openRun, parseArticles, receiveArticles, receiveUnmatched, saveInsurSettings, setInsurLink } =
   await import('@/lib/insur');
 const { recordOrder } = await import('@/lib/stock');
 const { saveBranch } = await import('@/lib/branches');
@@ -188,22 +188,18 @@ describe('el cruce con Insur, sin la base', () => {
     expect(depositOf('Rosario')).toBeNull();
   });
 
-  it('los controles del costo', () => {
-    expect(checkCost({ cost: null, suspicious: true, current: 100 })).toMatchObject({ apply: false });
-    expect(checkCost({ cost: 0, suspicious: false, current: 100 })).toMatchObject({ apply: false });
-    expect(checkCost({ cost: -5, suspicious: false, current: 100 })).toMatchObject({ apply: false });
-    // Mayor que el precio del proveedor: lo marca la extensión, sin mandar ese precio.
-    expect(checkCost({ cost: 120, suspicious: true, current: 100 })).toEqual({ apply: false, reason: 'El costo de Insur es mayor que su precio del proveedor.', against: 'near' });
-    // Contra el costo de la app, sin montos: sirve para ver si el de Insur está en otra moneda.
-    expect(checkCost({ cost: 0.5, suspicious: true, current: 700 })).toMatchObject({ against: 'lower' });
-    expect(checkCost({ cost: 9000, suspicious: true, current: 700 })).toMatchObject({ against: 'higher' });
-    expect(checkCost({ cost: 9000, suspicious: true, current: null })).toMatchObject({ against: 'none' });
-    expect(checkCost({ cost: 100, suspicious: false, current: 100 })).toEqual({ apply: true, cost: 100, changed: false, big: false });
-    expect(checkCost({ cost: 125.456, suspicious: false, current: 100 })).toEqual({ apply: true, cost: 125.46, changed: true, big: false });
-    // Más de 30 %: se aplica igual y queda marcado.
-    expect(checkCost({ cost: 131, suspicious: false, current: 100 })).toMatchObject({ apply: true, changed: true, big: true });
-    expect(checkCost({ cost: 60, suspicious: false, current: 100 })).toMatchObject({ apply: true, big: true });
-    expect(checkCost({ cost: 60, suspicious: false, current: null })).toMatchObject({ apply: true, changed: true, big: false });
+  it('los controles del costo: contra el que ya tiene la app, nunca contra el precio del proveedor', () => {
+    expect(checkCost({ cost: null, current: 100 })).toEqual({ apply: false, reason: 'Insur no tiene el costo cargado.' });
+    expect(checkCost({ cost: 0, current: 100 })).toMatchObject({ apply: false });
+    expect(checkCost({ cost: -5, current: 100 })).toMatchObject({ apply: false });
+    expect(checkCost({ cost: 100, current: 100 })).toEqual({ apply: true, cost: 100, changed: false, big: false });
+    expect(checkCost({ cost: 125.456, current: 100 })).toEqual({ apply: true, cost: 125.46, changed: true, big: false });
+    // Más de 30 % de diferencia: no se carga solo, espera que alguien lo apruebe.
+    expect(checkCost({ cost: 131, current: 100 })).toEqual({ apply: false, reason: 'El costo de Insur es más de 30 % mayor que el que ya tiene la app: hay que aprobarlo.', against: 'higher', pending: 131 });
+    expect(checkCost({ cost: 60, current: 100 })).toMatchObject({ apply: false, against: 'lower', pending: 60 });
+    // Si la app no tiene costo, el de Insur entra directo.
+    expect(checkCost({ cost: 60, current: null })).toEqual({ apply: true, cost: 60, changed: true, big: false });
+    expect(checkCost({ cost: 280000, current: 0 })).toMatchObject({ apply: true, changed: true });
   });
 
   it('la ficha: sin precios, y lo que cambió contra la lectura anterior', () => {
@@ -248,21 +244,19 @@ describe('la extensión, sin Chrome', () => {
 
   it('a la app no viaja ningún precio que no sea el costo', () => {
     const sent = paraLaApp(articulo(), true);
-    expect(sent).toEqual({ id: 7, codigo: 'SP-169 060', medida: '060', marca: 'Marca Uno', rubro: 'Subconjuntos', detalle: 'Subconjunto', stock_cordoba: 0, stock_santa_fe: 2, costo: 150, costo_sospechoso: false });
+    expect(sent).toEqual({ id: 7, codigo: 'SP-169 060', medida: '060', marca: 'Marca Uno', rubro: 'Subconjuntos', detalle: 'Subconjunto', stock_cordoba: 0, stock_santa_fe: 2, costo: 150 });
     expect(JSON.stringify(sent)).not.toMatch(/200|300|363|precio|factor/i);
     // Para el listado de los que no tienen producto, tampoco el costo.
     expect(paraLaApp(articulo(), false)).not.toHaveProperty('costo');
   });
 
-  it('el costo sospechoso: vacío, 0, negativo o mayor que el precio del proveedor', () => {
-    expect(costoDe(articulo())).toEqual({ costo: 150, sospechoso: false, veces: null });
-    expect(costoDe(articulo({ precioCosto: 250 }))).toEqual({ costo: 250, sospechoso: true, veces: 'hasta 2' });
-    // Un costo cientos de veces mayor que el precio del proveedor: están en monedas distintas.
-    expect(costoDe(articulo({ precioCosto: 280000 }))).toMatchObject({ sospechoso: true, veces: 'más de 100' });
-    expect(paraLaApp(articulo({ precioCosto: 280000 }), true)).toMatchObject({ costo_veces_proveedor: 'más de 100' });
-    expect(costoDe(articulo({ precioCosto: 0 }))).toEqual({ costo: null, sospechoso: true, veces: null });
-    expect(costoDe(articulo({ precioCosto: -3 }))).toEqual({ costo: null, sospechoso: true, veces: null });
-    expect(costoDe(articulo({ precioCosto: null }))).toEqual({ costo: null, sospechoso: true, veces: null });
+  it('el costo que manda la extensión: el de Insur, o nada si está vacío, en 0 o negativo; del proveedor no manda ni una marca', () => {
+    expect(costoDe(articulo())).toEqual({ costo: 150 });
+    expect(costoDe(articulo({ precioCosto: 280000 }))).toEqual({ costo: 280000 });
+    expect(costoDe(articulo({ precioCosto: 0 }))).toEqual({ costo: null });
+    expect(costoDe(articulo({ precioCosto: -3 }))).toEqual({ costo: null });
+    expect(costoDe(articulo({ precioCosto: null }))).toEqual({ costo: null });
+    expect(Object.keys(paraLaApp(articulo({ precioCosto: 280000 }), true)).filter((k) => /sospech|proveedor/.test(k))).toEqual([]);
   });
 
   it('manda solo lo que tiene cruce, o su número de pieza en la app, o stock y una marca que la app tiene', () => {
@@ -403,10 +397,10 @@ describe.skipIf(!url)('el sistema de Insur en la base', () => {
       { id: 1, codigo: 'SP-169 STD', medida: 'STD', cba: 3, sf: 2, costo: 150, precodigo: 'SP-169' },
       { id: 2, codigo: 'SP-169 040', medida: '040', cba: 0, sf: 70, costo: 150, precodigo: 'SP-169' },
       // Un depósito en negativo vale 0.
-      { id: 3, codigo: 'SP-169 060', medida: '060', cba: -1, sf: 0, costo: 250, sospechoso: true, precodigo: 'SP-169' },
+      { id: 3, codigo: 'SP-169 060', medida: '060', cba: -1, sf: 0, costo: 250, precodigo: 'SP-169' },
     ];
     const first = await run(list);
-    expect(first).toMatchObject({ preview: true, status: 'DONE', read: 48380, received: 3, linked: 3, stockChanges: 3, costChanges: 2, suspicious: 1, durationMs: 400_000 });
+    expect(first).toMatchObject({ preview: true, status: 'DONE', read: 48380, received: 3, linked: 3, stockChanges: 3, costChanges: 3, suspicious: 0, durationMs: 400_000 });
     expect(await links()).toEqual({ 'SP-169 STD': 'AUTO', 'SP-169 040': 'AUTO', 'SP-169 060': 'AUTO' });
     // Nada cambió.
     expect(await stockOf(p.id)).toEqual({ STD: 9, '0,40': 9, '0,60': 9 });
@@ -414,12 +408,10 @@ describe.skipIf(!url)('el sistema de Insur en la base', () => {
     expect(first.summary.changes.map((c) => [c.code, c.before, c.after, c.jump, c.cost])).toEqual([
       ['SP-169 STD', 9, 5, false, 'changed'],
       ['SP-169 040', 9, 70, true, 'changed'],
-      ['SP-169 060', 9, 0, false, null],
+      ['SP-169 060', 9, 0, false, 'changed'],
     ]);
-    expect(first.summary.suspicious).toEqual([
-      { code: 'SP-169 060', product: 'Subconjunto SP-169', measure: '0,60', reason: 'El costo de Insur es mayor que su precio del proveedor. La app no tiene un costo cargado para comparar.' },
-    ]);
-    expect(first.summary.suspiciousAgainst).toEqual({ near: 0, lower: 0, higher: 0, none: 1 });
+    // La app no tenía costo: el de Insur entra directo, ninguno queda sospechoso.
+    expect(first.summary.suspicious).toEqual([]);
     expect(first.summary.fichaFields).toEqual(['precodigo', 'precioCosto']);
     // Ni el resumen ni los cruces guardan un precio.
     const saved = JSON.stringify([await db.insurSyncRun.findMany(), await db.insurArticleLink.findMany(), await db.insurArticleData.findMany()]);
@@ -427,10 +419,9 @@ describe.skipIf(!url)('el sistema de Insur en la base', () => {
 
     await approveInsur(db, { accountId, userId, now });
     const second = await run(list, { at: later(60) });
-    expect(second).toMatchObject({ preview: false, stockChanges: 3, costChanges: 2, suspicious: 1 });
+    expect(second).toMatchObject({ preview: false, stockChanges: 3, costChanges: 3, suspicious: 0 });
     expect(await stockOf(p.id)).toEqual({ STD: 5, '0,40': 70, '0,60': 0 });
-    // El costo sospechoso no se aplica.
-    expect(await costsOf(p.id)).toEqual({ [p.keys[0]]: 150, [p.keys[1]]: 150 });
+    expect(await costsOf(p.id)).toEqual({ [p.keys[0]]: 150, [p.keys[1]]: 150, [p.keys[2]]: 250 });
     const moves = await db.stockMovement.findMany({ where: { productId: p.id }, orderBy: { id: 'asc' }, select: { kind: true, delta: true, after: true, note: true, userId: true } });
     expect(moves).toContainEqual({ kind: 'MANUAL', delta: -4, after: 5, note: 'Sistema de Insur.', userId });
     expect(moves).toHaveLength(3);
@@ -441,6 +432,39 @@ describe.skipIf(!url)('el sistema de Insur en la base', () => {
     // Con "Solo mostrar" tampoco cambia, aunque ya esté aprobada.
     await run([{ ...list[0], cba: 1, sf: 0 }, list[1], list[2]], { preview: true, at: later(180) });
     expect((await stockOf(p.id)).STD).toBe(5);
+  });
+
+  it('un costo que difiere más de 30 % del de la app espera aprobación, y se aprueba sin volver a leer Insur', async () => {
+    const p = await sp169();
+    await approveInsur(db, { accountId, userId, now });
+    const list = (std: number, cuarenta: number): Sent[] => [
+      { id: 1, codigo: 'SP-169 STD', medida: 'STD', cba: 3, sf: 2, costo: std, precodigo: 'SP-169' },
+      { id: 2, codigo: 'SP-169 040', medida: '040', cba: 3, sf: 2, costo: cuarenta, precodigo: 'SP-169' },
+      { id: 3, codigo: 'SP-169 060', medida: '060', cba: 3, sf: 2, costo: 150, precodigo: 'SP-169' },
+    ];
+    await run(list(150, 150));
+    // Insur cambia dos costos: uno poco, que entra solo, y dos mucho, que esperan.
+    const r = await run(list(321, 61), { at: later(60) });
+    expect(r).toMatchObject({ costChanges: 0, suspicious: 2 });
+    expect(r.summary.suspicious.map((x) => [x.code, x.reason])).toEqual([
+      ['SP-169 STD', 'El costo de Insur es más de 30 % mayor que el que ya tiene la app: hay que aprobarlo.'],
+      ['SP-169 040', 'El costo de Insur es más de 30 % menor que el que ya tiene la app: hay que aprobarlo.'],
+    ]);
+    expect(await costsOf(p.id)).toEqual({ [p.keys[0]]: 150, [p.keys[1]]: 150, [p.keys[2]]: 150 });
+    const waiting = await pendingInsurCosts(db, accountId);
+    expect(waiting.map((w) => [w.code, w.measure])).toEqual([['SP-169 040', '0,40'], ['SP-169 STD', 'STD']]);
+    // Ni la lista ni el resumen llevan un monto.
+    expect(JSON.stringify([waiting, r.summary])).not.toMatch(/321|61[^0-9]/);
+    // Se aprueba uno por su código, sin importar mayúsculas ni espacios de más.
+    const one = await approveInsurCosts(db, { accountId, codes: ['sp-169  std', 'NO-EXISTE'] });
+    expect(one).toEqual({ approved: [{ code: 'SP-169 STD', product: 'Subconjunto SP-169' }], notFound: ['NO-EXISTE'], failed: [] });
+    expect(await costsOf(p.id)).toEqual({ [p.keys[0]]: 321, [p.keys[1]]: 150, [p.keys[2]]: 150 });
+    // Y el resto, todos juntos.
+    expect((await approveInsurCosts(db, { accountId, all: true })).approved).toEqual([{ code: 'SP-169 040', product: 'Subconjunto SP-169' }]);
+    expect(await costsOf(p.id)).toEqual({ [p.keys[0]]: 321, [p.keys[1]]: 61, [p.keys[2]]: 150 });
+    expect(await pendingInsurCosts(db, accountId)).toEqual([]);
+    // La corrida siguiente ya no los marca.
+    expect(await run(list(321, 61), { at: later(120) })).toMatchObject({ costChanges: 0, suspicious: 0 });
   });
 
   it('el cruce se confirma con el precodigo de la ficha; si no coincide, queda dudoso y no se toca', async () => {

@@ -7,8 +7,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { SectionBody, SectionCard } from '@/components/ui/section-card';
 import { StatusText } from '@/components/pipeline/StatusText';
-import { approveInsurAction, saveInsurSettingsAction, setInsurLinkAction } from '@/app/a/[cuenta]/sistema-insur/actions';
-import type { DoubtfulLink } from '@/lib/insur';
+import { approveInsurAction, approveInsurCostsAction, saveInsurSettingsAction, setInsurLinkAction } from '@/app/a/[cuenta]/sistema-insur/actions';
+import type { DoubtfulLink, PendingCost } from '@/lib/insur';
 
 // Lo que se toca en la pantalla Sistema de Insur: pedirle a la extensión que
 // lea ahora, aprobar la primera corrida, mover la fecha de corte y resolver
@@ -240,6 +240,54 @@ export function InsurDoubtfulList({ accountSlug, links, total, canEdit }: { acco
         ))}
       </ul>
       {total > links.length ? <p className="text-xs text-muted-foreground">Se muestran {links.length} de {total}. Al resolver estos aparecen los demás.</p> : null}
+    </div>
+  );
+}
+
+/** Los costos de Insur que esperan aprobación: se cargan de a uno o todos juntos, sin volver a leer Insur. Nunca muestra un monto. */
+export function InsurPendingCosts({ accountSlug, costs, canEdit }: { accountSlug: string; costs: PendingCost[]; canEdit: boolean }) {
+  const router = useRouter();
+  const [pending, start] = useTransition();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [status, setStatus] = useState<Status>(null);
+  const approve = (which: string[] | 'todos', key: string) => {
+    setStatus(null);
+    setBusy(key);
+    start(async () => {
+      const r = await approveInsurCostsAction(accountSlug, which);
+      setStatus(r.ok ? { kind: 'ok', text: r.message } : { kind: 'error', text: r.error });
+      setBusy(null);
+      if (r.ok) router.refresh();
+    });
+  };
+  if (costs.length === 0) return <p className="text-sm text-muted-foreground">No hay costos esperando aprobación.</p>;
+  return (
+    <div className="space-y-3">
+      {canEdit ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <Button size="sm" access="productos" disabled={pending} pending={pending && busy === 'todos'} onClick={() => approve('todos', 'todos')}>
+            Aprobar los {costs.length}
+          </Button>
+          <StatusText status={status} />
+        </div>
+      ) : null}
+      <ul className="divide-y rounded-md border text-sm">
+        {costs.map((c) => (
+          <li key={c.linkId} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
+            <div className="min-w-0 flex-1">
+              <p>
+                <span className="font-medium">{c.code}</span> <span className="text-muted-foreground">· {c.product}{c.measure ? `, ${c.measure}` : ''}</span>
+              </p>
+              <p className="text-muted-foreground">{c.reason}</p>
+            </div>
+            {canEdit ? (
+              <Button size="sm" variant="outline" access="productos" disabled={pending} pending={pending && busy === c.linkId} onClick={() => approve([c.linkId], c.linkId)}>
+                Aprobar
+              </Button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

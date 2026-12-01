@@ -166,7 +166,7 @@ async function correr(soloMostrar = false) {
   const std = enviados.find((a) => a.codigo === 'SP-169 STD');
   comprobar('el stock de Córdoba y Santa Fe, sin Rosario', std.stock_cordoba === 3 && std.stock_santa_fe === 2, JSON.stringify(std));
   const sesenta = enviados.find((a) => a.codigo === 'SP-169 060');
-  comprobar('un depósito en negativo va en 0, y el costo mayor que el del proveedor va marcado', sesenta.stock_cordoba === 0 && sesenta.costo_sospechoso === true && std.costo_sospechoso === false, JSON.stringify(sesenta));
+  comprobar('un depósito en negativo va en 0, y del costo no viaja ninguna marca ni el precio del proveedor', sesenta.stock_cordoba === 0 && !('costo_sospechoso' in sesenta) && !('costo_veces_proveedor' in sesenta) && typeof std.costo === 'number', JSON.stringify(Object.keys(sesenta)));
   comprobar('la ficha viaja con sus datos permitidos', std.ficha?.precodigo === 'SP-169' && std.ficha.observaciones === 'LE FALTA CRAPODINA' && std.ficha.vehiculos === 'Renault MASTER' && enviados.find((a) => a.codigo === '00269BRG').ficha === undefined, JSON.stringify(std.ficha));
   // De la ficha viajan los nombres de sus campos, nunca sus valores.
   const todo = JSON.stringify(app.recibido.map((b) => ({ ...b, campos_de_la_ficha: undefined, campos_del_listado: undefined })));
