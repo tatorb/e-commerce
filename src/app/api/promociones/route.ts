@@ -15,7 +15,8 @@ import { promotionsPass } from '@/lib/promo/run';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-const BUDGET_MS = 42_000;
+// Bien por debajo del minuto que dura un pedido: una oferta que se está mandando cuando se acaba el tiempo termina igual.
+const BUDGET_MS = 34_000;
 // Cuántas vueltas seguidas como mucho: unos 45 minutos. Lo que quede lo sigue el pedido siguiente.
 const MAX_HOPS = 60;
 
