@@ -39,6 +39,8 @@ const CLAIM_MS = 10 * 60_000;
 const WINDOW_FRESH_MS = 6 * HOUR;
 // Cuánto más que el tiempo de la vuelta se espera a que un producto termine de prepararse.
 const PREP_GRACE_MS = 4_000;
+// Cuánto se espera, como mucho, la lectura de las ventanas de precios de un producto antes de seguir con lo demás.
+const REFRESH_CAP_MS = 10_000;
 
 
 export type DueAction = {
@@ -331,6 +333,7 @@ export async function applyDue(
       // Un producto que falla por algo inesperado no corta la vuelta: queda para la siguiente y siguen los demás.
       try {
         let promo: ProductPromo | null = null;
+        let unread = new Set<string>();
         if (actions.some((a) => a.action === 'ON')) {
           const productId = actions[0].productId;
           const prepare = async () => {
@@ -343,16 +346,27 @@ export async function applyDue(
             const seen = joining.length > 0 ? await db.channelPromotionItem.groupBy({ by: ['publicationId'], where: { publicationId: { in: joining } }, _min: { seenAt: true } }) : [];
             const fresh = new Set(seen.filter((r) => r._min.seenAt && now.getTime() - r._min.seenAt.getTime() < WINDOW_FRESH_MS).map((r) => r.publicationId));
             const retry = [...new Set([...joining.filter((id) => !fresh.has(id)), ...actions.filter((d) => d.attempts > 0).map((d) => d.publicationId)])];
+            const read = new Set<string>();
             if (retry.length > 0) {
-              // De a pocas a la vez, para no llenar de pedidos al canal.
+              // De a pocas a la vez, para no llenar de pedidos al canal, y con un tope de tiempo: un producto con muchas
+              // publicaciones no se queda sin mandar lo demás por esperar la lectura de todas.
               let next = 0;
-              await Promise.all(Array.from({ length: Math.min(3, retry.length) }, async () => {
-                while (next < retry.length) await refreshPublications(db, { accountId: args.accountId, publicationIds: [retry[next++]], now }).catch(() => null);
-              }));
+              const reading = Promise.all(
+                Array.from({ length: Math.min(3, retry.length) }, async () => {
+                  while (next < retry.length) {
+                    const id = retry[next++];
+                    // Si la lectura falla, se sigue con la ventana que ya estaba guardada.
+                    await refreshPublications(db, { accountId: args.accountId, publicationIds: [id], now }).catch(() => null);
+                    read.add(id);
+                  }
+                }),
+              );
+              await Promise.race([reading, sleep(REFRESH_CAP_MS)]);
               loaded = (await loadProductPromo(db, args.accountId, productId)) ?? loaded;
             }
             await evaluateProduct(db, { promo: loaded, settings, now });
-            return loaded;
+            // Las campañas de las publicaciones cuya ventana no se llegó a leer a tiempo quedan para la vuelta siguiente.
+            return { loaded, unread: new Set(joining.filter((id) => !fresh.has(id) && !read.has(id))) };
           };
           // Si la preparación no entra en el tiempo, el producto queda para la vuelta siguiente: lo que ya leyó no se pierde.
           const waited = await Promise.race([prepare().then((v) => ({ v })), new Promise<null>((r) => setTimeout(() => r(null), Math.max(1_000, args.budgetMs - (Date.now() - started) + PREP_GRACE_MS)))]);
@@ -360,9 +374,14 @@ export async function applyDue(
             result.pending += actions.length;
             continue;
           }
-          promo = waited.v;
+          promo = waited.v?.loaded ?? null;
+          unread = waited.v?.unread ?? unread;
         }
         for (const [index, a] of actions.entries()) {
+          if (a.action === 'ON' && a.kind === 'CAMPAIGN' && unread.has(a.publicationId)) {
+            result.pending++;
+            continue;
+          }
           if (late()) {
             result.pending += actions.length - index;
             break;
