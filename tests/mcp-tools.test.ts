@@ -294,6 +294,16 @@ describe.skipIf(!url)('herramientas para Claude', () => {
     const byProduct = (await call('search_catalog', { agrupar_por_familia: true, agrupar_por_producto: true, incluir_tipos: true })).data;
     expect(byProduct.total).toBe(3);
     expect(byProduct.tipos_de_producto).toContainEqual({ tipo: 'Camisa de cilindro', productos: 1 });
+    // La fila del producto es su publicación más avanzada: la Corregida, no la Sin tocar.
+    const rowOf = async () => (await call('search_catalog', { agrupar_por_producto: true, marca: ['sabo'] })).data.publicaciones.find((p: { producto_id: string }) => p.producto_id === camisa.id);
+    expect(await rowOf()).toMatchObject({ codigo: 'MLA3330002', pipeline: 'Corregida' });
+    // Si la Corregida se finaliza y se descarta, la fila pasa a la que sigue viva.
+    await db.publication.update({ where: { id: halfId }, data: { channelStatus: 'CLOSED', pipelineStatus: 'DISCARDED' } });
+    expect((await rowOf()).codigo).toBe('MLA3330001');
+    // Entre las vivas, la del paso más adelantado.
+    await db.publication.update({ where: { id: halfId }, data: { channelStatus: 'ACTIVE', pipelineStatus: 'IN_PIPELINE', pipelineStep: 'PRICE' } });
+    await db.publication.update({ where: { id: std.id }, data: { pipelineStatus: 'IN_PIPELINE', pipelineStep: 'TITLE' } });
+    expect((await rowOf()).codigo).toBe('MLA3330002');
   });
 
   it('get_pipeline_board: cada paso con sus publicaciones y los días', async () => {

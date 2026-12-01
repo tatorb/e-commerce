@@ -296,7 +296,7 @@ const searchCatalog = defineTool({
     agrupar_por_producto: z
       .boolean()
       .optional()
-      .describe('true = una sola fila por producto, y el total cuenta productos. Va primero la principal de una familia.'),
+      .describe('true = una sola fila por producto, y el total cuenta productos. La fila es su publicación más avanzada, así su pipeline es el del producto: primero una Corregida, después la del paso más adelantado y al final una Sin tocar; nunca una finalizada, eliminada o descartada si el producto tiene otra viva.'),
     stock: z
       .array(asEnum(['con', 'sin', 'sin-dato']))
       .optional()
@@ -391,13 +391,20 @@ const searchCatalog = defineTool({
       if (!seen || (p.familyLeadId === p.id && seen.familyLeadId !== seen.id)) leads.set(familyOf(p), p);
     }
     const byFamily = args.agrupar_por_familia || args.agrupar_por_producto ? matching.filter((p) => leads.get(familyOf(p)) === p) : matching;
-    // Por producto, una fila: la primera principal de familia o, si no hay, la primera.
+    // Por producto, una fila: su publicación más avanzada, para que el pipeline de la fila sea el del producto.
+    // Primero una viva (ni finalizada, ni eliminada, ni descartada); entre ellas una Corregida, después la del paso
+    // más adelantado y al final las Sin tocar. A igual avance, la principal de la medida y la principal de la familia.
+    const advance = (p: ScoredPublication) => {
+      const dead = p.channelStatus === 'CLOSED' || p.channelStatus === 'DELETED' || p.pipelineStatus === 'DISCARDED';
+      const stage = p.pipelineStatus === 'CORRECTED' ? 100 : p.pipelineStatus === 'IN_PIPELINE' ? 1 + (p.pipelineStep ? PIPELINE_STEPS.indexOf(p.pipelineStep) : 0) : 0;
+      return (dead ? 0 : 100_000) + stage * 100 + (p.mainOptionId === null ? 10 : 0) + (p.familyLeadId === p.id ? 1 : 0);
+    };
     const products = new Map<string, ScoredPublication>();
-    for (const p of byFamily) {
+    for (const p of matching) {
       const seen = products.get(p.productId);
-      if (!seen || (p.familyLeadId === p.id && seen.familyLeadId !== seen.id)) products.set(p.productId, p);
+      if (!seen || advance(p) > advance(seen)) products.set(p.productId, p);
     }
-    const found = args.agrupar_por_producto ? byFamily.filter((p) => products.get(p.productId) === p) : byFamily;
+    const found = args.agrupar_por_producto ? matching.filter((p) => products.get(p.productId) === p) : byFamily;
     const unit = args.agrupar_por_producto ? 'productos' : args.agrupar_por_familia ? 'familias' : 'publicaciones';
     const from = args.desde ?? 0;
     const page = found.slice(from, from + (args.limite ?? 50));
