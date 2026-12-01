@@ -130,7 +130,8 @@ describe.skipIf(!url)('las unidades por venta en la base', () => {
     let state = await db.productStock.findUniqueOrThrow({ where: { productId_key: { productId: a.productId, key: '' } } });
     expect(state.lowAt).not.toBeNull();
     expect(state.outSince).toBeNull();
-    expect((await db.task.findFirstOrThrow({ select: { title: true } })).title).toBe('Queda 1: Aros AR-1');
+    // Quedar en 1 juego ya no abre tarea.
+    expect(await db.task.count()).toBe(0);
 
     // Se vende el último: queda 1 boca, menos que las 4 de una venta. Sin stock para vender, aunque haya una unidad.
     await recordOrder(db, { storeId, order: order('7102', 'MLA1', 1) });

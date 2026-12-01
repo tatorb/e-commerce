@@ -6,7 +6,7 @@ import { quantityKey } from '@/domain/quantities';
 import { titleOrUntitled } from '@/domain/publication-title';
 import { getChannelAdapter } from '@/channels';
 import { PLAN_SELECT, planFor, singleMeasure, sourceOf } from '@/lib/stock-plan';
-import { alarmLevel, changeAlarm, owed, owedText, REMIND_AFTER_MS, remindAt, saleAlarm, SHOWN_WHEN_SHORT, type AlarmLevel, type SaleAlarm } from '@/domain/stock-cushion';
+import { alarmLevel, changeAlarm, LOW_STOCK_TASKS, owed, owedText, REMIND_AFTER_MS, remindAt, saleAlarm, SHOWN_WHEN_SHORT, type AlarmLevel, type SaleAlarm } from '@/domain/stock-cushion';
 import { OPEN_STATUSES, TASK_TITLE_MAX } from '@/domain/tasks';
 import { formatDateTime } from '@/lib/format';
 import { notifyAssigned, notifyTaskAgain } from '@/lib/task-mail';
@@ -87,7 +87,8 @@ export async function markStockAlarms(tx: Tx, changes: StockChange[], now: Date)
       // lo carga ya sabe que queda 1, la tarea se cierra. El aviso de "Queda 1"
       // con tarea lo dan una venta, una cancelación o un ajuste que baja a 1.
       const loaded = (c.cause === 'manual' || c.cause === 'import') && c.after > c.before;
-      events.push({ productId: c.productId, key: c.key, kind: loaded ? 'restock' : (alarm ?? 'keep') });
+      // Con el aviso temprano apagado, quedar en 1 no abre tarea ni manda mail, y cierra la que hubiera.
+      events.push({ productId: c.productId, key: c.key, kind: loaded || !LOW_STOCK_TASKS ? 'restock' : (alarm ?? 'keep') });
       continue;
     }
     // 0 o menos: desde cuándo falta.
@@ -315,6 +316,16 @@ export async function stockAlarmPass(db: Db, opts: { budgetMs: number; now?: Dat
     select: { productId: true, key: true },
     take: 100,
   });
+  // Las tareas de "Queda 1" que quedaron abiertas de cuando existía el aviso temprano: se cierran.
+  if (!LOW_STOCK_TASKS) {
+    const open = await db.task.findMany({ where: { autoKey: { startsWith: KEY_PREFIX }, status: { in: [...OPEN_STATUSES] }, title: { startsWith: 'Queda 1' } }, select: { autoKey: true }, take: 200 });
+    const stale = open.flatMap((t) => {
+      const rest = t.autoKey!.slice(KEY_PREFIX.length);
+      const cut = rest.indexOf(':');
+      return cut > 0 ? [{ productId: rest.slice(0, cut), key: rest.slice(cut + 1), kind: 'restock' as const }] : [];
+    });
+    if (stale.length > 0) await announceStockAlarms(db, stale, now);
+  }
   for (const r of toRemind) {
     if (Date.now() - started > opts.budgetMs) return { ...result, pending: true };
     await db.productStock.update({ where: { productId_key: r }, data: { remindedAt: now } });

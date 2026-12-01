@@ -485,7 +485,8 @@ describe.skipIf(!url)('el stock en la base', () => {
     const since = (await db.product.findUniqueOrThrow({ where: { id: ids.bulon } })).stockSince!;
     // Queda la última, cargada a mano.
     await setProductStock(db, { accountId, productId: ids.bulon, userId: 'ana', stock: { '': 1 } });
-    expect((await task())!.title).toBe('Queda 1: Bulón de tapa');
+    // Quedar en 1 ya no abre tarea: el aviso temprano está apagado.
+    expect(await task()).toBeNull();
     const before = await db.stockMovement.count({ where: { kind: 'SALE' } });
 
     // El canal avisa de una venta de antes, por ejemplo al liberar la plata: se anota y no se descuenta.
@@ -498,7 +499,7 @@ describe.skipIf(!url)('el stock en la base', () => {
     expect(row.status).toBe('SKIPPED');
     expect(row.lines).toMatchObject([{ counted: false, reason: 'Se vendió antes de que el producto llevara stock en la app.' }]);
     expect(await alarm()).toMatchObject({ quantity: 1, outSince: null });
-    expect((await task())!.title).toBe('Queda 1: Bulón de tapa');
+    expect(await task()).toBeNull();
     // Lo mismo por un combo: sus piezas ya llevaban stock después de la venta.
     await recordOrder(db, { storeId, order: sale('6002', [{ listingId: 'MLA1000004', variationId: null, sku: null, quantity: 1 }], { orderedAt: old }) });
     expect(await stockOf(ids.bulon)).toEqual({ '-': 1 });
@@ -620,21 +621,21 @@ describe.skipIf(!url)('el stock en la base', () => {
     // Por un ajuste a mano.
     await setProductStock(db, { accountId, productId: ids.bulon, userId: 'ana', stock: { '': 1 } });
     expect((await alarm()).lowAt).toEqual(expect.any(Date));
-    expect(await task()).toMatchObject({ title: 'Queda 1: Bulón de tapa', status: 'PENDING', remindAt: expect.any(Date) });
-    expect(plainLinks((await task())!.description)).toContain('Stock real: 1.');
+    // El aviso temprano está apagado: no abre tarea.
+    expect(await task()).toBeNull();
     expect((await plansFor(db, [ids.p1])).get(ids.p1)).toMatchObject({ lines: [{ quantity: 6 }] });
     // Por una venta que deja 1.
     await setProductStock(db, { accountId, productId: ids.bulon, userId: 'ana', stock: { '': 3 } });
-    expect(await task()).toMatchObject({ status: 'DONE' });
+    expect(await task()).toBeNull();
     writes.length = 0;
     await sell('4201', 2);
-    expect(await task()).toMatchObject({ title: 'Queda 1: Bulón de tapa', status: 'PENDING' });
+    expect(await task()).toBeNull();
     expect(toBulon()).toEqual(['MLA1000001=6']);
-    // Una cancelada que vuelve de 0 a 1 también avisa que queda 1.
+    // Una cancelada que vuelve de 0 a 1 cierra la tarea de reponer: ya no falta.
     await sell('4202', 1);
     expect((await task())!.title).toBe('Reponer: Bulón de tapa, sin stock');
     await recordOrder(db, { storeId, order: sale('4202', [{ listingId: 'MLA1000001', variationId: null, sku: null, quantity: 1 }], { cancelled: true }) });
-    expect(await task()).toMatchObject({ title: 'Queda 1: Bulón de tapa', status: 'PENDING' });
+    expect(await task()).toMatchObject({ status: 'DONE' });
     expect((await alarm()).outSince).toBeNull();
     // Sin stock, cargar a mano aunque sea 1 regulariza: la tarea se finaliza sola.
     await sell('4203', 1);

@@ -144,7 +144,7 @@ export function ProductStockPanel({
               <ShowMoreSwitch accountSlug={accountSlug} productId={view.id} on={view.showMore} readOnly={!canEdit || !view.managed} />
               <p className="text-xs text-muted-foreground">
                 {view.managed
-                  ? `Prendido, los canales muestran ${SHOWN_WHEN_SHORT} con 5 o menos, también en 0, así la publicación nunca se pausa sola. Cuando queda 1 o 0 salta la alarma con una tarea para reponer, y al día sin reponer avisa otra vez. Si hay que pausar, se pausa a mano. Lo resuelve cargar el stock.`
+                  ? `Prendido, los canales muestran ${SHOWN_WHEN_SHORT} con 5 o menos, también en 0, así la publicación nunca se pausa sola. Cuando llega a 0 salta la alarma con una tarea para reponer, y al día sin reponer avisa otra vez. Si hay que pausar, se pausa a mano. Lo resuelve cargar el stock.`
                   : 'Se prende cuando la app lleva el stock del producto.'}
               </p>
               {view.showMore ? (

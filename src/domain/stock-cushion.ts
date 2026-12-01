@@ -9,6 +9,11 @@
 
 /** Lo que muestran los canales con stock de 5 o menos: más de 5. */
 export const SHOWN_WHEN_SHORT = 6;
+/**
+ * El aviso temprano, cuando queda 1: apagado. Nadie lo usaba y llenaba la lista de tareas. Las tareas y los
+ * mails salen recién cuando la medida se queda sin stock o se vende sin tenerla.
+ */
+export const LOW_STOCK_TASKS = false;
 /** Sin reponer, otro aviso al día. */
 export const REMIND_AFTER_MS = 24 * 3600_000;
 
