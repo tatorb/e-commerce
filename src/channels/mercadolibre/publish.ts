@@ -17,6 +17,7 @@ import {
   type ChannelPromotions,
   type ChannelPublisher,
   type ChannelStatusChange,
+  LOW_DISCOUNT_TEXT,
 } from '../publish-types';
 
 // Subir a Mercado Libre el título y la descripción de una publicación propia.
@@ -750,7 +751,7 @@ export const mercadolibrePublisher: ChannelPublisher = {
       // Lo que respondió al aceptar, por si después no la muestra: solo el código, nunca datos de la cuenta.
       console.info(`[ml] campaña ${campaign.type} ${campaign.promotion} en ${externalId}: ${JSON.stringify(response).slice(0, 300)}`);
     } catch (e) {
-      if (notCredible(e)) throw new PublishError('Mercado Libre no acepta ese precio en la campaña porque le parece poco descuento. Elegí uno dentro del rango que informa.');
+      if (notCredible(e)) throw new PublishError(`Mercado Libre no acepta ese precio en la campaña porque ${LOW_DISCOUNT_TEXT}. Elegí uno dentro del rango que informa.`);
       console.error(`[ml] campaña ${campaign.type} ${campaign.promotion} en ${externalId} rechazada: ${e instanceof MercadoLibreRequestError ? `${e.status} ${JSON.stringify(e.body).slice(0, 600)}` : e instanceof Error ? e.message : e}`);
       throw rejectedAs('la campaña', e, { raw: true });
     }

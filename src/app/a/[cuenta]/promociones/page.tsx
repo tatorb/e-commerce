@@ -12,6 +12,7 @@ import { accountForTitle, requireAccount } from '@/lib/auth/account';
 import { prisma } from '@/lib/db';
 import { listEvents } from '@/lib/promo/manual';
 import { loadOverview, OVERVIEW_STATES, OVERVIEW_STATE_LABEL, type OverviewFilter, type OverviewState } from '@/lib/promo/overview';
+import { lastRuns } from '@/lib/promo/run';
 import { loadPromoSettings } from '@/lib/promo/settings';
 
 // Promociones: todos los productos de la cuenta con sus etiquetas y cómo
@@ -41,6 +42,7 @@ export default async function PromotionsPage({ params, searchParams }: { params:
   const { account } = await requireAccount(cuenta, 'promociones');
   const tab: Tab = oneOf(TABS, search.tab) ?? 'productos';
   const settings = await loadPromoSettings(prisma, account.id);
+  const runs = tab === 'reglas' ? await lastRuns(prisma, account.id) : [];
   const now = new Date();
   const page = Math.max(1, Number(search.pagina) || 1);
   const filter: OverviewFilter = {
@@ -188,6 +190,44 @@ export default async function PromotionsPage({ params, searchParams }: { params:
           ) : null}
           {tab === 'calendario' ? <EventsCard accountSlug={account.slug} events={events} /> : null}
           {tab === 'reglas' ? <RulesForm accountSlug={account.slug} thresholds={settings.thresholds} rules={settings.rules} paused={settings.paused} /> : null}
+          {tab === 'reglas' ? (
+            <section className="mt-8">
+              <h2 className="text-sm font-semibold">Corridas automáticas</h2>
+              <p className="mt-1 text-sm text-neutral-500">Cada vez que la app revisó sola qué prender y qué apagar, haya hecho algo o no. Corre varias veces por día y sigue hasta terminar.</p>
+              {runs.length === 0 ? (
+                <p className="mt-3 text-sm text-neutral-500">Todavía no corrió ninguna.</p>
+              ) : (
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead className="text-neutral-500">
+                      <tr>
+                        <th className="py-1 pr-4 font-medium">Cuándo</th>
+                        <th className="py-1 pr-4 font-medium">La pidió</th>
+                        <th className="py-1 pr-4 font-medium">Tocaba</th>
+                        <th className="py-1 pr-4 font-medium">Hechos</th>
+                        <th className="py-1 pr-4 font-medium">No se pudo</th>
+                        <th className="py-1 pr-4 font-medium">Quedan</th>
+                        <th className="py-1 font-medium">Nota</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {runs.map((r) => (
+                        <tr key={r.id} className="border-t border-neutral-200 align-top">
+                          <td className="py-1 pr-4 whitespace-nowrap">{dateTime(r.startedAt, account.timezone)}</td>
+                          <td className="py-1 pr-4">{r.trigger}</td>
+                          <td className="py-1 pr-4">{r.due}</td>
+                          <td className="py-1 pr-4">{r.applied}</td>
+                          <td className="py-1 pr-4">{r.failed}</td>
+                          <td className="py-1 pr-4">{r.remaining}</td>
+                          <td className="py-1 text-neutral-600">{r.finishedAt ? (r.note ?? '') : 'En curso o cortada.'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          ) : null}
         </div>
       </PageBody>
     </>

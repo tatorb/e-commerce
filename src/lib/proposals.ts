@@ -33,6 +33,8 @@ export async function generateProposal(
       description: true,
       attributes: true,
       store: { select: { channel: { select: { id: true, kind: true, name: true } } } },
+      warranty: true,
+      channelCopy: { select: { warranty: true } },
       measurements: { orderBy: { takenAt: 'desc' }, take: LATEST_MEASUREMENTS, select: { takenAt: true, metrics: true } },
       product: {
         select: {

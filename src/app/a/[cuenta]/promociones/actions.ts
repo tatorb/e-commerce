@@ -1,5 +1,6 @@
 'use server';
 
+import { kickPromotions } from '@/lib/promo/kick';
 import { revalidatePath } from 'next/cache';
 import { prisma } from '@/lib/db';
 import { act } from '@/lib/auth/guard';
@@ -54,6 +55,8 @@ export async function setPausedAction(accountSlug: string, paused: boolean) {
   return act(accountSlug, { section: 'promociones', does: paused ? 'Puso el freno de emergencia de promociones' : 'Soltó el freno de emergencia de promociones' }, async ({ account, user }) =>
     guarded(async () => {
       await savePromoSettings(prisma, { accountId: account.id, userId: user.id, paused });
+      // Al soltar el freno, la app arranca sola con lo que estaba esperando.
+      if (!paused) await kickPromotions({ trigger: 'se soltó el freno' });
       refresh(account.slug);
       return {};
     }),

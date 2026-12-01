@@ -6,7 +6,9 @@ import { CampaignError, sendCampaignNow } from '@/lib/channel-campaigns';
 import { pushDrafts, PushError } from '@/lib/channel-push';
 import { changeVolumeItems, VolumeError } from '@/lib/volume-campaigns';
 import { evaluateProduct, type ItemState } from './plan';
-import { loadProductPromo } from './product';
+import { loadProductPromo, type ProductPromo } from './product';
+import { marginAt, priceForMargin } from '@/domain/promo/entry';
+import { LOW_DISCOUNT_TEXT } from '@/channels/publish-types';
 import { loadPromoSettings, PromoError } from './settings';
 import { refreshPublications } from './sweep';
 
@@ -23,6 +25,11 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 // Cuántas veces se intenta antes de dejarlo como "No se pudo".
 const MAX_ATTEMPTS = 4;
+// Cuántos productos se trabajan a la vez.
+const WORKERS = 3;
+// Cuánto queda tomada una forma de cobro por la corrida que la está mandando.
+const CLAIM_MS = 10 * 60_000;
+const round2 = (n: number) => Math.round(n * 100) / 100;
 
 export type DueAction = {
   itemId: string;
@@ -194,7 +201,7 @@ async function send(db: Db, a: DueAction, item: ItemRow, ctx: { accountId: strin
   }
 }
 
-export type ApplyResult = { done: AppliedAction[]; pending: number; skipped: { itemId: string; publicationId: string; externalId: string | null; name: string; why: string }[] };
+export type ApplyResult = { done: AppliedAction[]; pending: number; due: number; skipped: { itemId: string; publicationId: string; externalId: string | null; name: string; why: string }[] };
 
 /**
  * Hace lo que toca ahora, hasta budgetMs. auto: lo hace la app sola (queda
@@ -209,37 +216,57 @@ export async function applyDue(
   const started = Date.now();
   const settings = await loadPromoSettings(db, args.accountId);
   const due = await dueActions(db, { ...args, joinLeadDays: settings.rules.timing.joinLeadDays, now });
-  const result: ApplyResult = { done: [], pending: 0, skipped: [] };
+  const result: ApplyResult = { done: [], pending: 0, skipped: [], due: due.length };
   const ctx = { accountId: args.accountId, userId: args.userId, now };
-  const fresh = new Set<string>();
-  for (const [index, a] of due.entries()) {
-    if (Date.now() - started > args.budgetMs) {
-      result.pending = due.length - index;
-      break;
-    }
-    if (a.action === 'ON' && !fresh.has(a.productId)) {
-      fresh.add(a.productId);
-      const promo = await loadProductPromo(db, args.accountId, a.productId);
-      if (promo) {
-        // Un intento anterior que quedó dudoso: se relee del canal por si entró.
-        const retry = due.filter((d) => d.productId === a.productId && d.attempts > 0).map((d) => d.publicationId);
-        if (retry.length > 0) await refreshPublications(db, { accountId: args.accountId, publicationIds: retry, now }).catch(() => null);
-        const again = retry.length > 0 ? ((await loadProductPromo(db, args.accountId, a.productId)) ?? promo) : promo;
-        await evaluateProduct(db, { promo: again, settings, now });
-      }
-    }
+  const floor = settings.thresholds.floorMarginPct;
+  // Por producto, en el orden en que tocan: varios productos a la vez, y dentro de cada uno, de a una.
+  const groups = new Map<string, DueAction[]>();
+  for (const a of due) groups.set(a.productId, [...(groups.get(a.productId) ?? []), a]);
+  const queue = [...groups.values()];
+  const late = () => Date.now() - started > args.budgetMs;
+
+  const one = async (a: DueAction, promo: ProductPromo | null) => {
     const item = (await loadItems(db, { accountId: args.accountId, itemIds: [a.itemId] }))[0];
-    if (!item) continue;
-    const act = actionOf(item, a.action);
+    if (!item) return;
+    let act = actionOf(item, a.action);
     if (a.action === 'ON' && item.state !== 'PLANNED') {
       // Al volver a mirar, quedó afuera o ya está en el canal.
       const inside = item.state === 'ON' || item.state === 'SCHEDULED';
       const why = inside ? 'Ya está en el canal.' : (item.reasonText ?? 'Al volver a mirar, quedó afuera.');
       result.skipped.push({ itemId: a.itemId, publicationId: a.publicationId, externalId: a.externalId, name: a.name, why });
       if (!inside) await log(db, { ...ctx, publicationId: a.publicationId, slotItemId: a.itemId, kind: 'SKIP', text: `${a.name}: no se prendió. ${why}`, auto: args.auto });
-      continue;
+      return;
     }
-    const error = await send(db, act, item, ctx);
+    if (a.action === 'ON' && !args.force) {
+      // La toma esta corrida: si otra la está mandando en este momento, no se manda dos veces.
+      const mine = await db.promotionSlotItem.updateMany({ where: { id: item.id, state: 'PLANNED', OR: [{ nextTryAt: null }, { nextTryAt: { lte: now } }] }, data: { nextTryAt: new Date(now.getTime() + CLAIM_MS) } });
+      if (mine.count === 0) return;
+    }
+    let error = await send(db, act, item, ctx);
+    if (error !== null && act.action === 'ON' && act.kind === 'CAMPAIGN' && error.includes(LOW_DISCOUNT_TEXT)) {
+      // El canal pide más descuento: se prueba con el precio que deja justo el piso. Si tampoco alcanza, queda afuera.
+      const option = promo?.options.find((o) => o.publicationId === act.publicationId) ?? null;
+      const invite = promo?.campaigns.find((c) => c.group === item.slot.group && c.publicationId === act.publicationId) ?? null;
+      const lowest = option ? priceForMargin(option.eco, floor, invite?.channelPct ?? null, invite?.listPrice ?? option.eco.listPrice) : null;
+      const price = lowest === null ? null : Math.ceil(lowest);
+      let again: string | null = error;
+      if (option && price !== null && act.price !== null && price < act.price) {
+        const lower: DueAction = { ...act, price, capped: true, marginPct: round2(marginAt(option.eco, price, invite?.channelPct ?? null, invite?.listPrice ?? option.eco.listPrice) ?? floor) };
+        again = await send(db, lower, item, ctx);
+        if (again === null) {
+          act = lower;
+          await db.promotionSlotItem.update({ where: { id: item.id }, data: { price: lower.price, marginPct: lower.marginPct, capped: true } });
+        }
+      }
+      if (again !== null && again.includes(LOW_DISCOUNT_TEXT)) {
+        const why = `${promo?.channelName ?? 'El canal'} pide más descuento del que deja el piso de ${pctText(floor)}.`;
+        await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: 'OUT', reason: 'BELOW_FLOOR', reasonText: why, lastError: null, nextTryAt: null } });
+        await log(db, { ...ctx, publicationId: act.publicationId, slotItemId: item.id, kind: 'SKIP', text: `${act.name}: no se prendió. ${why}`, auto: args.auto });
+        result.skipped.push({ itemId: a.itemId, publicationId: a.publicationId, externalId: a.externalId, name: a.name, why });
+        return;
+      }
+      error = again;
+    }
     const what = act.kind === 'OWN_DISCOUNT' ? `descuento propio de ${pctText(act.discountPct)}` : act.name;
     if (error === null) {
       const state: ItemState = act.action === 'OFF' ? 'ENDED' : act.kind === 'OWN_DISCOUNT' || item.slot.start <= now ? 'ON' : 'SCHEDULED';
@@ -255,7 +282,7 @@ export async function applyDue(
       const detail = act.action === 'ON' ? `${act.price !== null ? `, el comprador paga ${formatPrice(act.price)}` : ''}${act.marginPct !== null ? `, deja ${pctText(act.marginPct)}` : ''}${act.capped ? ', al tope del canal' : ''}` : '';
       await log(db, { ...ctx, publicationId: act.publicationId, slotItemId: item.id, kind: act.action, text: `${act.action === 'ON' ? 'Se prendió' : 'Se apagó'} ${what}${detail}.`, auto: args.auto, data: { price: act.price, discountPct: act.discountPct, marginPct: act.marginPct, capped: act.capped } });
       result.done.push({ ...act, ok: true, message: null, state });
-      continue;
+      return;
     }
     const attempts = item.attempts + 1;
     const gaveUp = act.action === 'ON' && attempts >= MAX_ATTEMPTS;
@@ -271,7 +298,40 @@ export async function applyDue(
     });
     await log(db, { ...ctx, publicationId: act.publicationId, slotItemId: item.id, kind: 'ERROR', text: `No se pudo ${act.action === 'ON' ? 'prender' : 'apagar'} ${what}: ${error}${gaveUp ? ' No se intenta más.' : ' Se vuelve a intentar.'}`, auto: args.auto });
     result.done.push({ ...act, ok: false, message: error, state: gaveUp ? 'FAILED' : (item.state as ItemState) });
-  }
+  };
+
+  const worker = async () => {
+    for (;;) {
+      const actions = queue.shift();
+      if (!actions) return;
+      if (late()) {
+        result.pending += actions.length;
+        continue;
+      }
+      let promo: ProductPromo | null = null;
+      if (actions.some((a) => a.action === 'ON')) {
+        const productId = actions[0].productId;
+        promo = await loadProductPromo(db, args.accountId, productId);
+        if (promo) {
+          // Un intento anterior que quedó dudoso: se relee del canal por si entró.
+          const retry = actions.filter((d) => d.attempts > 0).map((d) => d.publicationId);
+          if (retry.length > 0) {
+            await refreshPublications(db, { accountId: args.accountId, publicationIds: retry, now }).catch(() => null);
+            promo = (await loadProductPromo(db, args.accountId, productId)) ?? promo;
+          }
+          await evaluateProduct(db, { promo, settings, now });
+        }
+      }
+      for (const [index, a] of actions.entries()) {
+        if (late()) {
+          result.pending += actions.length - index;
+          break;
+        }
+        await one(a, promo);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(WORKERS, queue.length) }, worker));
   // Las campañas del canal que ya terminaron quedan como terminadas, sin tocar el canal.
   const leaving = (await dueActions(db, { accountId: args.accountId, joinLeadDays: settings.rules.timing.joinLeadDays, now })).filter((d) => d.action === 'OFF' && d.kind === 'CAMPAIGN').map((d) => d.itemId);
   await db.promotionSlotItem.updateMany({ where: { id: { notIn: leaving }, state: { in: ['ON', 'SCHEDULED'] }, slot: { accountId: args.accountId, kind: 'CAMPAIGN', finish: { lte: now } } }, data: { state: 'ENDED', endedAt: now } });

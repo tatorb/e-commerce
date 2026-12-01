@@ -252,6 +252,7 @@ model Account {
   promotionEvents     PromotionEvent[]
   promotionSlots      PromotionSlot[]
   promotionLogs       PromotionLog[]
+  promotionRuns       PromotionRun[]
   insurLinks          InsurArticleLink[]
   insurRuns           InsurSyncRun[]
 
@@ -3308,4 +3309,31 @@ model PromotionLog {
   @@index([publicationId, createdAt])
   @@index([accountId, createdAt])
   @@map("promotion_logs")
+}
+
+// Cada corrida automática de promociones de la cuenta, haya hecho algo o no:
+// cuándo corrió, quién la pidió, si estaba el freno y qué hizo. Una corrida
+// sin terminar hace de candado: mientras está, no arranca otra.
+model PromotionRun {
+  id         String    @id @default(cuid())
+  accountId  String
+  account    Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  // Quién la pidió: la tarea programada, la que sigue a otra, una herramienta.
+  trigger    String
+  paused     Boolean   @default(false)
+  // Lo que tocaba prender o apagar al empezar, y lo que quedó para la siguiente.
+  due        Int       @default(0)
+  applied    Int       @default(0)
+  failed     Int       @default(0)
+  skipped    Int       @default(0)
+  remaining  Int       @default(0)
+  swept      Int       @default(0)
+  planned    Int       @default(0)
+  measured   Int       @default(0)
+  note       String?
+
+  @@index([accountId, startedAt])
+  @@map("promotion_runs")
 }

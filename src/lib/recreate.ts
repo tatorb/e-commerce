@@ -135,7 +135,10 @@ export async function planRecreate(db: Db, args: RecreateArgs): Promise<Recreate
   // Las medidas del producto, y la pedida.
   const measures = pub.product.variants.length >= 2 ? pub.product.variants.map((v) => ({ key: variantKey(v), label: v.measure ?? v.sku ?? '' })).filter((m): m is { key: string; label: string } => Boolean(m.key)) : [];
   let measure: { key: string; label: string } | null = null;
-  if (args.measure?.trim()) {
+  const whole = args.measure?.trim().toLowerCase() === 'todas';
+  // Sin decir la medida, va la de la publicación pedida: las demás no se tocan.
+  if (!args.measure?.trim()) measure = measures.find((m) => m.key === pub.variantKey) ?? null;
+  else if (!whole) {
     measure = measures.find((m) => sameMeasure(m.label, args.measure) || m.label.trim().toLowerCase() === args.measure!.trim().toLowerCase()) ?? null;
     if (!measure) throw new RecreateError(`El producto no tiene la medida «${args.measure}».${measures.length ? ` Tiene ${measures.map((m) => m.label).join(', ')}.` : ' No tiene medidas.'}`);
   }

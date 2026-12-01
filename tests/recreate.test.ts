@@ -276,8 +276,11 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     const stdOld = await make('MLA710', std, 0, 900, 'MLA458790');
     const family = await db.listingFamily.create({ data: { storeId, productId: product.id, channelFamilyId: 'FAM-517', leadId: halfMain, members: { connect: (await db.publication.findMany({ where: { productId: product.id }, select: { id: true } })).map((x) => ({ id: x.id })) } } });
 
-    // Sin decir la medida, no se recrea un producto con medidas en familia.
-    await expect(planRecreate(db, { accountId, publicationId: stdOld, allPlans: true })).rejects.toThrow('se recrea de a una medida. Pasá la medida (STD, 0,50).');
+    // Sin decir la medida, va la de la publicación pedida y la otra no se toca. El producto entero, con medidas en familia, no se recrea.
+    const implied = await planRecreate(db, { accountId, publicationId: stdOld, allPlans: true });
+    expect(implied.measure?.label).toBe('STD');
+    expect(implied.untouched.map((u) => u.measure)).toEqual(['0,50']);
+    await expect(planRecreate(db, { accountId, publicationId: stdOld, measure: 'todas', allPlans: true })).rejects.toThrow('se recrea de a una medida. Pasá la medida (STD, 0,50).');
     await expect(planRecreate(db, { accountId, publicationId: stdOld, measure: '1,00', allPlans: true })).rejects.toThrow('El producto no tiene la medida «1,00». Tiene STD, 0,50.');
     // La medida que ya está en la categoría destino no se recrea.
     await expect(planRecreate(db, { accountId, publicationId: halfMain, measure: '0,50', allPlans: true })).rejects.toThrow('Las opciones de 0,50 ya están en esa categoría');

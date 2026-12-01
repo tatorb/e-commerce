@@ -126,6 +126,22 @@ describe('compatibilidades', () => {
 });
 
 describe('puntaje', () => {
+  it('la garantía cuenta como declarada si la publicación la tiene definida, aunque sea "Sin garantía"', async () => {
+    const { toScoreInput } = await import('@/lib/queries/score-input');
+    const product = { warranty: null, kitContents: null, partNumber: null, specs: [], variants: [], compatibilities: [], assets: [] };
+    const pub = { title: null, description: null, attributes: [], measurements: [] };
+    const status = (p: object) => result(toScoreInput(product, { ...pub, ...p }), 'Garantía declarada').status;
+    // Sin nada definido, resta.
+    expect(status({})).toBe('fail');
+    expect(status({ warranty: null, channelCopy: { warranty: null } })).toBe('fail');
+    // Sin garantía a propósito, en la app o leída del canal, y con tiempo.
+    expect(status({ warranty: { type: 'none', amount: null, unit: null } })).toBe('pass');
+    expect(status({ channelCopy: { warranty: { type: 'none', amount: null, unit: null } } })).toBe('pass');
+    expect(status({ warranty: { type: 'seller', amount: 3, unit: 'months' } })).toBe('pass');
+    // La de la ficha sigue valiendo.
+    expect(result(toScoreInput({ ...product, warranty: '30 días' }, pub), 'Garantía declarada').status).toBe('pass');
+  });
+
   it('suma los pesos de lo que pasa sobre lo que aplica', () => {
     // Pasan garantía (10) y kit (10). No aplica medidas (15). Total aplicable 85.
     const s = scorePublication(rules, input({ product: { warranty: '30 días', kitContents: 'Trae todo' } }));

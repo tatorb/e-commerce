@@ -44,7 +44,7 @@ export const CHECKS: CheckDef[] = [
     help: 'Cada medida tiene que ser STD, una sobremedida o bajomedida con coma como -0,30, +0,50 o 0,25, o llevar unidad, mm o pulgadas. Si el producto tiene varias variantes, todas tienen que tener medida.',
     params: [],
   },
-  { key: 'warranty', label: 'Garantía declarada', help: 'Pide que la ficha diga la garantía.', params: [] },
+  { key: 'warranty', label: 'Garantía declarada', help: 'Pide que la garantía esté definida, en la ficha o en la publicación. "Sin garantía" también cuenta.', params: [] },
   { key: 'kit_contents', label: 'Contenido del kit', help: 'Pide que la ficha diga qué trae.', params: [] },
   {
     key: 'specs_complete',
@@ -92,7 +92,7 @@ export const SUGGESTED_RULES: Omit<RuleConfig, 'id'>[] = [
   { name: 'Video presente', description: 'Un video o clip que muestre el producto.', check: 'has_video', params: {}, weight: 10, active: true },
   { name: 'Compatibilidades completas', description: 'Marca, modelo y motor de cada vehículo compatible.', check: 'compat_complete', params: {}, weight: 20, active: true },
   { name: 'Medidas sin ambigüedad', description: 'STD, sobremedida o bajomedida con coma (-0,30, +0,50, 0,25) o con unidad, para que nadie dude entre 0.5, 050, mm o pulgadas.', check: 'measures_unambiguous', params: {}, weight: 15, active: true },
-  { name: 'Garantía declarada', description: 'La garantía escrita en la ficha.', check: 'warranty', params: {}, weight: 10, active: true },
+  { name: 'Garantía declarada', description: 'La garantía definida en la ficha o en la publicación, con tiempo o sin garantía.', check: 'warranty', params: {}, weight: 10, active: true },
   { name: 'Contenido del kit declarado', description: 'Qué trae y qué no trae el kit.', check: 'kit_contents', params: {}, weight: 10, active: true },
   { name: 'Ficha técnica completa', description: 'Datos técnicos suficientes para elegir sin preguntar.', check: 'specs_complete', params: { min: 10 }, weight: 15, active: true },
 ];
@@ -130,7 +130,8 @@ export type ScoreInput = {
     compatibilities: { vehicleBrand: string | null; model: string | null; engine: string | null }[];
     assets: { kind: 'PHOTO' | 'VIDEO' }[];
   };
-  publication: { title: string | null; description: string | null; attributes: NameValue[] };
+  // warrantySet: la publicación tiene la garantía definida, con tiempo o "Sin garantía".
+  publication: { title: string | null; description: string | null; attributes: NameValue[]; warrantySet?: boolean };
   measurement: { takenAt: Date; metrics: Metrics } | null;
 };
 
@@ -247,7 +248,8 @@ function runCheck(check: CheckKey, params: Record<string, number>, input: ScoreI
       return problems.length ? fail(problems.join(' ')) : pass();
     }
     case 'warranty':
-      return filled(product.warranty) ? pass() : fail('La ficha no dice la garantía.');
+      // Vender sin garantía a propósito también es tenerla declarada: solo resta cuando no hay nada definido.
+      return filled(product.warranty) || publication.warrantySet ? pass() : fail('No tiene la garantía definida: ni en la ficha ni en la publicación.');
     case 'kit_contents':
       return filled(product.kitContents) ? pass() : fail('La ficha no dice qué trae.');
     case 'specs_complete': {

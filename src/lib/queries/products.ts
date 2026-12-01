@@ -110,6 +110,7 @@ export async function getProduct(accountId: string, productId: string) {
               price: true,
               installments: true,
               discount: true,
+              warranty: true,
               quantity: true,
               variations: true,
               details: true,

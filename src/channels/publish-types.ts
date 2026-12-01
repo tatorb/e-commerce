@@ -15,6 +15,8 @@ export type ChannelAttributeUpdate = { id: string; value: string; multiple: bool
 
 /** El canal no aceptó el cambio. El mensaje explica por qué, en castellano. */
 export class PublishError extends Error {}
+// Lo que dice el rechazo de una campaña cuando el canal pide más descuento: quien manda la oferta lo reconoce por este texto.
+export const LOW_DISCOUNT_TEXT = 'le parece poco descuento';
 
 /** Una foto para la publicación: una que ya está en el canal, un link público o un archivo. */
 export type ChannelPicture =

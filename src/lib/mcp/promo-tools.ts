@@ -12,6 +12,8 @@ import { modeConflicts, setMode } from '@/lib/promo/mode';
 import { generatePlan } from '@/lib/promo/plan';
 import { productOfPublication } from '@/lib/promo/product';
 import { loadPromoSettings, PromoError, savePromoSettings } from '@/lib/promo/settings';
+import { kickPromotions } from '@/lib/promo/kick';
+import { lastRuns } from '@/lib/promo/run';
 import { refreshPublications, sweepInvitations } from '@/lib/promo/sweep';
 import { setOptionsExcluded, setPromoTags } from '@/lib/promo/tags';
 import { loadProductGrid, type GridColumn, type ProductGrid } from '@/lib/promo/view';
@@ -225,7 +227,7 @@ const getSettings = defineTool({
   section: 'promociones',
   title: 'Ver los ajustes de promociones',
   description:
-    'Los ajustes de promociones de la cuenta: la rentabilidad saludable y el piso (sobre el costo, en %), si está puesto el freno de emergencia (freno_de_emergencia: mientras está puesto la app no prende ni apaga nada en el canal, y no borra nada), las reglas (la receta del almanaque de cada ciclo de vida, los números con los que la regla propone las etiquetas y los tiempos) y el calendario de eventos.',
+    'Los ajustes de promociones de la cuenta: la rentabilidad saludable y el piso (sobre el costo, en %), si está puesto el freno de emergencia (freno_de_emergencia: mientras está puesto la app no prende ni apaga nada en el canal, y no borra nada), las reglas (la receta del almanaque de cada ciclo de vida, los números con los que la regla propone las etiquetas y los tiempos), las últimas corridas automáticas (corridas_automaticas: cuándo corrió, qué tocaba, qué hizo y qué quedó) y el calendario de eventos.',
   input: z.object({ cuenta: accountArg }),
   readOnly: true,
   run: (ctx, args) =>
@@ -233,6 +235,7 @@ const getSettings = defineTool({
       const account = await resolveAccount(ctx, args.cuenta);
       const s = await loadPromoSettings(ctx.db, account.id);
       const events = await listEvents(ctx.db, account.id, { from: new Date() });
+      const runs = await lastRuns(ctx.db, account.id);
       return {
         cuenta: account.slug,
         rentabilidad: { saludable_pct: s.thresholds.healthyMarginPct, piso_pct: s.thresholds.floorMarginPct },
@@ -242,6 +245,24 @@ const getSettings = defineTool({
           'recipes: la receta de cada ciclo de vida (NEW nueva, GROWING en crecimiento, MATURE madurada, CLEARANCE a liquidar): base (descuento propio), baseMarginPct, baseSteps (a tantos días o menos del próximo evento, esa rentabilidad), events (always, with_sales, never), eventMarginPct, peaks (relámpago y oferta del día), peakMarginPct, volume (por cantidad). Una rentabilidad en null es la saludable. classify: los números de la regla que propone etiquetas (newDays, matureUnits90, matureGrowthPct, growingMinUnits90: con menos ventas que esas en 90 días queda sin ciclo de vida; clearanceAuto: si la regla propone a liquidar; clearanceDays, priceFightPct, competitorDays). timing: horizonDays, baseDays, pushStepPct, baseOverEventPct, stockMin, joinLeadDays, measureDays, reclassifyDays.',
         invitaciones_leidas: when(s.sweptAt, account),
         ultima_clasificacion: when(s.classifiedAt, account),
+        corridas_automaticas: {
+          que_son: 'Las últimas corridas del proceso que prende y apaga solo, de la más nueva a la más vieja. Corre varias veces por día y cada vez que queda algo sin mandar, y sigue sola hasta terminar. Cada una queda anotada, haya hecho algo o no.',
+          corridas: runs.map((r) => ({
+            empezo: when(r.startedAt, account),
+            termino: r.finishedAt ? when(r.finishedAt, account) : 'en curso o cortada',
+            la_pidio: r.trigger,
+            con_freno: r.paused,
+            tocaba: r.due,
+            hechos: r.applied,
+            no_se_pudo: r.failed,
+            no_entraron: r.skipped,
+            quedan: r.remaining,
+            invitaciones_leidas: r.swept,
+            almanaques_armados: r.planned,
+            medidas: r.measured,
+            ...(r.note ? { nota: r.note } : {}),
+          })),
+        },
         calendario: events.map((e) => ({ evento: e.id, nombre: e.name, tipo: keyOf(TIER_IN, e.tier), desde: when(e.start, account), hasta: when(e.finish, account), texto_de_la_campana: e.match, notas: e.notes })),
       };
     }),
@@ -265,6 +286,8 @@ const updateSettings = defineTool({
     run(async () => {
       const account = await resolveAccount(ctx, args.cuenta);
       const s = await savePromoSettings(ctx.db, { accountId: account.id, userId: ctx.userId, healthyMarginPct: args.saludable_pct, floorMarginPct: args.piso_pct, paused: args.freno_de_emergencia, rules: args.reglas });
+      // Al soltar el freno, la app arranca sola con lo que estaba esperando.
+      if (args.freno_de_emergencia === false) await kickPromotions({ trigger: 'se soltó el freno' });
       return { guardado: true, rentabilidad: { saludable_pct: s.thresholds.healthyMarginPct, piso_pct: s.thresholds.floorMarginPct }, freno_de_emergencia: s.paused, reglas: s.rules };
     }),
 });
@@ -699,7 +722,7 @@ const applyChanges = defineTool({
   name: 'apply_promotion_changes',
   section: ['promociones', 'subir'],
   title: 'Prender y apagar ofertas',
-  description: `Prende y apaga ofertas en el canal, por forma de cobro, cada una con su código. Sin confirmar no hace nada: devuelve la vista previa, con cada cambio, el precio para el comprador y la rentabilidad que deja. accion lo_que_toca: lo que el almanaque marca para hoy (las bases que empiezan o terminan, las campañas a las que ya toca entrar); con productos se limita a esos. prender: los casilleros elegidos que están por entrar, aunque todavía no sea su fecha. sacar: saca los casilleros elegidos de su oferta (si están en el canal, los saca de ahí) y quedan como sacados a mano: el almanaque no los vuelve a meter. volver_a_decidir: deshace lo sacado a mano o lo que no se pudo, y se decide de nuevo con las reglas. Los casilleros son los casillero de get_promotions. Antes de prender, la app vuelve a sacar la rentabilidad con el costo del momento: si ya no deja el piso, no entra y lo dice. Una oferta del día o una relámpago que ya empezó no se puede sacar: solo pausando la publicación. Lo que el canal no acepta se reintenta y queda en la bitácora. Manda solo lo de esta llamada: lo que haya en Por subir no se toca. ${CONFIRM}`,
+  description: `Prende y apaga ofertas en el canal, por forma de cobro, cada una con su código. Sin confirmar no hace nada: devuelve la vista previa, con cada cambio, el precio para el comprador y la rentabilidad que deja. accion lo_que_toca: lo que el almanaque marca para hoy (las bases que empiezan o terminan, las campañas a las que ya toca entrar); con productos se limita a esos. prender: los casilleros elegidos que están por entrar, aunque todavía no sea su fecha. sacar: saca los casilleros elegidos de su oferta (si están en el canal, los saca de ahí) y quedan como sacados a mano: el almanaque no los vuelve a meter. volver_a_decidir: deshace lo sacado a mano o lo que no se pudo, y se decide de nuevo con las reglas. Los casilleros son los casillero de get_promotions. Antes de prender, la app vuelve a sacar la rentabilidad con el costo del momento: si ya no deja el piso, no entra y lo dice. Una oferta del día o una relámpago que ya empezó no se puede sacar: solo pausando la publicación. Lo que el canal no acepta se reintenta y queda en la bitácora; si el canal pide más descuento del que deja el piso, queda afuera por bajo el piso y no se reintenta. Trabaja varios productos a la vez; si no entran todos en una llamada, con lo_que_toca la app sigue sola hasta terminar. Manda solo lo de esta llamada: lo que haya en Por subir no se toca. ${CONFIRM}`,
   input: z.object({
     cuenta: accountArg,
     accion: z.enum(['lo_que_toca', 'prender', 'sacar', 'volver_a_decidir']),
@@ -743,12 +766,16 @@ const applyChanges = defineTool({
         };
       }
       const r = await applyDue(ctx.db, { ...scope, auto: false, userId: ctx.userId, budgetMs: BUDGET_MS });
+      // Lo que no entró en esta vuelta lo sigue la app sola, salvo con el freno puesto o si eran casilleros elegidos antes de su fecha.
+      const alone = r.pending > 0 && args.accion === 'lo_que_toca' && !settings.paused && (await kickPromotions({ trigger: 'una herramienta dejó cambios sin mandar' }));
       return {
         hechos: r.done.filter((d) => d.ok).length,
         no_se_pudo: r.done.filter((d) => !d.ok).length,
         detalle: r.done.map(actionOut),
         ...(r.skipped.length > 0 ? { no_entraron: r.skipped.map((s) => ({ publicacion: s.externalId, oferta: s.name, motivo: s.why })) } : {}),
-        ...(r.pending > 0 ? { quedan: r.pending, aviso: 'No entraron todos en esta vuelta: volvé a llamar con el mismo pedido.' } : {}),
+        ...(r.pending > 0
+          ? { quedan: r.pending, aviso: alone ? 'No entraron todos en esta vuelta: la app sigue sola hasta terminar, sin volver a llamar. Las corridas se ven en corridas_automaticas de get_promotion_settings.' : 'No entraron todos en esta vuelta: volvé a llamar con el mismo pedido.' }
+          : {}),
       };
     }),
 });

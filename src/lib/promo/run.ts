@@ -11,7 +11,10 @@ import { sweepInvitations } from './sweep';
 // invitaciones del canal, reclasifica y rearma el almanaque cuando toca, y,
 // si la cuenta lo tiene prendido, prende y apaga las ofertas del día y mide
 // las que cumplieron su plazo. Cada parte usa su tiempo y sigue en la vuelta
-// siguiente. Solo corre en las cuentas que ya usan Promociones.
+// siguiente. Solo corre en las cuentas que ya usan Promociones. Primero va
+// lo que hay que prender y apagar, que es lo que apura: lo demás usa el
+// tiempo que queda. Cada corrida queda anotada, haya hecho algo o no, y
+// mientras una está en curso no arranca otra en la misma cuenta.
 
 type Db = PrismaClient;
 
@@ -19,75 +22,118 @@ const DAY = 86_400_000;
 const HOUR = 3_600_000;
 // Las invitaciones se releen enteras cada tantas horas.
 const SWEEP_EVERY_MS = 6 * HOUR;
+// Una corrida que no cerró en este tiempo se da por cortada: ya no frena a las siguientes.
+const RUN_STALE_MS = 2 * 60_000;
+// De cada corrida, la parte del tiempo que se reserva para leer invitaciones, armar almanaques y medir.
+const REST_SHARE = 0.3;
+// Las corridas se guardan estos días.
+const KEEP_RUNS_MS = 30 * DAY;
 
-export type PromotionsPass = { pending: boolean; accounts: number; swept: number; planned: number; applied: number; failed: number; measured: number };
+export type PromotionsPass = { pending: boolean; busy: boolean; accounts: number; swept: number; planned: number; applied: number; failed: number; measured: number };
 
-export async function promotionsPass(db: Db, args: { budgetMs: number; now?: Date }): Promise<PromotionsPass> {
+export async function promotionsPass(db: Db, args: { budgetMs: number; trigger?: string; now?: Date }): Promise<PromotionsPass> {
   const now = args.now ?? new Date();
   const started = Date.now();
   const left = () => Math.max(0, args.budgetMs - (Date.now() - started));
-  const out: PromotionsPass = { pending: false, accounts: 0, swept: 0, planned: 0, applied: 0, failed: 0, measured: 0 };
+  const out: PromotionsPass = { pending: false, busy: false, accounts: 0, swept: 0, planned: 0, applied: 0, failed: 0, measured: 0 };
   const accounts = await db.promotionSettings.findMany({ select: { accountId: true, sweep: true, sweptAt: true } });
   for (const a of accounts) {
     if (left() <= 0) {
       out.pending = true;
       break;
     }
+    // Otra corrida de esta cuenta en curso: esta no hace nada, la otra sigue.
+    const running = await db.promotionRun.findFirst({ where: { accountId: a.accountId, finishedAt: null, startedAt: { gt: new Date(Date.now() - RUN_STALE_MS) } }, select: { id: true } });
+    if (running) {
+      out.busy = true;
+      continue;
+    }
     out.accounts++;
     const settings = await loadPromoSettings(db, a.accountId);
-    // 1. Las invitaciones del canal: una lectura a medias sigue; una completa se repite cada tantas horas.
-    const midway = !!a.sweep && typeof a.sweep === 'object' && !Array.isArray(a.sweep) && 'promotions' in a.sweep;
-    if (midway || !a.sweptAt || now.getTime() - a.sweptAt.getTime() > SWEEP_EVERY_MS) {
-      // Una lectura a medias usa todo el tiempo: el canal vence el "seguir desde acá" a los pocos minutos.
-      const r = await sweepInvitations(db, { accountId: a.accountId, budgetMs: midway ? left() : Math.min(left(), args.budgetMs / 2), now: () => now }).catch((e) => {
-        console.error('Promociones: no se pudieron leer las invitaciones.', e instanceof Error ? e.message : e);
-        return null;
+    const run = await db.promotionRun.create({ data: { accountId: a.accountId, trigger: args.trigger ?? 'programada', paused: settings.paused }, select: { id: true } });
+    const row = { due: 0, applied: 0, failed: 0, skipped: 0, remaining: 0, swept: 0, planned: 0, measured: 0 };
+    const notes: string[] = [];
+    let more = false;
+    try {
+      // 1. Prender y apagar lo que toca, en Manual y en Automático, salvo con el freno de emergencia puesto.
+      if (settings.paused) notes.push('Con el freno de emergencia puesto: no se prende ni se apaga nada.');
+      else {
+        const r = await applyDue(db, { accountId: a.accountId, auto: true, userId: null, budgetMs: left() * (1 - REST_SHARE), now });
+        row.due = r.due;
+        row.applied = r.done.filter((d) => d.ok).length;
+        row.failed = r.done.filter((d) => !d.ok).length;
+        row.skipped = r.skipped.length;
+        row.remaining = r.pending;
+        if (r.pending > 0) more = true;
+      }
+      // 2. Las invitaciones del canal: una lectura a medias sigue; una completa se repite cada tantas horas.
+      const midway = !!a.sweep && typeof a.sweep === 'object' && !Array.isArray(a.sweep) && 'promotions' in a.sweep;
+      if (left() > 0 && (midway || !a.sweptAt || now.getTime() - a.sweptAt.getTime() > SWEEP_EVERY_MS)) {
+        // Con ofertas esperando, la lectura usa la mitad de lo que queda; sin ellas, casi todo: el canal vence el "seguir desde acá" a los pocos minutos.
+        const r = await sweepInvitations(db, { accountId: a.accountId, budgetMs: left() * (more ? 0.5 : 0.8), now: () => now }).catch((e) => {
+          console.error('Promociones: no se pudieron leer las invitaciones.', e instanceof Error ? e.message : e);
+          return null;
+        });
+        if (r) {
+          row.swept = r.items;
+          if (r.error) notes.push(`Invitaciones: ${r.error}`);
+          // Con un error del canal no se insiste en la misma vuelta.
+          if (r.pending && !r.error) more = true;
+        }
+      }
+      // 3. Reclasificar y rearmar el almanaque, cada tantos días: de a los productos que entran en el tiempo.
+      const every = settings.rules.timing.reclassifyDays * DAY;
+      if (left() > 0 && (!settings.classifiedAt || now.getTime() - settings.classifiedAt.getTime() > every)) {
+        await classifyAccount(db, { accountId: a.accountId, apply: true, now }).catch((e) => console.error('Promociones: no se pudo reclasificar.', e instanceof Error ? e.message : e));
+      }
+      const stale = await db.productPromotion.findMany({
+        where: { mode: 'AUTO', lifecycle: { not: null }, product: { accountId: a.accountId }, OR: [{ plannedAt: null }, { plannedAt: { lt: new Date(now.getTime() - every) } }] },
+        orderBy: { plannedAt: { sort: 'asc', nulls: 'first' } },
+        select: { productId: true },
+        take: 200,
       });
-      if (r) {
-        out.swept += r.items;
-        // Con un error del canal no se insiste en la misma vuelta.
-        if (r.pending && !r.error) out.pending = true;
+      for (const p of stale) {
+        if (left() <= 0) {
+          more = true;
+          break;
+        }
+        await generatePlan(db, { accountId: a.accountId, productId: p.productId, now }).catch((e) => console.error('Promociones: no se pudo armar el almanaque.', e instanceof Error ? e.message : e));
+        row.planned++;
       }
-    }
-    // 2. Reclasificar y rearmar el almanaque, cada tantos días: de a los productos que entran en el tiempo.
-    const every = settings.rules.timing.reclassifyDays * DAY;
-    if (left() > 0 && (!settings.classifiedAt || now.getTime() - settings.classifiedAt.getTime() > every)) {
-      await classifyAccount(db, { accountId: a.accountId, apply: true, now }).catch((e) => console.error('Promociones: no se pudo reclasificar.', e instanceof Error ? e.message : e));
-    }
-    const stale = await db.productPromotion.findMany({
-      where: { mode: 'AUTO', lifecycle: { not: null }, product: { accountId: a.accountId }, OR: [{ plannedAt: null }, { plannedAt: { lt: new Date(now.getTime() - every) } }] },
-      orderBy: { plannedAt: { sort: 'asc', nulls: 'first' } },
-      select: { productId: true },
-      take: 200,
-    });
-    for (const p of stale) {
-      if (left() <= 0) {
-        out.pending = true;
-        break;
+      // Un almanaque recién armado puede traer algo para hoy: lo manda la vuelta siguiente.
+      if (row.planned > 0 && !settings.paused) more = true;
+      // Las reservas que esperan la invitación del canal: se miran con las invitaciones recién leídas.
+      const reserved = await db.promotionSlot.findMany({ where: { accountId: a.accountId, kind: 'CAMPAIGN', group: null, eventId: { not: null }, cancelled: false, finish: { gt: now } }, distinct: ['productId'], select: { productId: true }, take: 50 });
+      for (const r of reserved) {
+        if (left() <= 0) break;
+        const promo = await loadProductPromo(db, a.accountId, r.productId);
+        if (promo) await evaluateProduct(db, { promo, settings, now }).catch((e) => console.error('Promociones: no se pudo mirar una reserva.', e instanceof Error ? e.message : e));
       }
-      await generatePlan(db, { accountId: a.accountId, productId: p.productId, now }).catch((e) => console.error('Promociones: no se pudo armar el almanaque.', e instanceof Error ? e.message : e));
-      out.planned++;
+      // 4. Medir las que cumplieron su plazo.
+      if (left() > 0) {
+        const m = await measureDue(db, { accountId: a.accountId, budgetMs: left(), now });
+        row.measured = m.measured.length;
+        if (m.pending) more = true;
+      }
+    } catch (e) {
+      notes.push(`Se cortó: ${e instanceof Error ? e.message.slice(0, 300) : 'error sin detalle'}`);
+      console.error('Promociones: se cortó la corrida.', e instanceof Error ? e.message : e);
+    } finally {
+      if (row.due === 0 && !settings.paused) notes.unshift('No había nada para prender ni apagar.');
+      await db.promotionRun.update({ where: { id: run.id }, data: { ...row, finishedAt: new Date(), note: notes.join(' ') || null } });
     }
-    // Las reservas que esperan la invitación del canal: se miran con las invitaciones recién leídas.
-    const reserved = await db.promotionSlot.findMany({ where: { accountId: a.accountId, kind: 'CAMPAIGN', group: null, eventId: { not: null }, cancelled: false, finish: { gt: now } }, distinct: ['productId'], select: { productId: true }, take: 50 });
-    for (const r of reserved) {
-      if (left() <= 0) break;
-      const promo = await loadProductPromo(db, a.accountId, r.productId);
-      if (promo) await evaluateProduct(db, { promo, settings, now }).catch((e) => console.error('Promociones: no se pudo mirar una reserva.', e instanceof Error ? e.message : e));
-    }
-    // 3. Prender y apagar lo que toca, en Manual y en Automático, salvo con el freno de emergencia puesto.
-    if (!settings.paused && left() > 0) {
-      const r = await applyDue(db, { accountId: a.accountId, auto: true, userId: null, budgetMs: left(), now });
-      out.applied += r.done.filter((d) => d.ok).length;
-      out.failed += r.done.filter((d) => !d.ok).length;
-      if (r.pending > 0) out.pending = true;
-    }
-    // 4. Medir las que cumplieron su plazo.
-    if (left() > 0) {
-      const m = await measureDue(db, { accountId: a.accountId, budgetMs: left(), now });
-      out.measured += m.measured.length;
-      if (m.pending) out.pending = true;
-    }
+    out.applied += row.applied;
+    out.failed += row.failed;
+    out.swept += row.swept;
+    out.planned += row.planned;
+    out.measured += row.measured;
+    if (more) out.pending = true;
   }
+  await db.promotionRun.deleteMany({ where: { startedAt: { lt: new Date(Date.now() - KEEP_RUNS_MS) } } });
   return out;
+}
+
+/** Las últimas corridas de la cuenta, de la más nueva a la más vieja. */
+export function lastRuns(db: Db, accountId: string, take = 20) {
+  return db.promotionRun.findMany({ where: { accountId }, orderBy: { startedAt: 'desc' }, take });
 }
