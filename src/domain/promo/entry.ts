@@ -108,6 +108,8 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
     }
     return { in: true, capped: margin < args.targetMarginPct, price: invite.price, discountPct: null, marginPct: round2(margin), note: null };
   }
+  // Sin la ventana de precios del canal no se puede saber de antemano si lo acepta: no se manda a ciegas.
+  if (invite.minPrice === null && invite.maxPrice === null) return { in: false, reason: 'CHANNEL_ONLY', text: 'El canal no informa entre qué precios acepta: no se manda sin saberlo.', price: null, marginPct: null };
   // Eligiendo el precio: el que deja la rentabilidad buscada, dentro de lo que acepta el canal.
   const wanted = priceForMargin(eco, args.targetMarginPct, invite.channelPct, listPrice)!;
   // Lo más alto que acepta: su tope, o un peso menos que el precio publicado.

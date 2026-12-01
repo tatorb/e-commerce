@@ -245,18 +245,16 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(sent).toEqual([{ what: 'join', publicationId: flat, value: { price: priceForMargin(eco(0, listOf(0)), 15), stock: 2 } }]);
   });
 
-  it('si el canal pide más descuento, prueba con el precio del piso y, si tampoco alcanza, queda afuera por bajo el piso sin reintentar', async () => {
+  it('si el canal pide más descuento que su propia ventana, queda afuera sin reintentar; y sin ventana de precios no se manda', async () => {
     const { generatePlan } = await import('@/lib/promo/plan');
     const { applyDue } = await import('@/lib/promo/apply');
     const LOW = 'Mercado Libre no acepta ese precio en la campaña porque le parece poco descuento. Elegí uno dentro del rango que informa.';
-    await db.channelPromotionItem.create({
+    const lightning = await db.channelPromotionItem.create({
       data: { publicationId: flat, group: 'LIGHTNING:P-9', ref: JSON.stringify(['LIGHTNING', 'P-9', null]), type: 'LIGHTNING', name: 'Relámpago', kind: 'Oferta relámpago', status: 'invited', join: 'price', start: day(2), finish: day(2.25), maxPrice: listOf(0) - 1, stockMin: 2, stockMax: 5, listPrice: listOf(0), seenAt: now },
     });
     await generatePlan(db, { accountId, productId, now });
     const peak = await db.promotionSlot.findFirstOrThrow({ where: { layer: 'PEAK' }, include: { items: true } });
     const item = peak.items.find((i) => i.publicationId === flat)!;
-    const floorPrice = Math.ceil(priceForMargin(eco(0, listOf(0)), 10)!);
-    // El canal no acepta ningún precio: queda afuera, sin error y sin reintento.
     const asked: (number | null | undefined)[] = [];
     reject = (what, _id, price) => {
       if (what !== 'join') return null;
@@ -264,20 +262,21 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
       return LOW;
     };
     const r = await applyDue(db, { accountId, itemIds: [item.id], auto: true, userId: null, budgetMs: 60_000, now });
-    expect(asked).toEqual([priceForMargin(eco(0, listOf(0)), 15), floorPrice]);
+    // Un solo pedido, al precio de las reglas: no se baja el precio por su cuenta.
+    expect(asked).toEqual([priceForMargin(eco(0, listOf(0)), 15)]);
     expect(r.done).toEqual([]);
-    expect(r.skipped.map((x) => x.why)).toEqual(['Mercado Libre pide más descuento del que deja el piso de 10 %.']);
-    expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ state: 'OUT', reason: 'BELOW_FLOOR', attempts: 0, nextTryAt: null, lastError: null });
+    expect(r.skipped[0].why).toContain('pide más descuento del que informa en su ventana de precios');
+    expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ state: 'OUT', reason: 'REJECTED', attempts: 0, nextTryAt: null, lastError: null });
     expect(await db.promotionLog.count({ where: { kind: 'ERROR' } })).toBe(0);
-    expect(await db.promotionLog.count({ where: { kind: 'SKIP', slotItemId: item.id } })).toBe(1);
 
-    // Si el precio del piso sí le alcanza al canal, entra a ese precio, al tope.
+    // Si el canal no informa entre qué precios acepta, ni se intenta.
     await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: 'PLANNED', reason: null, reasonText: null } });
-    reject = (what, _id, price) => (what === 'join' && price !== floorPrice ? LOW : null);
-    sent.length = 0;
-    const ok = await applyDue(db, { accountId, itemIds: [item.id], force: true, auto: true, userId: null, budgetMs: 60_000, now });
-    expect(ok.done.map((d) => [d.ok, d.price, d.capped])).toEqual([[true, floorPrice, true]]);
-    expect(sent).toEqual([{ what: 'join', publicationId: flat, value: { price: floorPrice, stock: 2 } }]);
+    await db.channelPromotionItem.update({ where: { id: lightning.id }, data: { maxPrice: null, minPrice: null } });
+    asked.length = 0;
+    const blind = await applyDue(db, { accountId, itemIds: [item.id], force: true, auto: true, userId: null, budgetMs: 60_000, now });
+    expect(asked).toEqual([]);
+    expect(blind.skipped[0].why).toContain('no informa entre qué precios acepta');
+    expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ state: 'OUT', reason: 'CHANNEL_ONLY' });
   });
 
   it('cada corrida automática queda anotada, haya hecho algo o no, y mientras una está en curso no arranca otra', async () => {

@@ -7,7 +7,6 @@ import { pushDrafts, PushError } from '@/lib/channel-push';
 import { changeVolumeItems, VolumeError } from '@/lib/volume-campaigns';
 import { evaluateProduct, type ItemState } from './plan';
 import { loadProductPromo, type ProductPromo } from './product';
-import { marginAt, priceForMargin } from '@/domain/promo/entry';
 import { LOW_DISCOUNT_TEXT } from '@/channels/publish-types';
 import { loadPromoSettings, PromoError } from './settings';
 import { refreshPublications } from './sweep';
@@ -29,7 +28,7 @@ const MAX_ATTEMPTS = 4;
 const WORKERS = 3;
 // Cuánto queda tomada una forma de cobro por la corrida que la está mandando.
 const CLAIM_MS = 10 * 60_000;
-const round2 = (n: number) => Math.round(n * 100) / 100;
+
 
 export type DueAction = {
   itemId: string;
@@ -218,7 +217,6 @@ export async function applyDue(
   const due = await dueActions(db, { ...args, joinLeadDays: settings.rules.timing.joinLeadDays, now });
   const result: ApplyResult = { done: [], pending: 0, skipped: [], due: due.length };
   const ctx = { accountId: args.accountId, userId: args.userId, now };
-  const floor = settings.thresholds.floorMarginPct;
   // Por producto, en el orden en que tocan: varios productos a la vez, y dentro de cada uno, de a una.
   const groups = new Map<string, DueAction[]>();
   for (const a of due) groups.set(a.productId, [...(groups.get(a.productId) ?? []), a]);
@@ -228,7 +226,7 @@ export async function applyDue(
   const one = async (a: DueAction, promo: ProductPromo | null) => {
     const item = (await loadItems(db, { accountId: args.accountId, itemIds: [a.itemId] }))[0];
     if (!item) return;
-    let act = actionOf(item, a.action);
+    const act = actionOf(item, a.action);
     if (a.action === 'ON' && item.state !== 'PLANNED') {
       // Al volver a mirar, quedó afuera o ya está en el canal.
       const inside = item.state === 'ON' || item.state === 'SCHEDULED';
@@ -242,30 +240,14 @@ export async function applyDue(
       const mine = await db.promotionSlotItem.updateMany({ where: { id: item.id, state: 'PLANNED', OR: [{ nextTryAt: null }, { nextTryAt: { lte: now } }] }, data: { nextTryAt: new Date(now.getTime() + CLAIM_MS) } });
       if (mine.count === 0) return;
     }
-    let error = await send(db, act, item, ctx);
+    const error = await send(db, act, item, ctx);
     if (error !== null && act.action === 'ON' && act.kind === 'CAMPAIGN' && error.includes(LOW_DISCOUNT_TEXT)) {
-      // El canal pide más descuento: se prueba con el precio que deja justo el piso. Si tampoco alcanza, queda afuera.
-      const option = promo?.options.find((o) => o.publicationId === act.publicationId) ?? null;
-      const invite = promo?.campaigns.find((c) => c.group === item.slot.group && c.publicationId === act.publicationId) ?? null;
-      const lowest = option ? priceForMargin(option.eco, floor, invite?.channelPct ?? null, invite?.listPrice ?? option.eco.listPrice) : null;
-      const price = lowest === null ? null : Math.ceil(lowest);
-      let again: string | null = error;
-      if (option && price !== null && act.price !== null && price < act.price) {
-        const lower: DueAction = { ...act, price, capped: true, marginPct: round2(marginAt(option.eco, price, invite?.channelPct ?? null, invite?.listPrice ?? option.eco.listPrice) ?? floor) };
-        again = await send(db, lower, item, ctx);
-        if (again === null) {
-          act = lower;
-          await db.promotionSlotItem.update({ where: { id: item.id }, data: { price: lower.price, marginPct: lower.marginPct, capped: true } });
-        }
-      }
-      if (again !== null && again.includes(LOW_DISCOUNT_TEXT)) {
-        const why = `${promo?.channelName ?? 'El canal'} pide más descuento del que deja el piso de ${pctText(floor)}.`;
-        await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: 'OUT', reason: 'BELOW_FLOOR', reasonText: why, lastError: null, nextTryAt: null } });
-        await log(db, { ...ctx, publicationId: act.publicationId, slotItemId: item.id, kind: 'SKIP', text: `${act.name}: no se prendió. ${why}`, auto: args.auto });
-        result.skipped.push({ itemId: a.itemId, publicationId: a.publicationId, externalId: a.externalId, name: a.name, why });
-        return;
-      }
-      error = again;
+      // El precio estaba dentro de la ventana que informó el canal y aun así pide más descuento: queda afuera, sin insistir.
+      const why = `${promo?.channelName ?? 'El canal'} pide más descuento del que informa en su ventana de precios: queda afuera y no se vuelve a mandar.`;
+      await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: 'OUT', reason: 'REJECTED', reasonText: why, lastError: null, nextTryAt: null } });
+      await log(db, { ...ctx, publicationId: act.publicationId, slotItemId: item.id, kind: 'SKIP', text: `${act.name}: no se prendió. ${why}`, auto: args.auto });
+      result.skipped.push({ itemId: a.itemId, publicationId: a.publicationId, externalId: a.externalId, name: a.name, why });
+      return;
     }
     const what = act.kind === 'OWN_DISCOUNT' ? `descuento propio de ${pctText(act.discountPct)}` : act.name;
     if (error === null) {
@@ -313,8 +295,9 @@ export async function applyDue(
         const productId = actions[0].productId;
         promo = await loadProductPromo(db, args.accountId, productId);
         if (promo) {
-          // Un intento anterior que quedó dudoso: se relee del canal por si entró.
-          const retry = actions.filter((d) => d.attempts > 0).map((d) => d.publicationId);
+          // Antes de anotar en una campaña se relee del canal la ventana de precios de hoy: lo que no entra en ella
+          // no se manda. También un intento anterior que quedó dudoso, por si entró.
+          const retry = [...new Set(actions.filter((d) => d.attempts > 0 || (d.action === 'ON' && d.kind === 'CAMPAIGN')).map((d) => d.publicationId))];
           if (retry.length > 0) {
             await refreshPublications(db, { accountId: args.accountId, publicationIds: retry, now }).catch(() => null);
             promo = (await loadProductPromo(db, args.accountId, productId)) ?? promo;
