@@ -32,6 +32,7 @@ import { pushDrafts, PushError } from '@/lib/channel-push';
 import { loadPricingSettings, loadPriceStep, PricingError, saveFlatPrice, saveOptionPrice, savePriceDecision, savePricingSettings, type PriceGroupData } from '@/lib/pricing';
 import { listToPush } from '@/lib/queries/sync';
 import { priceRiseRisks, priceRiskText } from '@/lib/promo/price-risk';
+import { replanChangedPrices } from '@/lib/promo/plan';
 import { McpToolError, accountArg, defineTool, findPublication, publicationArg, resolveAccount, resolvePublication, type McpContext } from './tool';
 
 // El precio desde Claude: lo mismo que el paso Precio y Ajustes > Precios, con
@@ -273,7 +274,10 @@ const getPriceStep = defineTool({
   readOnly: true,
   run: async (ctx, args) => {
     const account = await resolveAccount(ctx, args.cuenta);
-    const id = await resolvePublication(ctx, account.id, args.publicacion);
+    // Entrando por una forma de cobro que no es la principal, se muestra la medida entera desde su principal.
+    const askedId = await resolvePublication(ctx, account.id, args.publicacion);
+    const via = await mainOf(ctx, askedId);
+    const id = via.id;
     const data = (await loadPriceStep(ctx.db, account.id, id))!;
     const asked = args.precio_sin_cuotas ? data.groups.find((g) => g.publicationIds.includes(id)) : undefined;
     const table = await loadOptionTable(ctx.db, {
@@ -294,6 +298,7 @@ const getPriceStep = defineTool({
       ? familyCampaigns([...promotions.read, ...promotions.family].map((m) => ({ publicationId: m.publicationId, label: m.label, campaigns: m.promotions.campaigns }))).filter((g) => g.split)
       : [];
     return {
+      ...(via.note ? { principal_de_la_medida: via.note } : {}),
       canal: data.channelName,
       ...(split.length > 0
         ? {
@@ -417,8 +422,25 @@ const savePrice = defineTool({
   input: savePriceInput,
   readOnly: false,
   destructive: true,
-  run: async (ctx, args) => withPriceRisk(ctx, args, await savePriceRun(ctx, args)),
+  run: async (ctx, args) => withReplan(ctx, args, await withPriceRisk(ctx, args, await savePriceRun(ctx, args))),
 });
+
+/** Con un precio nuevo, el almanaque de un producto en Automático se rearma solo: sus casilleros quedan decididos con ese precio para la próxima corrida. */
+async function withReplan(ctx: McpContext, a: { cuenta?: string; publicacion: string }, result: unknown): Promise<unknown> {
+  const account = await resolveAccount(ctx, a.cuenta);
+  const id = await findPublication(ctx.db, account.id, a.publicacion).catch(() => null);
+  const pub = id ? await ctx.db.publication.findUnique({ where: { id }, select: { productId: true } }) : null;
+  if (!pub) return result;
+  const n = await replanChangedPrices(ctx.db, { accountId: account.id, productIds: [pub.productId] }).catch(() => 0);
+  return n > 0 && result && typeof result === 'object' ? { ...result, almanaque: 'El producto está en Automático: su almanaque de promociones se rearmó con el precio nuevo. Lo vigente lo manda la próxima corrida automática.' } : result;
+}
+
+/** La principal de la medida de una publicación: desde ahí se ve y se guarda el precio de todas sus formas de cobro. */
+async function mainOf(ctx: McpContext, id: string): Promise<{ id: string; note: string | null }> {
+  const p = await ctx.db.publication.findUnique({ where: { id }, select: { externalId: true, mainOptionId: true, mainOption: { select: { externalId: true } } } });
+  if (!p?.mainOptionId) return { id, note: null };
+  return { id: p.mainOptionId, note: `${p.externalId ?? 'Esta publicación'} es una forma de cobro de ${p.mainOption?.externalId ?? 'otra publicación'}, que es la principal de su medida: se muestra y se guarda desde ahí, con todas las formas de cobro.` };
+}
 
 /** Suma el aviso de las campañas que se pierden si el precio guardado, más alto que el del canal, se sube. */
 async function withPriceRisk(ctx: McpContext, a: { cuenta?: string; publicacion: string }, result: unknown): Promise<unknown> {
@@ -463,9 +485,11 @@ async function savePriceRun(ctx: McpContext, args: z.output<typeof savePriceInpu
     if ((args.precio_publicado === undefined) === (args.precio_sin_cuotas === undefined)) throw new McpToolError('Mandá precio_publicado o precio_sin_cuotas, uno de los dos.');
     if (args.precio_sin_cuotas !== undefined) {
       try {
+        // El precio sin cuotas es de la medida entera: se guarda siempre desde su principal, se entre por la forma de cobro que se entre.
+        const via = await mainOf(ctx, id);
         const r = await saveFlatPrice(ctx.db, {
           accountId: account.id,
-          publicationId: id,
+          publicationId: via.id,
           userId: ctx.userId,
           flatPrice: args.precio_sin_cuotas,
           overrides,
@@ -475,6 +499,7 @@ async function savePriceRun(ctx: McpContext, args: z.output<typeof savePriceInpu
         const main = await ctx.db.publication.findUnique({ where: { id: r.main.id }, select: { externalId: true } });
         return {
           guardado: true,
+          ...(via.note ? { principal_de_la_medida: via.note } : {}),
           precio_sin_cuotas: r.flatPrice,
           ganancia_por_venta: round(r.profit),
           principal: {

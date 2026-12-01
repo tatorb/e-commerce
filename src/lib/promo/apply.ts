@@ -25,7 +25,14 @@ const DAY = 24 * HOUR;
 // Cuántas veces se intenta antes de dejarlo como "No se pudo".
 const MAX_ATTEMPTS = 4;
 // Cuántos productos se trabajan a la vez.
-const WORKERS = 3;
+const WORKERS = 2;
+// La espera entre un pedido y el siguiente, y hasta cuánto se estira cuando el canal falla.
+const PAUSE_MS = 300;
+const MAX_PAUSE_MS = 5_000;
+// Una falla pasajera del canal (errores 5xx, demasiados pedidos, no respondió): se reintenta pasado este tiempo.
+const TRANSIENT_RETRY_MS = 10 * 60_000;
+const TRANSIENT = /\(código (5\d\d|429)\)|demasiados pedidos|no respondi|tard[oó] demasiado|fetch failed|timeout/i;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // Cuánto queda tomada una forma de cobro por la corrida que la está mandando.
 const CLAIM_MS = 10 * 60_000;
 // La ventana de precios de una publicación vale estas horas: pasado eso se relee antes de anotar.
@@ -52,6 +59,8 @@ export type DueAction = {
   capped: boolean;
   stock: number | null;
   attempts: number;
+  // Vigente hoy: la franja ya empezó, o es algo para apagar. false: una campaña a la que se entra unos días antes.
+  current: boolean;
 };
 
 export type AppliedAction = DueAction & { ok: boolean; message: string | null; state: ItemState };
@@ -71,7 +80,8 @@ function loadItems(db: Db, where: { accountId: string; productIds?: string[]; it
   });
 }
 
-const actionOf = (i: ItemRow, action: 'ON' | 'OFF'): DueAction => ({
+const actionOf = (i: ItemRow, action: 'ON' | 'OFF', now: Date = new Date()): DueAction => ({
+  current: action === 'OFF' || i.slot.start <= now,
   itemId: i.id,
   slotId: i.slotId,
   productId: i.slot.productId,
@@ -141,16 +151,17 @@ export async function dueActions(
         const deadline = s.group ? deadlines.get(`${i.publicationId}:${s.group}`) : undefined;
         if (deadline && deadline.getTime() - DAY < from.getTime()) from = new Date(deadline.getTime() - DAY);
       }
-      if (args.force || from <= now) out.push(actionOf(i, 'ON'));
+      if (args.force || from <= now) out.push(actionOf(i, 'ON', now));
     } else if ((i.state === 'ON' || i.state === 'SCHEDULED') && s.finish <= now) {
       // Una campaña del canal termina sola, salvo que la franja termine antes que la campaña; el descuento propio y el por cantidad hay que sacarlos.
       if (s.kind === 'CAMPAIGN' && !stillIn.has(`${i.publicationId}:${s.group}`)) continue;
       if (s.kind === 'OWN_DISCOUNT' && ownStarting.has(i.publicationId)) continue;
-      out.push(actionOf(i, 'OFF'));
+      out.push(actionOf(i, 'OFF', now));
     }
   }
   // Primero los picos: duran horas y son lo que más apura.
-  const rank = (a: DueAction) => (a.layer === 'PEAK' ? 0 : 1);
+  // Después lo vigente hoy, y al final las campañas a las que se entra por adelantado.
+  const rank = (a: DueAction) => (a.layer === 'PEAK' ? 0 : a.current ? 1 : 2);
   return out.sort((a, b) => rank(a) - rank(b));
 }
 
@@ -204,7 +215,7 @@ async function send(db: Db, a: DueAction, item: ItemRow, ctx: { accountId: strin
   }
 }
 
-export type ApplyResult = { done: AppliedAction[]; pending: number; due: number; skipped: { itemId: string; publicationId: string; externalId: string | null; name: string; why: string }[] };
+export type ApplyResult = { done: AppliedAction[]; pending: number; due: number; ahead: number; transient: number; skipped: { itemId: string; publicationId: string; externalId: string | null; name: string; why: string }[] };
 
 /**
  * Hace lo que toca ahora, hasta budgetMs. auto: lo hace la app sola (queda
@@ -219,18 +230,25 @@ export async function applyDue(
   const started = Date.now();
   const settings = await loadPromoSettings(db, args.accountId);
   const due = await dueActions(db, { ...args, joinLeadDays: settings.rules.timing.joinLeadDays, now });
-  const result: ApplyResult = { done: [], pending: 0, skipped: [], due: due.length };
+  // due: lo vigente hoy. ahead: las campañas a las que se entra por adelantado. transient: fallas pasajeras del canal.
+  const result: ApplyResult = { done: [], pending: 0, skipped: [], due: due.filter((d) => d.current).length, ahead: due.filter((d) => !d.current).length, transient: 0 };
   const ctx = { accountId: args.accountId, userId: args.userId, now };
   // Por producto, en el orden en que tocan: varios productos a la vez, y dentro de cada uno, de a una.
   const groups = new Map<string, DueAction[]>();
   for (const a of due) groups.set(a.productId, [...(groups.get(a.productId) ?? []), a]);
-  const queue = [...groups.values()];
+  // Los productos con algo vigente van primero. Dentro de cada tanda el orden cambia en cada vuelta: un producto
+  // que tarda o que el canal rechaza no deja siempre atrás a los mismos.
+  const shuffled = <T,>(list: T[]) => list.map((v) => [Math.random(), v] as const).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+  const all = [...groups.values()];
+  const urgent = (g: DueAction[]) => g.some((a) => a.layer === 'PEAK' || a.current);
+  const queue = args.itemIds || args.productIds ? all : [...shuffled(all.filter(urgent)), ...shuffled(all.filter((g) => !urgent(g)))];
+  let pause = PAUSE_MS;
   const late = () => Date.now() - started > args.budgetMs;
 
   const one = async (a: DueAction, promo: ProductPromo | null) => {
     const item = (await loadItems(db, { accountId: args.accountId, itemIds: [a.itemId] }))[0];
     if (!item) return;
-    const act = actionOf(item, a.action);
+    const act = actionOf(item, a.action, now);
     if (a.action === 'ON' && item.state !== 'PLANNED') {
       // Al volver a mirar, quedó afuera o ya está en el canal.
       const inside = item.state === 'ON' || item.state === 'SCHEDULED';
@@ -244,7 +262,19 @@ export async function applyDue(
       const mine = await db.promotionSlotItem.updateMany({ where: { id: item.id, state: 'PLANNED', OR: [{ nextTryAt: null }, { nextTryAt: { lte: now } }] }, data: { nextTryAt: new Date(now.getTime() + CLAIM_MS) } });
       if (mine.count === 0) return;
     }
+    // Entre pedido y pedido se espera un poco: muchos seguidos hacen que el canal empiece a fallar.
+    await sleep(pause);
     const error = await send(db, act, item, ctx);
+    if (error !== null && TRANSIENT.test(error)) {
+      // Una falla pasajera del canal: no cuenta como intento, se frena un rato más y se prueba de nuevo en unos minutos.
+      pause = Math.min(pause * 2, MAX_PAUSE_MS);
+      result.transient++;
+      await db.promotionSlotItem.update({ where: { id: item.id }, data: { lastError: error, nextTryAt: new Date(now.getTime() + TRANSIENT_RETRY_MS) } });
+      await log(db, { ...ctx, publicationId: act.publicationId, slotItemId: item.id, kind: 'ERROR', text: `No se pudo ${act.action === 'ON' ? 'prender' : 'apagar'} ${act.kind === 'OWN_DISCOUNT' ? 'el descuento propio' : act.name}: el canal falló (${error}). Se vuelve a intentar en unos minutos.`, auto: args.auto });
+      result.done.push({ ...act, ok: false, message: error, state: item.state as ItemState });
+      return;
+    }
+    pause = PAUSE_MS;
     if (error !== null && act.action === 'ON' && act.kind === 'CAMPAIGN' && error.includes(LOW_DISCOUNT_TEXT)) {
       // El precio estaba dentro de la ventana que informó el canal y aun así pide más descuento: queda afuera, sin insistir.
       const why = `${promo?.channelName ?? 'El canal'} pide más descuento del que informa en su ventana de precios: queda afuera y no se vuelve a mandar.`;
@@ -308,7 +338,11 @@ export async function applyDue(
           const fresh = new Set(seen.filter((r) => r._min.seenAt && now.getTime() - r._min.seenAt.getTime() < WINDOW_FRESH_MS).map((r) => r.publicationId));
           const retry = [...new Set([...joining.filter((id) => !fresh.has(id)), ...actions.filter((d) => d.attempts > 0).map((d) => d.publicationId)])];
           if (retry.length > 0) {
-            await Promise.all(retry.map((id) => refreshPublications(db, { accountId: args.accountId, publicationIds: [id], now }).catch(() => null)));
+            // De a pocas a la vez, para no llenar de pedidos al canal.
+            let next = 0;
+            await Promise.all(Array.from({ length: Math.min(3, retry.length) }, async () => {
+              while (next < retry.length) await refreshPublications(db, { accountId: args.accountId, publicationIds: [retry[next++]], now }).catch(() => null);
+            }));
             loaded = (await loadProductPromo(db, args.accountId, productId)) ?? loaded;
           }
           await evaluateProduct(db, { promo: loaded, settings, now });
@@ -351,7 +385,7 @@ export async function takeOut(db: Db, args: { accountId: string; itemIds: string
   const out: AppliedAction[] = [];
   const text = args.why?.trim() ? `Sacada a mano: ${args.why.trim().slice(0, 200)}` : 'Sacada a mano.';
   for (const item of items) {
-    const act = actionOf(item, 'OFF');
+    const act = actionOf(item, 'OFF', now);
     const inChannel = item.state === 'ON' || item.state === 'SCHEDULED';
     const error = inChannel ? await send(db, act, item, { accountId: args.accountId, userId: args.userId, now }) : null;
     if (error !== null) {

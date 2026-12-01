@@ -81,7 +81,7 @@ export type Invite = {
  * Una campaña del canal. target: la rentabilidad que busca la franja; floor:
  * el piso. La que ya está adentro o anotada sigue adentro, con lo que deja.
  */
-export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | null; targetMarginPct: number; floorMarginPct: number }): Decision {
+export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | null; targetMarginPct: number; floorMarginPct: number; below?: number | null }): Decision {
   const { eco, invite } = args;
   if (!invite) return { in: false, reason: 'NOT_INVITED', text: 'El canal no la invita a esta campaña.', price: null, marginPct: null };
   const listPrice = invite.listPrice ?? eco.listPrice;
@@ -113,7 +113,9 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
   // Eligiendo el precio: el que deja la rentabilidad buscada, dentro de lo que acepta el canal.
   const wanted = priceForMargin(eco, args.targetMarginPct, invite.channelPct, listPrice)!;
   // Lo más alto que acepta: su tope, o un peso menos que el precio publicado.
-  const top = Math.min(invite.maxPrice ?? Infinity, listPrice !== null ? listPrice - 1 : Infinity);
+  // below: en una relámpago o una oferta del día el canal además pide quedar por debajo de lo que el comprador paga hoy.
+  const under = args.below !== null && args.below !== undefined && args.below > 1 ? Math.floor(args.below) - 1 : Infinity;
+  const top = Math.min(invite.maxPrice ?? Infinity, listPrice !== null ? listPrice - 1 : Infinity, under);
   if (wanted <= top) {
     const price = Math.max(wanted, invite.minPrice !== null ? Math.ceil(invite.minPrice) : 0);
     return { in: true, capped: false, price, discountPct: null, marginPct: round2(at(price)!), note: null };
@@ -122,7 +124,8 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
   const price = campaignPrice(top);
   const margin = at(price)!;
   if (margin < args.floorMarginPct) {
-    return { in: false, reason: 'BELOW_FLOOR', text: `Al tope del canal, ${formatPrice(price)}, deja ${pctText(margin)}: menos que el piso de ${pctText(args.floorMarginPct)}.`, price, marginPct: round2(margin) };
+    const why = under <= (invite.maxPrice ?? Infinity) && Number.isFinite(under) ? `Tiene que quedar por debajo de lo que el comprador paga hoy; a ${formatPrice(price)}` : `Al tope del canal, ${formatPrice(price)},`;
+    return { in: false, reason: 'BELOW_FLOOR', text: `${why} deja ${pctText(margin)}: menos que el piso de ${pctText(args.floorMarginPct)}.`, price, marginPct: round2(margin) };
   }
   return { in: true, capped: true, price, discountPct: null, marginPct: round2(margin), note: `Entra al tope del canal: deja ${pctText(margin)}.` };
 }

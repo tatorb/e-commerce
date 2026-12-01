@@ -2,7 +2,7 @@ import type { PrismaClient } from '@/generated/prisma/client';
 import { applyDue } from './apply';
 import { classifyAccount } from './classify';
 import { measureDue } from './measure';
-import { evaluateProduct, generatePlan } from './plan';
+import { evaluateProduct, generatePlan, replanChangedPrices } from './plan';
 import { loadProductPromo } from './product';
 import { loadPromoSettings } from './settings';
 import { sweepInvitations } from './sweep';
@@ -60,11 +60,20 @@ export async function promotionsPass(db: Db, args: { budgetMs: number; trigger?:
     const notes: string[] = [];
     let more = false;
     try {
+      // 0. Los productos en Automático a los que les cambió el precio: su almanaque se rearma antes de mandar nada.
+      const replanned = await replanChangedPrices(db, { accountId: a.accountId, now, limit: 15 }).catch((e) => {
+        console.error('Promociones: no se pudo rearmar por un cambio de precio.', e instanceof Error ? e.message : e);
+        return 0;
+      });
+      if (replanned > 0) notes.push(`Se rearmó el almanaque de ${replanned} ${replanned === 1 ? 'producto' : 'productos'} por un cambio de precio.`);
+      row.planned += replanned;
       // 1. Prender y apagar lo que toca, en Manual y en Automático, salvo con el freno de emergencia puesto.
       if (settings.paused) notes.push('Con el freno de emergencia puesto: no se prende ni se apaga nada.');
       else {
         const r = await applyDue(db, { accountId: a.accountId, auto: true, userId: null, budgetMs: left() * (1 - REST_SHARE), now });
         row.due = r.due;
+        if (r.ahead > 0) notes.push(`Además, ${r.ahead} para anotar por adelantado en campañas que empiezan en los próximos días.`);
+        if (r.transient > 0) notes.push(`El canal falló ${r.transient} ${r.transient === 1 ? 'vez' : 'veces'}: se reintenta en unos minutos.`);
         row.applied = r.done.filter((d) => d.ok).length;
         row.failed = r.done.filter((d) => !d.ok).length;
         row.skipped = r.skipped.length;
@@ -129,7 +138,7 @@ export async function promotionsPass(db: Db, args: { budgetMs: number; trigger?:
       notes.push(`Se cortó: ${e instanceof Error ? e.message.slice(0, 300) : 'error sin detalle'}`);
       console.error('Promociones: se cortó la corrida.', e instanceof Error ? e.message : e);
     } finally {
-      if (row.due === 0 && !settings.paused) notes.unshift('No había nada para prender ni apagar.');
+      if (row.due === 0 && row.applied + row.failed + row.skipped === 0 && !settings.paused) notes.unshift('No había nada vigente para prender ni apagar.');
       await db.promotionRun.update({ where: { id: run.id }, data: { ...row, finishedAt: new Date(), note: notes.join(' ') || null } });
     }
     out.applied += row.applied;

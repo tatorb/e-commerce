@@ -8,15 +8,18 @@ import { promotionsPass } from '@/lib/promo/run';
 // las ofertas que tocan, lee las invitaciones del canal, rearma almanaques y
 // mide. Cada pedido hace lo que entra en su tiempo y, si quedó algo, se pide
 // a sí misma la vuelta siguiente: así sigue sola hasta terminar, sin depender
-// de cada cuánto la llamen. La llaman Vercel varias veces por día
-// (vercel.json), la tarea de cada hora, y la app al soltar el freno o cuando
-// una herramienta dejó cambios sin mandar. Va con la clave CRON_SECRET.
+// de cada cuánto la llamen. Vercel le corta esa cadena a las pocas vueltas,
+// así que además la sostiene la tarea de GitHub
+// (.github/workflows/promociones.yml), que pide una vuelta tras otra mientras
+// quede algo. La llaman también Vercel varias veces por día (vercel.json), la
+// tarea de cada hora, y la app al soltar el freno o cuando una herramienta
+// dejó cambios sin mandar. Va con la clave CRON_SECRET.
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
 // Bien por debajo del minuto que dura un pedido: una oferta que se está mandando cuando se acaba el tiempo termina igual.
-const BUDGET_MS = 30_000;
+const BUDGET_MS = 40_000;
 // Cuántas vueltas seguidas como mucho: unos 45 minutos. Lo que quede lo sigue el pedido siguiente.
 const MAX_HOPS = 60;
 

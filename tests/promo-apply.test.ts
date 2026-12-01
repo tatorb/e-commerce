@@ -279,6 +279,39 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ state: 'OUT', reason: 'CHANNEL_ONLY' });
   });
 
+  it('una falla pasajera del canal no cuenta como intento y se reintenta en unos minutos', async () => {
+    const { generatePlan } = await import('@/lib/promo/plan');
+    const { applyDue } = await import('@/lib/promo/apply');
+    await generatePlan(db, { accountId, productId, now });
+    reject = (what, id) => (what === 'discount' && id === flat ? 'Mercado Libre no aceptó el descuento (código 500).' : null);
+    const r = await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    expect(r).toMatchObject({ due: 2, ahead: 0, transient: 1 });
+    expect(r.done.filter((d) => d.ok).map((d) => d.externalId)).toEqual(['MLA2']);
+    const item = await db.promotionSlotItem.findFirstOrThrow({ where: { publicationId: flat, state: 'PLANNED', lastError: { not: null } } });
+    expect(item).toMatchObject({ attempts: 0, state: 'PLANNED' });
+    expect(item.nextTryAt!.getTime() - now.getTime()).toBe(10 * 60_000);
+    // Pasados esos minutos, entra.
+    reject = null;
+    const later = new Date(now.getTime() + 11 * 60_000);
+    expect((await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: later })).done.map((d) => [d.externalId, d.ok])).toEqual([['MLA1', true]]);
+  });
+
+  it('una relámpago tiene que quedar por debajo de lo que el comprador paga hoy: si eso deja menos que el piso, queda afuera y no se manda', async () => {
+    const { decideCampaign } = await import('@/domain/promo/entry');
+    const list = listOf(0);
+    const inviteOf = { status: 'invited' as const, join: 'price' as const, price: null, minPrice: null, maxPrice: list - 1, channelPct: null, listPrice: list };
+    // Sin descuento puesto, va el precio que deja la rentabilidad buscada.
+    expect(decideCampaign({ eco: eco(0, list), invite: inviteOf, targetMarginPct: 20, floorMarginPct: 10 })).toMatchObject({ in: true, price: priceForMargin(eco(0, list), 20) });
+    // Con un descuento propio que ya deja el piso, mejorarlo queda bajo el piso.
+    const today = priceForMargin(eco(0, list), 10)!;
+    const out = decideCampaign({ eco: eco(0, list), invite: inviteOf, targetMarginPct: 20, floorMarginPct: 10, below: today });
+    expect(out).toMatchObject({ in: false, reason: 'BELOW_FLOOR' });
+    expect(out.in ? '' : out.text).toContain('por debajo de lo que el comprador paga hoy');
+    // Con un descuento chico, entra por debajo del precio de hoy, al tope.
+    const mild = priceForMargin(eco(0, list), 18)!;
+    expect(decideCampaign({ eco: eco(0, list), invite: inviteOf, targetMarginPct: 20, floorMarginPct: 10, below: mild })).toMatchObject({ in: true, capped: true, price: Math.floor(mild) - 1 });
+  });
+
   it('cada corrida automática queda anotada, haya hecho algo o no, y mientras una está en curso no arranca otra', async () => {
     const { promotionsPass, lastRuns } = await import('@/lib/promo/run');
     await db.promotionSettings.create({ data: { accountId, sweptAt: now, classifiedAt: now, paused: true } });

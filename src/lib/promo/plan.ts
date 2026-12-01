@@ -135,7 +135,10 @@ export function decideItem(args: {
     if (invite.sellerPct === null && invite.channelPct === null) return out(o, 'CHANNEL_ONLY', 'El canal no informa cuánto descuento lleva cada unidad en esta campaña.');
     return done(decideVolume({ eco: o.eco, effectivePct: (invite.sellerPct ?? 0) + (invite.channelPct ?? 0), channelPct: invite.channelPct, floorMarginPct: floor, targetMarginPct: slot.targetMarginPct }), { ref: invite.ref });
   }
-  const d = decideCampaign({ eco: o.eco, invite, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor });
+  // Un pico (relámpago, oferta del día) tiene que mejorar lo que el comprador paga hoy con el descuento propio que ya tiene.
+  const peak = invite?.type === 'LIGHTNING' || invite?.type === 'DOD';
+  const today = peak && o.eco.listPrice !== null && o.discountNow !== null && o.discountNow > 0 ? o.eco.listPrice * (1 - o.discountNow / 100) : null;
+  const d = decideCampaign({ eco: o.eco, invite, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor, below: today });
   if (d.in && invite?.type === 'LIGHTNING') {
     // La relámpago reserva unidades: va lo mínimo que pide el canal, y solo si están.
     const reserve = invite.stockMin ?? 1;
@@ -272,4 +275,25 @@ export async function evaluateProduct(db: Db, args: { promo: ProductPromo; setti
   await bindReservations(db, { accountId: args.promo.accountId, promo: args.promo, now: args.now });
   const slots = await db.promotionSlot.findMany({ where: { productId: args.promo.productId, cancelled: false, finish: { gt: args.now } }, include: { items: true } });
   for (const slot of slots) await evaluateSlot(db, { slot, ...args });
+}
+
+/**
+ * Rearma el almanaque de los productos en Automático a los que se les guardó un precio después del último armado:
+ * sus casilleros quedan decididos con el precio nuevo, listos para la próxima corrida. productIds: solo esos.
+ */
+export async function replanChangedPrices(db: Db, args: { accountId: string; productIds?: string[]; now?: Date; limit?: number }): Promise<number> {
+  const now = args.now ?? new Date();
+  const rows = await db.$queryRaw<{ productId: string }[]>`
+    SELECT pp."productId"
+    FROM product_promotions pp
+    JOIN products pr ON pr.id = pp."productId"
+    WHERE pr."accountId" = ${args.accountId} AND pp.mode = 'AUTO' AND pp.lifecycle IS NOT NULL AND pp."plannedAt" IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM price_decisions d JOIN publications pu ON pu.id = d."publicationId"
+        WHERE pu."productId" = pp."productId" AND d."decidedAt" > pp."plannedAt"
+      )
+    LIMIT ${args.limit ?? 50}`;
+  const ids = rows.map((r) => r.productId).filter((id) => !args.productIds || args.productIds.includes(id));
+  for (const productId of ids) await generatePlan(db, { accountId: args.accountId, productId, now });
+  return ids.length;
 }
