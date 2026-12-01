@@ -314,8 +314,8 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(out).toMatchObject({ in: false, reason: 'BELOW_FLOOR' });
     expect(out.in ? '' : out.text).toContain('por debajo de lo que el comprador paga hoy');
     // Con un descuento chico, entra por debajo del precio de hoy, al tope.
-    const mild = priceForMargin(eco(0, list), 18)!;
-    expect(decideCampaign({ eco: eco(0, list), invite: inviteOf, targetMarginPct: 20, floorMarginPct: 10, below: mild })).toMatchObject({ in: true, capped: true, price: Math.floor(mild) - 1 });
+    const mild = priceForMargin(eco(0, list), 19.5)!;
+    expect(decideCampaign({ eco: eco(0, list), invite: inviteOf, targetMarginPct: 20, floorMarginPct: 10, below: mild })).toMatchObject({ in: true, capped: true, price: Math.floor(mild * 0.95) });
   });
 
   it('cada corrida automática queda anotada, haya hecho algo o no, y mientras una está en curso no arranca otra', async () => {

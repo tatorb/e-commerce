@@ -137,7 +137,7 @@ export function decideItem(args: {
   }
   // Un pico (relámpago, oferta del día) tiene que mejorar lo que el comprador paga hoy con el descuento propio que ya tiene.
   const peak = invite?.type === 'LIGHTNING' || invite?.type === 'DOD';
-  const today = peak && o.eco.listPrice !== null && o.discountNow !== null && o.discountNow > 0 ? o.eco.listPrice * (1 - o.discountNow / 100) : null;
+  const today = peak ? o.buyerNow : null;
   const d = decideCampaign({ eco: o.eco, invite, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor, below: today });
   if (d.in && invite?.type === 'LIGHTNING') {
     // La relámpago reserva unidades: va lo mínimo que pide el canal, y solo si están.

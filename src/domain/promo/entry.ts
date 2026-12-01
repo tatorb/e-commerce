@@ -114,7 +114,8 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
   const wanted = priceForMargin(eco, args.targetMarginPct, invite.channelPct, listPrice)!;
   // Lo más alto que acepta: su tope, o un peso menos que el precio publicado.
   // below: en una relámpago o una oferta del día el canal además pide quedar por debajo de lo que el comprador paga hoy.
-  const under = args.below !== null && args.below !== undefined && args.below > 1 ? Math.floor(args.below) - 1 : Infinity;
+  // Para que el canal lo tome como una oferta, tiene que mejorar ese precio por lo menos en el descuento mínimo que acepta.
+  const under = args.below !== null && args.below !== undefined && args.below > 1 ? Math.floor(args.below * (1 - OWN_DISCOUNT_RANGE.min / 100)) : Infinity;
   const top = Math.min(invite.maxPrice ?? Infinity, listPrice !== null ? listPrice - 1 : Infinity, under);
   if (wanted <= top) {
     const price = Math.max(wanted, invite.minPrice !== null ? Math.ceil(invite.minPrice) : 0);

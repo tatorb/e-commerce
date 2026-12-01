@@ -32,6 +32,8 @@ export type PromoOption = {
   // El descuento propio que tiene hoy en el canal, en %, y lo que deja hoy.
   discountNow: number | null;
   marginNow: number | null;
+  // Lo que el comprador paga hoy con el descuento propio que tiene prendido, según el canal o según lo que prendió la app. Null: sin descuento.
+  buyerNow: number | null;
   // Decidido a mano: no entra a ninguna oferta.
   excluded: boolean;
   excludedWhy: string | null;
@@ -182,6 +184,7 @@ export async function loadProductPromo(db: Db, accountId: string, productId: str
             eco,
             discountNow: o.discountNow,
             marginNow: o.priceNow !== null ? marginAt(eco, finalPriceOf(o.priceNow, o.discountNow ?? 0)) : null,
+            buyerNow: o.priceNow !== null && o.discountNow !== null && o.discountNow > 0 ? finalPriceOf(o.priceNow, o.discountNow) : null,
             excluded: false,
             excludedWhy: null,
             stock,
@@ -200,6 +203,13 @@ export async function loadProductPromo(db: Db, accountId: string, productId: str
   ]);
   const titleOf = new Map(titles.map((t) => [t.id, t.title]));
   for (const o of options) o.title = titleOf.get(o.publicationId) ?? null;
+  // El descuento propio que prendió la app cuenta aunque la copia del canal todavía no lo muestre.
+  const own = await db.promotionSlotItem.findMany({ where: { publicationId: { in: ids }, state: 'ON', price: { not: null }, slot: { kind: 'OWN_DISCOUNT' } }, select: { publicationId: true, price: true } });
+  for (const row of own) {
+    const o = options.find((x) => x.publicationId === row.publicationId);
+    const price = Number(row.price);
+    if (o && price > 0 && (o.buyerNow === null || price < o.buyerNow)) o.buyerNow = price;
+  }
   for (const e of excluded) {
     const o = options.find((x) => x.publicationId === e.publicationId);
     if (o) Object.assign(o, { excluded: true, excludedWhy: e.why });
