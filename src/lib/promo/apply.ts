@@ -14,16 +14,14 @@ import { refreshPublications } from './sweep';
 // Prender y apagar las ofertas en el canal siguiendo el almanaque, por forma
 // de cobro: cada una con su código. Antes de prender se vuelve a sacar la
 // rentabilidad con el costo del momento: si ya no deja el piso, no entra. Lo
-// que el canal no acepta se reintenta más tarde y, si sigue sin entrar, queda
-// como "No se pudo" con el motivo. Todo queda en la bitácora. Recibe la base
+// que el canal rechaza queda como "No se pudo" con el motivo y no se vuelve
+// a mandar; solo se reintentan las fallas pasajeras del canal. Todo queda en la bitácora. Recibe la base
 // por parámetro para poder probarlo.
 
 type Db = PrismaClient;
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
-// Cuántas veces se intenta antes de dejarlo como "No se pudo".
-const MAX_ATTEMPTS = 4;
 // Cuántos productos se trabajan a la vez.
 const WORKERS = 2;
 // La espera entre un pedido y el siguiente, y hasta cuánto se estira cuando el canal falla.
@@ -31,7 +29,9 @@ const PAUSE_MS = 300;
 const MAX_PAUSE_MS = 5_000;
 // Una falla pasajera del canal (errores 5xx, demasiados pedidos, no respondió): se reintenta pasado este tiempo.
 const TRANSIENT_RETRY_MS = 10 * 60_000;
-const TRANSIENT = /\(código (5\d\d|429)\)|demasiados pedidos|no respondi|tard[oó] demasiado|fetch failed|timeout/i;
+const TRANSIENT = /\(código (5\d\d|429)\)|demasiados pedidos|no respondi|tard[oó] demasiado|fetch failed|timeout|la llave de la conexi[oó]n|volver a conectar|no est[aá] conectada/i;
+// Una salida que el canal no acepta se vuelve a pedir recién al día siguiente.
+const LEAVE_RETRY_MS = 24 * HOUR;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // Cuánto queda tomada una forma de cobro por la corrida que la está mandando.
 const CLAIM_MS = 10 * 60_000;
@@ -153,6 +153,8 @@ export async function dueActions(
       }
       if (args.force || from <= now) out.push(actionOf(i, 'ON', now));
     } else if ((i.state === 'ON' || i.state === 'SCHEDULED') && s.finish <= now) {
+      // Una salida que el canal rechazó espera su plazo antes de volver a pedirse.
+      if (i.nextTryAt && i.nextTryAt > now && !args.force) continue;
       // Una campaña del canal termina sola, salvo que la franja termine antes que la campaña; el descuento propio y el por cantidad hay que sacarlos.
       if (s.kind === 'CAMPAIGN' && !stillIn.has(`${i.publicationId}:${s.group}`)) continue;
       if (s.kind === 'OWN_DISCOUNT' && ownStarting.has(i.publicationId)) continue;
@@ -300,19 +302,21 @@ export async function applyDue(
       result.done.push({ ...act, ok: true, message: null, state });
       return;
     }
+    // Un rechazo del canal que no es una falla pasajera es definitivo: no se reintenta. Al prender, queda como
+    // "No se pudo" con el motivo hasta que cambie el precio o se rearme el almanaque. Al apagar sigue en el canal,
+    // así que se vuelve a pedir recién al día siguiente.
     const attempts = item.attempts + 1;
-    const gaveUp = act.action === 'ON' && attempts >= MAX_ATTEMPTS;
+    const gaveUp = act.action === 'ON';
     await db.promotionSlotItem.update({
       where: { id: item.id },
       data: {
         attempts,
         lastError: error,
-        // Se reintenta en 1, 2 y 4 horas.
-        nextTryAt: gaveUp ? null : new Date(now.getTime() + Math.min(2 ** (attempts - 1), 12) * HOUR),
+        nextTryAt: gaveUp ? null : new Date(now.getTime() + LEAVE_RETRY_MS),
         ...(gaveUp ? { state: 'FAILED', reason: 'REJECTED', reasonText: error } : {}),
       },
     });
-    await log(db, { ...ctx, publicationId: act.publicationId, slotItemId: item.id, kind: 'ERROR', text: `No se pudo ${act.action === 'ON' ? 'prender' : 'apagar'} ${what}: ${error}${gaveUp ? ' No se intenta más.' : ' Se vuelve a intentar.'}`, auto: args.auto });
+    await log(db, { ...ctx, publicationId: act.publicationId, slotItemId: item.id, kind: 'ERROR', text: `No se pudo ${act.action === 'ON' ? 'prender' : 'apagar'} ${what}: ${error}${gaveUp ? ' No se vuelve a mandar hasta que cambie el precio o se rearme el almanaque.' : ' Se vuelve a pedir mañana.'}`, auto: args.auto });
     result.done.push({ ...act, ok: false, message: error, state: gaveUp ? 'FAILED' : (item.state as ItemState) });
   };
 

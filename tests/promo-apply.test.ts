@@ -149,7 +149,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     ]);
   });
 
-  it('a una campaña se entra unos días antes; la que el canal rechaza se reintenta y después queda como no se pudo', async () => {
+  it('a una campaña se entra unos días antes; la que el canal rechaza queda como no se pudo y no se vuelve a mandar hasta rearmar el almanaque', async () => {
     const { generatePlan } = await import('@/lib/promo/plan');
     const { applyDue, dueActions, putBack } = await import('@/lib/promo/apply');
     await db.productPromotion.update({ where: { productId }, data: { lifecycle: 'MATURE' } });
@@ -164,22 +164,23 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     const r = await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: when });
     expect(r.done.map((d) => [d.externalId, d.ok, d.state])).toEqual([
       ['MLA1', true, 'SCHEDULED'],
-      ['MLA2', false, 'PLANNED'],
+      ['MLA2', false, 'FAILED'],
     ]);
     expect(sent).toEqual([{ what: 'join', publicationId: flat, value: priceForMargin(eco(0, listOf(0)), 15) }]);
+    // Un rechazo del canal es definitivo: queda como no se pudo, con el motivo, y no se vuelve a mandar.
     const failed = await db.promotionSlotItem.findFirstOrThrow({ where: { publicationId: twelve } });
-    expect(failed).toMatchObject({ attempts: 1, lastError: 'Item is not eligible' });
-    expect(failed.nextTryAt).toEqual(new Date(when.getTime() + 3_600_000));
-    // Antes de la hora no se vuelve a intentar.
-    expect((await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: when })).done).toEqual([]);
-    // Después de cuatro intentos queda como no se pudo, con el motivo.
+    expect(failed).toMatchObject({ state: 'FAILED', reason: 'REJECTED', attempts: 1, lastError: 'Item is not eligible', nextTryAt: null });
     let at = when;
     for (let i = 0; i < 3; i++) {
       at = new Date(at.getTime() + 13 * 3_600_000);
-      await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: at });
+      expect((await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: at })).done).toEqual([]);
     }
-    expect(await db.promotionSlotItem.findFirstOrThrow({ where: { publicationId: twelve } })).toMatchObject({ state: 'FAILED', attempts: 4, reason: 'REJECTED' });
-    expect(await db.promotionLog.count({ where: { publicationId: twelve, kind: 'ERROR' } })).toBe(4);
+    expect(await db.promotionSlotItem.findFirstOrThrow({ where: { publicationId: twelve } })).toMatchObject({ state: 'FAILED', attempts: 1 });
+    expect(await db.promotionLog.count({ where: { publicationId: twelve, kind: 'ERROR' } })).toBe(1);
+    // Al rearmar el almanaque, que es lo que pasa cuando cambia el precio, se vuelve a decidir de cero.
+    await generatePlan(db, { accountId, productId, now: at });
+    expect(await db.promotionSlotItem.findFirstOrThrow({ where: { publicationId: twelve } })).toMatchObject({ state: 'PLANNED', attempts: 0, lastError: null });
+    expect((await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: at })).done.map((d) => [d.externalId, d.state])).toEqual([['MLA2', 'FAILED']]);
     // A mano se vuelve a intentar.
     reject = null;
     expect(await putBack(db, { accountId, itemIds: [failed.id], now: at })).toBe(1);
@@ -268,6 +269,11 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(r.skipped[0].why).toContain('pide más descuento del que informa en su ventana de precios');
     expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ state: 'OUT', reason: 'REJECTED', attempts: 0, nextTryAt: null, lastError: null });
     expect(await db.promotionLog.count({ where: { kind: 'ERROR' } })).toBe(0);
+    // En las corridas siguientes el producto se vuelve a mirar, y el casillero sigue afuera: no se manda de nuevo.
+    asked.length = 0;
+    for (let i = 1; i <= 3; i++) await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: new Date(now.getTime() + i * 60_000) });
+    expect(asked).toEqual([]);
+    expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ state: 'OUT', reason: 'REJECTED' });
 
     // Si el canal no informa entre qué precios acepta, ni se intenta.
     await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: 'PLANNED', reason: null, reasonText: null } });

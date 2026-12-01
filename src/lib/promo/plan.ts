@@ -149,7 +149,7 @@ export function decideItem(args: {
 }
 
 /** Guarda lo decidido para cada forma de cobro de una franja. Lo que ya se hizo en el canal o se sacó a mano no se pisa. */
-export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: ProductPromo; settings: PromoSettings; now: Date; redecide?: boolean }): Promise<void> {
+export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: ProductPromo; settings: PromoSettings; now: Date; redecide?: boolean; reset?: boolean }): Promise<void> {
   const { slot, promo, settings, now } = args;
   // Una franja armada a mano lleva las publicaciones y los precios que eligió la persona: no se vuelve a decidir
   // con las reglas. Solo se mira si el canal ya la muestra adentro o anotada.
@@ -177,12 +177,14 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
     if (o.status === 'CLOSED' || o.status === 'DELETED') continue;
     const prev = slot.items.find((i) => i.publicationId === o.publicationId);
     if (prev && (prev.state === 'ENDED' || prev.reason === 'MANUAL')) continue;
+    // Lo que el canal rechazó de forma definitiva queda afuera: no se vuelve a decidir en cada corrida. Solo al
+    // rearmar el almanaque (reset), que es lo que pasa cuando cambia el precio o cuando alguien lo pide.
+    const rejected = prev && ((prev.state === 'OUT' && prev.reason === 'REJECTED') || prev.state === 'FAILED');
+    if (rejected && !args.reset) continue;
     const d = decideItem({ slot: { kind: slot.kind as SlotKind, group: slot.group, targetMarginPct: Number(slot.targetMarginPct) }, option: o, promo, settings });
     // Lo que la app ya mandó sigue como quedó, salvo que el canal ya lo muestre adentro o anotado.
     const applied = prev?.appliedAt != null;
     if (applied && d.state !== 'ON' && d.state !== 'SCHEDULED') continue;
-    // Un intento que falló se vuelve a pensar solo si ahora queda afuera.
-    if (prev?.state === 'FAILED' && d.state === 'PLANNED') continue;
     const inChannel = d.state === 'ON' || d.state === 'SCHEDULED';
     const data = {
       state: d.state,
@@ -194,6 +196,8 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
       marginPct: d.marginPct,
       ref: d.ref,
       stock: d.stock,
+      // Al rearmar, lo rechazado arranca de cero.
+      ...(rejected ? { attempts: 0, lastError: null, nextTryAt: null } : {}),
       // Si ya estaba en el canal sin que la app lo mandara, cuenta desde que se vio.
       ...(inChannel && !applied ? { appliedAt: now, measureAt: new Date(now.getTime() + settings.rules.timing.measureDays * DAY) } : {}),
     };
@@ -264,12 +268,12 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   for (const u of diff.update) await db.promotionSlot.update({ where: { id: u.id }, data: fields(u.slot) });
   for (const s of diff.create) await db.promotionSlot.create({ data: { accountId: args.accountId, productId: promo.productId, ...fields(s) } });
   await db.productPromotion.upsert({ where: { productId: promo.productId }, create: { productId: promo.productId, plannedAt: now }, update: { plannedAt: now } });
-  await evaluateProduct(db, { promo, settings, now });
+  await evaluateProduct(db, { promo, settings, now, reset: true });
   return result;
 }
 
 /** Vuelve a decidir cada forma de cobro en las franjas vigentes de un producto, con el costo y las invitaciones de ahora. */
-export async function evaluateProduct(db: Db, args: { promo: ProductPromo; settings: PromoSettings; now: Date }): Promise<void> {
+export async function evaluateProduct(db: Db, args: { promo: ProductPromo; settings: PromoSettings; now: Date; reset?: boolean }): Promise<void> {
   // Las reservas que ya tienen su campaña en el canal pasan a ser de esa campaña.
   const { bindReservations } = await import('./enroll');
   await bindReservations(db, { accountId: args.promo.accountId, promo: args.promo, now: args.now });
