@@ -39,6 +39,7 @@ import { listScoredPublications, type ScoredPublication } from '@/lib/queries/sc
 import { matchTypes, optionKey } from '@/domain/product-options';
 import { PLAN_SELECT, productStockOf, productStockUnits } from '@/lib/stock-plan';
 import { KIND_OPTIONS, parseKinds } from '@/lib/queries/catalog-filters';
+import { NEW_PHOTOS_OPTIONS, NEW_VIDEO_OPTIONS } from '@/domain/new-media';
 import { fileHref } from '@/lib/file-rules';
 import { loadKnowledge, loadResearch } from '@/lib/queries/research';
 import { loadCombo } from '@/lib/queries/combos';
@@ -227,7 +228,7 @@ const searchCatalog = defineTool({
   section: ['publicaciones', 'pipeline'],
   title: 'Buscar en Publicaciones',
   description:
-    'Busca en la lista de Publicaciones de una cuenta, con los mismos filtros de la pantalla. Devuelve título, código, si es individual o combo, familia (familia_id y es_principal), producto (producto_id, nombre, número de pieza y si está optimizado), marca, medida, stock del producto (lo que alcanza para vender: con unidades por venta, stock / unidades), cantidad en el canal, puntaje, visitas y ventas de 90 días, si el título está bloqueado y el estado en el pipeline. Los filtros con varios valores aceptan cualquiera de ellos.',
+    'Busca en la lista de Publicaciones de una cuenta, con los mismos filtros de la pantalla. Devuelve título, código, si es individual o combo, familia (familia_id y es_principal), producto (producto_id, nombre, número de pieza y si está optimizado), marca, medida, stock del producto (lo que alcanza para vender: con unidades por venta, stock / unidades), cantidad en el canal, puntaje, visitas y ventas de 90 días, si el título está bloqueado, el estado en el pipeline, y fotos_nuevas y video_nuevo: si las fotos corregidas en el paso Fotos están en el canal y si el producto tiene un clip subido o un video editado sin subir. Los filtros con varios valores aceptan cualquiera de ellos.',
   input: z.object({
     cuenta: accountArg,
     texto: z.string().optional().describe('Busca en el título, el código del canal y los SKU.'),
@@ -299,6 +300,14 @@ const searchCatalog = defineTool({
       .boolean()
       .optional()
       .describe('true = solo las que tienen el último título aprobado en el paso Título distinto del que está en el canal: sin subir o rechazado por el canal. titulo_sin_subir dice cuál y por qué.'),
+    fotos_nuevas: z
+      .array(asEnum(NEW_PHOTOS_OPTIONS.map((o) => o.value)))
+      .optional()
+      .describe('Fotos corregidas en el paso Fotos: en el canal = alguna está entre las fotos de la publicación en el canal; sin subir = el producto tiene fotos corregidas y ninguna está en el canal; no = el producto no tiene fotos corregidas.'),
+    video_nuevo: z
+      .array(asEnum(NEW_VIDEO_OPTIONS.map((o) => o.value)))
+      .optional()
+      .describe('Video del producto: clip en el canal = tiene un clip subido al canal; editado sin subir = tiene un video editado por el editor y ninguno subido como clip; no = ninguno.'),
     incluir_tipos: z
       .boolean()
       .optional()
@@ -340,6 +349,8 @@ const searchCatalog = defineTool({
         (steps.size === 0 || (p.pipelineStatus === 'IN_PIPELINE' && p.pipelineStep !== null && steps.has(p.pipelineStep))) &&
         (brands.size === 0 || (p.brand !== null && brands.has(optionKey(p.brand)))) &&
         (args.producto_optimizado === undefined || optimized.has(p.productId) === args.producto_optimizado) &&
+        (!args.fotos_nuevas?.length || args.fotos_nuevas.includes(p.newPhotos)) &&
+        (!args.video_nuevo?.length || args.video_nuevo.includes(p.newVideo)) &&
         (notPushed === null || notPushed.has(p.id) === args.titulo_sin_subir),
     );
     // El stock del producto para la medida de cada una, como lo calcula la app.
@@ -394,6 +405,8 @@ const searchCatalog = defineTool({
         producto_nombre: p.productName,
         producto_numero_de_pieza: p.partNumber,
         producto_optimizado: optimized.has(p.productId),
+        fotos_nuevas: p.newPhotos,
+        video_nuevo: p.newVideo,
         stock_del_producto: stockOf.get(p.id)?.sets ?? null,
         ...((stockOf.get(p.id)?.perSale ?? 1) > 1 ? { unidades_por_venta: stockOf.get(p.id)!.perSale, stock_del_producto_en_unidades: stockOf.get(p.id)!.units } : {}),
         cantidad_en_el_canal: p.quantity.channel,

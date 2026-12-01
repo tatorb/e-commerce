@@ -121,7 +121,7 @@ const generateTool = defineTool({
   section: ['pipeline', 'publicaciones'],
   title: 'Generar el PNG de la imagen con texto',
   description:
-    'Arma el PNG de 1200 × 1200 de una imagen con texto en el servidor (imagen 1, 2...), igual a la vista previa de la app, y lo guarda en el Drive. En cada publicación donde la app sabe el código de la imagen anterior en el canal (lo guarda al subirla, o lo reconoce comparando las fotos del canal con el PNG), arma el borrador de multimedia con las mismas fotos del canal en el mismo orden y la nueva en lugar de la anterior; si ese código ya no está en el canal, la pone en su lugar fijo y lo avisa. Las otras opciones de venta comparten las fotos en el canal: no llevan borrador, y si tenían uno se saca, para que se suba solo desde la principal. Donde no sabe el código, con lugar fijo queda en ese lugar en las publicaciones que ya tienen fotos elegidas; sin lugar fijo, queda para elegirla (set_publication_media). No se sube solo al canal. Con vista_previa no genera nada: dice en qué lugar quedaría en cada publicación. Si no entra todo ni achicando los ítems, no lo arma y dice por qué. Tarda unos segundos.',
+    'Arma el PNG de 1200 × 1200 de una imagen con texto en el servidor (imagen 1, 2...), igual a la vista previa de la app, y lo guarda en el Drive. En cada publicación donde la app sabe el código de la imagen anterior en el canal (lo guarda al subirla, o lo reconoce comparando las fotos del canal con el PNG), arma el borrador de multimedia con las mismas fotos del canal en el mismo orden y la nueva en lugar de la anterior; si ese código ya no está en el canal, la pone en su lugar fijo y lo avisa. Las otras opciones de venta comparten las fotos en el canal: no llevan borrador, y si tenían uno se saca, para que se suba solo desde la principal. Donde no sabe el código, con lugar fijo queda en ese lugar: entre las fotos elegidas o, si la publicación sigue a las fotos del canal, en un borrador con las fotos del canal en su orden; sin lugar fijo, queda para elegirla (set_publication_media). borradores dice en qué lugar quedó en cada publicación. No se sube solo al canal. Con vista_previa no genera nada: dice en qué lugar quedaría en cada publicación. Si no entra todo ni achicando los ítems, no lo arma y dice por qué. Tarda unos segundos.',
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
@@ -153,6 +153,8 @@ const HOW: Record<TextDraft['how'], string> = {
   placed: 'en su lugar fijo, porque la anterior ya no está en el canal',
   kept: 'el borrador ya la tenía',
   missing: 'sin lugar: la anterior ya no está en el canal y no tiene lugar fijo',
+  fixed: 'en su lugar fijo, entre las fotos elegidas',
+  fixedFromChannel: 'en su lugar fijo, en un borrador con las fotos del canal en su orden',
 };
 
 /** Lo que pasó (o pasaría) con el borrador de multimedia de cada publicación. */
@@ -176,7 +178,7 @@ function draftsOut(found: FoundCode[], d: TextDraftsResult, preview: boolean) {
         }
       : {}),
     ...(d.withoutCode.length > 0
-      ? { sin_codigo: `${d.withoutCode.length} sin el código de la anterior en el canal: con lugar fijo queda en ese lugar en las que ya tienen fotos elegidas; si no, para elegirla.` }
+      ? { sin_codigo: `${d.withoutCode.length} sin el código de la anterior en el canal y sin lugar fijo, o sin leer del canal: queda para elegirla con set_publication_media.` }
       : {}),
     nota: preview ? 'No se generó nada.' : 'No se subió nada al canal: queda en el borrador de multimedia, para subir con push_media.',
   };

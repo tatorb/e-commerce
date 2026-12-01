@@ -333,8 +333,7 @@ export async function generateTextImage(
   if (old && old !== ref && shared === 0) await removeStored(db, old).catch((e) => console.error('No se pudo sacar el PNG anterior del Drive.', e));
   // Donde el canal tiene la anterior, la nueva va en su lugar: el borrador con las mismas fotos del canal, en el mismo orden.
   const drafts = await draftsForTextImage(db, { textImageId: row.id, publicationIds: ids });
-  // Las demás, como siempre: con lugar fijo, queda en su lugar en Organización de multimedia.
-  if (row.mediaPlace && drafts.withoutCode.length > 0) await placeTextImages(db, drafts.withoutCode);
+  // Las que no tienen el código y tienen lugar fijo también quedaron en su lugar: en las fotos elegidas o en un borrador con las del canal.
   return { fit, at, version: fit.version, found, drafts };
 }
 

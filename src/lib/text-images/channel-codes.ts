@@ -2,6 +2,7 @@ import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import { channelPhotos, parseMedia, photoKey, placeFixedPhotos, withMarks, type PhotoRef } from '@/domain/media';
 import { photoOriginsOf, photoSiblings, productPublicationsMedia } from '@/lib/media';
 import { textImagePng } from './files';
+import { fixedTextPlaces } from './place';
 
 // El código que el canal le da a cada imagen con texto en cada publicación (en
 // Mercado Libre, una por medida). Con él la app sabe cuál de las fotos del
@@ -233,7 +234,8 @@ export type TextDraft = {
   publicationId: string;
   externalId: string | null;
   // replaced: en el lugar de la foto con ese código. placed: en su lugar fijo, porque el código ya no está. kept: el borrador ya la tenía.
-  how: 'replaced' | 'placed' | 'kept' | 'missing';
+  // fixed: sin código, en su lugar fijo entre las fotos elegidas. fixedFromChannel: sin código y siguiendo a las del canal, en su lugar fijo entre las fotos del canal.
+  how: 'replaced' | 'placed' | 'kept' | 'missing' | 'fixed' | 'fixedFromChannel';
   // El lugar en que queda, desde 1.
   position: number | null;
   note: string | null;
@@ -243,7 +245,7 @@ export type TextDraftsResult = {
   drafts: TextDraft[];
   // Las que comparten las fotos en el canal y tenían su propio borrador: se saca, para que se suba solo desde la principal.
   cleared: { publicationId: string; externalId: string | null; from: string | null }[];
-  // Las que no tienen código: siguen con el lugar fijo, como antes.
+  // Las que no tienen código ni lugar fijo, o que no se leyeron del canal y no tienen fotos elegidas: quedan para elegirla.
   withoutCode: string[];
 };
 
@@ -284,6 +286,31 @@ export async function draftsForTextImage(db: Db, args: { textImageId: string; pu
     const p = l.publication;
     // Una opción de venta comparte las fotos con su principal: se arma en la principal.
     if (p.mainOptionId) continue;
+    const copyOk = p.channelCopy && !p.channelCopy.missingSince ? p.channelCopy : null;
+    if ((!l.channelPhotoId || !copyOk) && t.mediaPlace && (copyOk || parseMedia(p.media))) {
+      // Sin el código de la anterior, con lugar fijo: va en su lugar, en las fotos elegidas o,
+      // si sigue a las del canal, en un borrador con las fotos del canal en su orden.
+      if (!views.has(p.productId)) views.set(p.productId, new Map((await productPublicationsMedia(db, p.productId)).map((v) => [v.id, v])));
+      const view = views.get(p.productId)!.get(p.id);
+      const saved = parseMedia(p.media);
+      const base = saved ?? channelPhotos(copyOk!.photos, copyOk!.photoIds, copyOk!.variations);
+      // Todas las de lugar fijo de la publicación, y esta aunque todavía no tenga PNG.
+      const others = ((await fixedTextPlaces(db, [p.id])).get(p.id) ?? []).filter((f) => photoKey(f.ref) !== textKey);
+      const fixed = [...others, { ref: textRef, place: t.mediaPlace, channelPhotoId: l.channelPhotoId }];
+      // La versión que ya está en el canal, por su código, no queda repetida al lado de la nueva.
+      const old = new Set(fixed.flatMap((f) => (f.channelPhotoId ? [f.channelPhotoId] : [])));
+      const next = placeFixedPhotos(
+        base.filter((r) => !(r.kind === 'channel' && old.has(r.id))),
+        fixed.map((f) => ({ ref: f.ref, place: f.place })),
+        view && !view.measures.sole ? view.measures.measures : [],
+      );
+      const pos = next.findIndex((r) => photoKey(r) === textKey);
+      const changed = JSON.stringify(next) !== JSON.stringify(saved);
+      if (changed && !args.dryRun) await db.publication.update({ where: { id: p.id }, data: { media: next as Prisma.InputJsonValue } });
+      out.drafts.push({ publicationId: p.id, externalId: p.externalId, how: saved ? 'fixed' : 'fixedFromChannel', position: pos >= 0 ? pos + 1 : null, note: null });
+      drafted.add(p.id);
+      continue;
+    }
     if (!l.channelPhotoId || !p.channelCopy || p.channelCopy.missingSince) {
       out.withoutCode.push(p.id);
       continue;
@@ -318,7 +345,7 @@ export async function draftsForTextImage(db: Db, args: { textImageId: string; pu
     drafted.add(p.id);
   }
   // Las que comparten las fotos con una que lleva borrador: sin borrador propio, para que no se pisen.
-  for (const d of out.drafts.filter((x) => x.how === 'replaced' || x.how === 'placed')) {
+  for (const d of out.drafts.filter((x) => x.how === 'replaced' || x.how === 'placed' || x.how === 'fixedFromChannel')) {
     const p = links.find((l) => l.publication.id === d.publicationId)!.publication;
     const siblings = await photoSiblings(db, { id: p.id, productId: p.productId, storeId: p.storeId, variantKey: p.variantKey, copy: p.channelCopy });
     const options = await db.publication.findMany({ where: { mainOptionId: p.id }, select: { id: true } });

@@ -4,6 +4,7 @@ import { scoreBand } from '@/domain/standard';
 import type { TitleLock } from '@/domain/title-lock';
 import type { ChannelStatus, PipelineStatus, ProductKind, Stage } from '@/generated/prisma/enums';
 import { FLEX_OPTIONS, flexOption } from '@/domain/flex';
+import { NEW_PHOTOS_OPTIONS, NEW_VIDEO_OPTIONS, type NewPhotos, type NewVideo } from '@/domain/new-media';
 
 // Filtros y orden de Publicaciones (la lista de publicaciones). Los usan la
 // pantalla y la descarga de la planilla de contenido, así bajás exactamente
@@ -23,6 +24,8 @@ export type PublicationSearch = {
   sincro?: string;
   stock?: string;
   flex?: string;
+  fotos?: string;
+  video?: string;
   orden?: string;
 };
 
@@ -135,6 +138,8 @@ export type CatalogFilters = {
   sync: string[];
   stock: string[];
   flex: string[];
+  newPhotos: string[];
+  newVideo: string[];
   sort: string;
   q: string;
 };
@@ -161,6 +166,8 @@ export function parsePublicationSearch(search: PublicationSearch): CatalogFilter
     sync: list(search.sincro, SYNC_OPTIONS.map((o) => o.value)),
     stock: list(search.stock, STOCK_OPTIONS.map((o) => o.value)),
     flex: list(search.flex, FLEX_OPTIONS.map((o) => o.value)),
+    newPhotos: list(search.fotos, NEW_PHOTOS_OPTIONS.map((o) => o.value)),
+    newVideo: list(search.video, NEW_VIDEO_OPTIONS.map((o) => o.value)),
     sort: SORTS.some((s) => s.value === search.orden) ? search.orden! : 'puntaje',
     q: search.q?.trim().toLowerCase() ?? '',
   };
@@ -180,6 +187,8 @@ export function isFiltered(f: CatalogFilters): boolean {
       f.sync.length ||
       f.stock.length ||
       f.flex.length ||
+      f.newPhotos.length ||
+      f.newVideo.length ||
       f.q,
   );
 }
@@ -203,6 +212,9 @@ export type Filterable = {
   stock: number | null;
   // Si ofrece Envíos Flex. Null: el canal no lo dice.
   flex?: boolean | null;
+  // Fotos nuevas y video nuevo. Sin el dato, cuenta como que no hay.
+  newPhotos?: NewPhotos;
+  newVideo?: NewVideo;
 };
 
 function visitRange(visits: number | null): string {
@@ -223,7 +235,7 @@ function lockOption(lock: TitleLock): string {
 }
 
 export function filterPublications<T extends Filterable>(all: T[], f: CatalogFilters): T[] {
-  const { band, statuses, pipeline, productTypes, kinds, visits, sales, locked, proposal, sync, stock, flex, sort, q } = f;
+  const { band, statuses, pipeline, productTypes, kinds, visits, sales, locked, proposal, sync, stock, flex, newPhotos, newVideo, sort, q } = f;
   const proposalStages = proposal ? PROPOSAL_SHORTCUTS[proposal].stages : null;
   const typeSet = new Set(productTypes.map((x) => x.toLowerCase()));
   return all
@@ -240,6 +252,8 @@ export function filterPublications<T extends Filterable>(all: T[], f: CatalogFil
     .filter((p) => sync.length === 0 || syncOptions(p.sync).some((o) => sync.includes(o)))
     .filter((p) => stock.length === 0 || stock.includes(stockOption(p.stock)))
     .filter((p) => flex.length === 0 || flex.includes(flexOption(p.flex)))
+    .filter((p) => newPhotos.length === 0 || newPhotos.includes(p.newPhotos ?? 'no'))
+    .filter((p) => newVideo.length === 0 || newVideo.includes(p.newVideo ?? 'no'))
     .filter(
       (p) =>
         !q ||

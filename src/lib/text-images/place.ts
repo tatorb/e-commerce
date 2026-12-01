@@ -4,8 +4,8 @@ import { productPublicationsMedia } from '@/lib/media';
 
 // Las imágenes con texto con lugar fijo en Organización de multimedia: le
 // ganan al orden del protocolo. Las demás fotos llenan los huecos, en su
-// orden. Solo en las publicaciones que ya tienen fotos elegidas: las que
-// siguen a las del canal las arman en Organización de multimedia.
+// orden. Acá, en las publicaciones que ya tienen fotos elegidas; al generar
+// el PNG, también en las que siguen a las del canal (channel-codes.ts).
 
 type Db = PrismaClient;
 type Tx = Prisma.TransactionClient;

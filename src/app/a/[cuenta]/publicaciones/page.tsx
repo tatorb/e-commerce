@@ -15,6 +15,7 @@ import { AI_NOT_CONFIGURED, isAiConfigured } from '@/ai/claude';
 import { needsProposal } from '@/domain/proposals';
 import { CHANNEL_STATUS_LABEL } from '@/domain/channel-status';
 import { FLEX_OPTIONS } from '@/domain/flex';
+import { NEW_PHOTOS_OPTIONS, NEW_VIDEO_OPTIONS } from '@/domain/new-media';
 import { PIPELINE_STATUSES, PIPELINE_STATUS_LABEL } from '@/domain/pipeline';
 import { channelInfo } from '@/channels';
 import { contentSheetInstructions } from '@/importers/content-sheet';
@@ -109,6 +110,8 @@ export default async function PublicationsPage({
     familySize: p.familySize,
     mainOptionCode: p.mainOptionCode,
     flex: p.flex,
+    newPhotos: p.newPhotos,
+    newVideo: p.newVideo,
   }));
   const ready = items.filter((p) => needsProposal(p.stage));
   const toReview = all.filter((p) => p.stage === 'PROPOSAL_GENERATED' || p.stage === 'IN_REVIEW').length;
@@ -249,6 +252,18 @@ export default async function PublicationsPage({
             paramKey="flex"
             options={FLEX_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
             selected={filters.flex}
+          />
+          <UrlFilterDropdown
+            label="Fotos nuevas"
+            paramKey="fotos"
+            options={NEW_PHOTOS_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+            selected={filters.newPhotos}
+          />
+          <UrlFilterDropdown
+            label="Video nuevo"
+            paramKey="video"
+            options={NEW_VIDEO_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+            selected={filters.newVideo}
           />
           <UrlFilterDropdown
             label="Estado"

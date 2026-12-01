@@ -97,8 +97,30 @@ describe.skipIf(!url)('la imagen con texto en el canal', () => {
     expect(await mediaOf(mainId)).toEqual([`texto:${textId}`, 'canal:F1', 'canal:F2', 'canal:VIEJA', 'canal:F3']);
   });
 
-  it('sin código sigue como antes, y con lugar fijo no deja la anterior repetida', async () => {
-    expect((await draftsForTextImage(db, { textImageId: textId, publicationIds: [mainId] })).withoutCode).toEqual([mainId]);
+  it('sin código y siguiendo a las del canal, con lugar fijo arma el borrador con las fotos del canal y dice el lugar', async () => {
+    const preview = await draftsForTextImage(db, { textImageId: textId, publicationIds: [mainId], dryRun: true });
+    expect(preview.drafts).toEqual([{ publicationId: mainId, externalId: 'MLA1', how: 'fixedFromChannel', position: 1, note: null }]);
+    expect(preview.withoutCode).toEqual([]);
+    expect(await mediaOf(mainId)).toBeNull();
+    const r = await draftsForTextImage(db, { textImageId: textId, publicationIds: [mainId] });
+    expect(r.drafts[0]).toMatchObject({ how: 'fixedFromChannel', position: 1 });
+    expect(r.cleared).toEqual([{ publicationId: optionId, externalId: 'MLA2', from: 'MLA1' }]);
+    expect(await mediaOf(mainId)).toEqual([`texto:${textId}`, 'canal:F1', 'canal:F2', 'canal:VIEJA', 'canal:F3']);
+    expect(await mediaOf(optionId)).toBeNull();
+    // Con fotos elegidas, queda en su lugar fijo entre ellas.
+    await db.publication.update({ where: { id: mainId }, data: { media: ['F3', 'F1'].map((id) => ({ kind: 'channel', id, url: '' })) } });
+    expect((await draftsForTextImage(db, { textImageId: textId, publicationIds: [mainId] })).drafts[0]).toMatchObject({ how: 'fixed', position: 1 });
+    expect(await mediaOf(mainId)).toEqual([`texto:${textId}`, 'canal:F3', 'canal:F1']);
+  });
+
+  it('sin código y sin lugar fijo queda para elegirla', async () => {
+    await db.textImage.update({ where: { id: textId }, data: { mediaPlace: null } });
+    const r = await draftsForTextImage(db, { textImageId: textId, publicationIds: [mainId] });
+    expect(r.withoutCode).toEqual([mainId]);
+    expect(await mediaOf(mainId)).toBeNull();
+  });
+
+  it('con lugar fijo no deja la anterior repetida', async () => {
     // Con un borrador que tiene la anterior del canal y su código: queda una sola, en el lugar fijo.
     await db.publication.update({ where: { id: mainId }, data: { media: ['F1', 'F2', 'VIEJA', 'F3'].map((id) => ({ kind: 'channel', id, url: '' })) } });
     await db.publicationTextImage.update({ where: { publicationId_textImageId: { publicationId: mainId, textImageId: textId } }, data: { channelPhotoId: 'VIEJA' } });

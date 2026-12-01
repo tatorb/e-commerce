@@ -13,6 +13,8 @@ import { FAMILY_LOCK_SELECT, OPTIONS_LOCK_SELECT, titleLockFromData } from '@/li
 import { measuresOf } from '@/lib/media';
 import { scorePublication, type RuleConfig, type ScoreResult } from '@/domain/standard';
 import { toScoreInput } from './score-input';
+import { newPhotosOf, newVideoOf } from '@/domain/new-media';
+import { LAST_PHOTO_STEP } from '@/domain/photo-steps';
 
 export { toScoreInput } from './score-input';
 
@@ -95,6 +97,8 @@ export async function listScoredPublications(
             variations: true,
             stockInChannel: true,
             flex: true,
+            photoIds: true,
+            photoOrigins: true,
           },
         },
         product: {
@@ -124,6 +128,27 @@ export async function listScoredPublications(
   const stockUnits = new Map(
     packed.length > 0 ? (await db.publication.findMany({ where: { id: { in: packed } }, select: PLAN_SELECT })).map((r) => [r.id, productStockUnits(r)] as const) : [],
   );
+  // Fotos nuevas y video nuevo: lo corregido en el paso Fotos y lo editado en Videos, por producto.
+  const [corrected, uploadedClips, editedVideos] = await Promise.all([
+    db.photoEdit.findMany({
+      where: {
+        product: { accountId },
+        archivedAt: null,
+        OR: [{ asIs: true }, { runs: { some: { step: LAST_PHOTO_STEP, status: 'APPROVED', jpgUrl: { not: null } } } }],
+      },
+      select: { productId: true },
+      distinct: ['productId'],
+    }),
+    db.publicationClip.findMany({ where: { uploadedAt: { not: null }, publication: { product: { accountId } } }, select: { publication: { select: { productId: true } } } }),
+    db.productVideo.findMany({
+      where: { product: { accountId }, goneAt: null, editedBy: { status: { in: ['REVIEW', 'APPROVED'] } } },
+      select: { productId: true },
+      distinct: ['productId'],
+    }),
+  ]);
+  const withCorrected = new Set(corrected.map((e) => e.productId));
+  const withUploadedClip = new Set(uploadedClips.map((c) => c.publication.productId));
+  const withEdited = new Set(editedVideos.map((v) => v.productId));
   return publications.map((p) => {
     const result: ScoreResult = scorePublication(rules.get(p.store.channelId) ?? [], toScoreInput(p.product, p));
     const metrics = latestMetrics(p.measurements);
@@ -185,6 +210,9 @@ export async function listScoredPublications(
       stock: copy?.quantity ?? null,
       // Si ofrece Envíos Flex. Null: el canal no lo dice.
       flex: copy?.flex ?? null,
+      // Si lo corregido en Fotos y lo editado en Videos ya está en el canal.
+      newPhotos: newPhotosOf({ corrected: withCorrected.has(p.product.id), photoIds: copy?.photoIds, photoOrigins: copy?.photoOrigins }),
+      newVideo: newVideoOf({ uploaded: withUploadedClip.has(p.product.id), edited: withEdited.has(p.product.id) }),
       // La cantidad: la del canal, la que falta subir y en cuántas medidas.
       quantity: {
         channel: copy?.quantity ?? null,

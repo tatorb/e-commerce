@@ -20,6 +20,7 @@ import { cn } from '@/lib/utils/cn';
 import { addToPipelineAction } from '@/app/a/[cuenta]/publicaciones/pipeline-actions';
 import { changeStatusAction, pushDraftsAction, saveQuantitiesAction, setFlexAction } from '@/app/a/[cuenta]/publicaciones/sync-actions';
 import { flexConfirm } from '@/domain/flex';
+import type { NewPhotos, NewVideo } from '@/domain/new-media';
 import { Input } from '@/components/ui/input';
 import { useAddToPipeline } from './useAddToPipeline';
 import { titleOrUntitled } from '@/domain/publication-title';
@@ -50,6 +51,8 @@ export type CatalogRow = PipelineState & {
   mainOptionCode?: string | null;
   // Si ofrece Envíos Flex. Null: el canal no lo dice.
   flex?: boolean | null;
+  newPhotos?: NewPhotos;
+  newVideo?: NewVideo;
 };
 
 /** La marca de una medida de una familia: se trabaja junta con las demás. */
@@ -70,6 +73,34 @@ function FlexChip({ flex }: { flex: boolean | null | undefined }) {
     <Badge variant="outline" title="Ofrece Envíos Flex: la entregás vos, en el día o al día siguiente">
       Flex
     </Badge>
+  );
+}
+
+/** Las marcas de fotos nuevas y video nuevo: en verde lo que ya está en el canal, en ámbar lo que falta subir. */
+function NewMediaChips({ photos, video }: { photos?: NewPhotos; video?: NewVideo }) {
+  const on = 'border-emerald-300 bg-emerald-50 text-emerald-800';
+  const waiting = 'border-amber-300 bg-amber-50 text-amber-800';
+  return (
+    <>
+      {photos && photos !== 'no' ? (
+        <Badge
+          variant="outline"
+          className={photos === 'en el canal' ? on : waiting}
+          title={photos === 'en el canal' ? 'Tiene en el canal fotos corregidas en el paso Fotos' : 'El producto tiene fotos corregidas en el paso Fotos y ninguna está en el canal'}
+        >
+          {photos === 'en el canal' ? 'Fotos nuevas' : 'Fotos sin subir'}
+        </Badge>
+      ) : null}
+      {video && video !== 'no' ? (
+        <Badge
+          variant="outline"
+          className={video === 'clip en el canal' ? on : waiting}
+          title={video === 'clip en el canal' ? 'El producto tiene un clip subido al canal' : 'El producto tiene un video editado que no está subido como clip'}
+        >
+          {video === 'clip en el canal' ? 'Clip' : 'Video sin subir'}
+        </Badge>
+      ) : null}
+    </>
   );
 }
 
@@ -630,6 +661,7 @@ export function CatalogTable({ accountSlug, rows, channelName }: { accountSlug: 
                   <SyncBadges sync={p.sync} />
                   <FamilyChip size={p.familySize} />
                   <FlexChip flex={p.flex} />
+                  <NewMediaChips photos={p.newPhotos} video={p.newVideo} />
                   <OptionChip main={p.mainOptionCode} />
                 </div>
                 <div className="text-xs text-muted-foreground truncate">
@@ -713,6 +745,7 @@ export function CatalogTable({ accountSlug, rows, channelName }: { accountSlug: 
                     <div className="flex flex-wrap gap-1">
                       <ChannelStatusBadge status={p.channelStatus} />
                       <SyncBadges sync={p.sync} />
+                      <NewMediaChips photos={p.newPhotos} video={p.newVideo} />
                     </div>
                   </TableCell>
                   <TableCell>
