@@ -3,7 +3,7 @@
 import { Fragment } from 'react';
 import { CHANNEL_STATUS_LABEL } from '@/domain/channel-status';
 import { formatPrice } from '@/domain/money';
-import { hasNoEnd, LAYER_LABEL, type Layer } from '@/domain/promo/plan';
+import { hasNoEnd, type Layer } from '@/domain/promo/plan';
 import type { GridCell, GridColumn, GridOption, ProductGrid } from '@/lib/promo/view';
 import { cn } from '@/lib/utils/cn';
 import { lastDay, pct, shortDate } from './format';
@@ -24,11 +24,53 @@ export type PillKey = { slotId: string; publicationId: string };
 
 const LAYER_ORDER: Record<Layer, number> = { BASE: 0, EVENT: 1, PEAK: 2 };
 
-const LAYER_CLASS: Record<Layer, string> = {
-  BASE: 'border-foreground/25 bg-secondary text-foreground',
-  EVENT: 'border-primary bg-primary text-primary-foreground',
-  PEAK: 'border-foreground bg-foreground text-background',
+// ── Cómo se ve una pastilla. Todo lo que se puede ajustar está acá.
+
+// El ancho mínimo de una pastilla, en % de la línea de tiempo: alcanza para el punto de estado y el % de descuento.
+const MIN_WIDTH_PCT = 6.5;
+// Por debajo de este ancho la pastilla muestra solo el punto y el %: el nombre queda en el cartel que aparece al pasar el mouse.
+const NARROW_PCT = 11;
+
+// El punto de estado, a la izquierda.
+export type PillStatus = 'in' | 'soon' | 'failed' | 'out';
+const STATUS: Record<PillStatus, { label: string; dot: string }> = {
+  in: { label: 'Adentro', dot: 'bg-emerald-500' },
+  soon: { label: 'Por entrar', dot: 'bg-amber-400' },
+  failed: { label: 'No se pudo', dot: 'bg-red-500' },
+  out: { label: 'Afuera', dot: 'bg-slate-400' },
 };
+const STATUS_ORDER: PillStatus[] = ['in', 'soon', 'failed', 'out'];
+
+export function pillStatus(cell: Pick<GridCell, 'state'>): PillStatus {
+  if (cell.state === 'ON' || cell.state === 'SCHEDULED') return 'in';
+  if (cell.state === 'PLANNED') return 'soon';
+  if (cell.state === 'FAILED') return 'failed';
+  return 'out';
+}
+
+// El fondo, según cuánto descuenta para el comprador: del color de marca (--primary) más claro al más oscuro.
+// upTo: hasta qué % llega el tramo. primary: cuánto color de marca lleva el fondo, sobre blanco; dark: cuánto se
+// oscurece con el color del texto. Con light, el texto va oscuro; si no, blanco. Los cuatro pasan el contraste AA.
+const BRAND = 'hsl(var(--primary))';
+const DISCOUNT_STEPS: { upTo: number; label: string; background: string; light: boolean }[] = [
+  { upTo: 5, label: '0 a 5 %', background: `color-mix(in srgb, ${BRAND} 16%, white)`, light: true },
+  { upTo: 15, label: '5 a 15 %', background: `color-mix(in srgb, ${BRAND} 45%, white)`, light: true },
+  { upTo: 25, label: '15 a 25 %', background: BRAND, light: false },
+  { upTo: Infinity, label: 'Más de 25 %', background: `color-mix(in srgb, ${BRAND} 55%, hsl(var(--foreground)))`, light: false },
+];
+
+/**
+ * El % de descuento para el comprador sobre el precio publicado de esa forma de cobro. En un descuento propio es
+ * el % que se le puso a la publicación; en una campaña sale del precio que paga el comprador. Null si no hay precio calculado.
+ */
+export function buyerDiscount(cell: Pick<GridCell, 'price' | 'discountPct'>, listPrice: number | null): number | null {
+  if (cell.discountPct !== null) return Math.max(0, Math.round(cell.discountPct * 10) / 10);
+  if (cell.price !== null && listPrice !== null && listPrice > 0) return Math.max(0, Math.round((1 - cell.price / listPrice) * 1000) / 10);
+  return null;
+}
+
+const stepOf = (discount: number) => DISCOUNT_STEPS.find((s) => discount <= s.upTo) ?? DISCOUNT_STEPS[DISCOUNT_STEPS.length - 1];
+const discountText = (d: number) => `${d > 0 ? '-' : ''}${d.toLocaleString('es-AR', { maximumFractionDigits: 1 })} %`;
 
 /** Las pastillas de una publicación, cada una en su renglón para que no se tapen. */
 export function pillsOf(grid: ProductGrid, publicationId: string): { pills: Pill[]; lanes: number } {
@@ -45,9 +87,11 @@ export function pillsOf(grid: ProductGrid, publicationId: string): { pills: Pill
     const start = new Date(column.start).getTime();
     const finish = new Date(column.finish).getTime();
     if (finish <= t0 || start >= t0 + span) continue;
-    const left = Math.max(0, (start - t0) / span) * 100;
     const right = Math.min(1, (finish - t0) / span) * 100;
-    found.push({ column, cell, left, width: Math.max(right - left, 0.8), open: hasNoEnd(column.finish) || finish > t0 + span });
+    // Una promoción de pocos días igual se dibuja con el ancho mínimo, sin salirse de la línea de tiempo.
+    const width = Math.max(right - Math.max(0, (start - t0) / span) * 100, MIN_WIDTH_PCT);
+    const left = Math.min(Math.max(0, (start - t0) / span) * 100, 100 - width);
+    found.push({ column, cell, left, width, open: hasNoEnd(column.finish) || finish > t0 + span });
   }
   found.sort((a, b) => LAYER_ORDER[a.column.layer] - LAYER_ORDER[b.column.layer] || a.left - b.left);
   const ends: number[] = [];
@@ -153,26 +197,44 @@ export function PromoTimeline({
                       {pills.map((p) => {
                         const { column: c, cell } = p;
                         const isPicked = picked?.slotId === c.slotId && picked.publicationId === o.publicationId;
-                        const text = `${c.name}${cell.price !== null && cell.state !== 'OUT' ? ` · ${formatPrice(cell.price)}` : ''}${cell.marginPct !== null ? ` · deja ${pct(cell.marginPct)}` : ''}`;
+                        const status = pillStatus(cell);
+                        const discount = buyerDiscount(cell, o.listPrice);
+                        const step = discount === null ? null : stepOf(discount);
+                        const narrow = p.width < NARROW_PCT;
                         const when = hasNoEnd(c.finish!) ? `desde el ${shortDate(c.start, timeZone)}, sin fin` : `${shortDate(c.start, timeZone)} a ${lastDay(c.finish, timeZone)}`;
+                        const about = [
+                          `${c.name}, ${when}. ${cell.label}.`,
+                          cell.text,
+                          cell.price !== null ? `El comprador paga ${formatPrice(cell.price)}.` : null,
+                          discount !== null ? `Descuento al comprador: ${pct(discount)}.` : null,
+                          cell.marginPct !== null ? `Deja ${pct(cell.marginPct)}.` : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' ');
                         return (
                           <button
                             key={c.slotId}
                             type="button"
-                            title={`${c.name}, ${when}. ${cell.label}.${cell.text ? ` ${cell.text}` : ''}`}
+                            title={about}
+                            aria-label={about}
                             onClick={() => onPick({ slotId: c.slotId!, publicationId: o.publicationId })}
                             className={cn(
-                              'absolute flex items-center overflow-hidden whitespace-nowrap rounded-full border px-2 text-left text-[11px] font-medium',
-                              cell.state === 'OUT' ? 'border-dashed border-border bg-background text-muted-foreground' : LAYER_CLASS[c.layer],
-                              // Por entrar: todavía no está en el canal.
-                              cell.state === 'PLANNED' && 'border-dashed opacity-70',
-                              cell.state === 'FAILED' && 'border-alert bg-alert/15 text-foreground',
+                              'absolute flex items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-full border px-2 text-left text-[11px] font-medium',
+                              step ? (step.light ? 'border-primary/30 text-foreground' : 'border-transparent text-white') : 'border-border bg-background text-muted-foreground',
                               p.open && 'rounded-r-none border-r-0',
                               isPicked && 'ring-2 ring-foreground ring-offset-1',
                             )}
-                            style={{ left: `${p.left}%`, width: `${p.width}%`, top: 6 + p.lane * LANE, height: LANE - 6 }}
+                            style={{ left: `${p.left}%`, width: `${p.width}%`, top: 6 + p.lane * LANE, height: LANE - 6, ...(step ? { background: step.background } : {}) }}
                           >
-                            <span className="truncate">{cell.state === 'OUT' ? `${c.name} · ${cell.label}` : text}</span>
+                            <span aria-hidden className={cn('h-2 w-2 shrink-0 rounded-full ring-1 ring-white', STATUS[status].dot)} />
+                            {status === 'out' ? (
+                              <span className="truncate">{narrow ? cell.label.replace(/^Afuera: /, '') : `${c.name} · ${cell.label}`}</span>
+                            ) : (
+                              <>
+                                {narrow ? null : <span className="min-w-0 truncate">{c.name}</span>}
+                                {discount !== null ? <span className="shrink-0 tabular-nums">{narrow ? discountText(discount) : `· ${discountText(discount)}`}</span> : narrow ? <span className="truncate">{c.name}</span> : null}
+                              </>
+                            )}
                           </button>
                         );
                       })}
@@ -184,23 +246,31 @@ export function PromoTimeline({
           );
         })}
       </div>
-      <p className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t px-4 py-2 text-[11px] text-muted-foreground">
-        {(['BASE', 'EVENT', 'PEAK'] as const).map((l) => (
-          <span key={l} className="inline-flex items-center gap-1.5">
-            <span className={cn('inline-block h-3 w-6 rounded-full border', LAYER_CLASS[l])} />
-            {LAYER_LABEL[l]}
+      <div className="space-y-1.5 border-t px-4 py-2 text-[11px] text-muted-foreground">
+        <p className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span className="w-36 font-medium text-foreground">Estado</span>
+          {STATUS_ORDER.map((k) => (
+            <span key={k} className="inline-flex items-center gap-1.5">
+              <span className={cn('inline-block h-2 w-2 rounded-full', STATUS[k].dot)} />
+              {STATUS[k].label}
+            </span>
+          ))}
+        </p>
+        <p className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span className="w-36 font-medium text-foreground">Descuento al comprador</span>
+          {DISCOUNT_STEPS.map((st) => (
+            <span key={st.label} className="inline-flex items-center gap-1.5">
+              <span className={cn('inline-block h-3 w-6 rounded-full border', st.light ? 'border-primary/30' : 'border-transparent')} style={{ background: st.background }} />
+              {st.label}
+            </span>
+          ))}
+          <span className="inline-flex items-center gap-1.5">
+            <span className="inline-block h-3 w-6 rounded-full border border-border bg-background" />
+            Sin precio calculado
           </span>
-        ))}
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-3 w-6 rounded-full border border-dashed border-foreground/40 bg-secondary opacity-70" />
-          Por entrar
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-3 w-6 rounded-full border border-dashed border-border" />
-          Afuera, con el motivo
-        </span>
-        <span>Tocá una pastilla para ver el precio y lo que deja.</span>
-      </p>
+        </p>
+        <p>Tocá una pastilla para ver el precio y lo que deja.</p>
+      </div>
     </div>
   );
 }
