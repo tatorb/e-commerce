@@ -640,6 +640,9 @@ const generate = defineTool({
     cuenta: accountArg,
     ...productsArg,
     solo_mostrar: z.boolean().optional(),
+    reiniciar_base: z
+      .preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() === 'true' : v), z.boolean().optional())
+      .describe('true = si la franja base que ya está prendida quedaría con otra rentabilidad con las reglas de ahora, la corta y arranca otra desde este momento, para que el precio nuevo valga desde hoy. La app reemplaza el descuento en el canal en su próxima corrida. Sin esto, lo que ya empezó no se toca.'),
     desde: z.coerce.number().int().min(0).optional().describe('Cuántos productos saltear, para seguir cuando no entraron todos. Con solo_mostrar hace falta: sin guardar, la lista no avanza sola.'),
   }),
   readOnly: false,
@@ -656,11 +659,11 @@ const generate = defineTool({
           left.push(productId);
           continue;
         }
-        done.push(await generatePlan(ctx.db, { accountId: account.id, productId, preview: args.solo_mostrar === true }));
+        done.push(await generatePlan(ctx.db, { accountId: account.id, productId, preview: args.solo_mostrar === true, restartBase: args.reiniciar_base === true }));
       }
       return {
         guardado: args.solo_mostrar !== true,
-        productos: done.map((r) => ({ producto: r.name, ...(r.skipped ? { no_se_armo: r.skipped } : { franjas: r.slots, nuevas: r.created, cambiadas: r.updated, cambian_de_rentabilidad: r.repriced, sacadas: r.removed }) })),
+        productos: done.map((r) => ({ producto: r.name, ...(r.skipped ? { no_se_armo: r.skipped } : { franjas: r.slots, nuevas: r.created, cambiadas: r.updated, cambian_de_rentabilidad: r.repriced, sacadas: r.removed, ...(r.restarted ? { base_en_curso: args.solo_mostrar === true ? 'se cortaría y arrancaría otra desde ahora' : 'cortada: arranca otra desde ahora' } : {}) }) })),
         ...(left.length > 0 ? { quedan: left.length, seguir_desde: (args.desde ?? 0) + done.length, aviso: 'No entraron todos en esta vuelta: volvé a llamar con el mismo pedido y desde = seguir_desde.' } : {}),
       };
     }),

@@ -1,6 +1,6 @@
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { decideCampaign, decideOwnDiscount, decideVolume, marginAt, type Decision, type OutReason } from '@/domain/promo/entry';
-import { diffSlots, planSlots, type CalendarEvent, type ChannelCampaignInfo, type EventTier, type ExistingSlot, type Layer, type PlannedSlot, type SlotKind } from '@/domain/promo/plan';
+import { diffSlots, hasNoEnd, planSlots, type CalendarEvent, type ChannelCampaignInfo, type EventTier, type ExistingSlot, type Layer, type PlannedSlot, type SlotKind } from '@/domain/promo/plan';
 import { competitorOverPct, type ClassifyRules } from '@/domain/promo/rules';
 import { unitsLast90 } from '@/lib/sales/units';
 import { loadProductPromo, type ProductPromo, type PromoOption, type StoredCampaign } from './product';
@@ -241,6 +241,8 @@ export type PlanResult = {
   repriced: number;
   removed: number;
   slots: number;
+  // Si se cortó la franja base en curso para que la rentabilidad nueva valga desde ahora.
+  restarted: boolean;
 };
 
 /**
@@ -248,7 +250,7 @@ export type PlanResult = {
  * cada forma de cobro en cada franja vigente. preview: solo cuenta lo que
  * cambiaría, sin guardar.
  */
-export async function generatePlan(db: Db, args: { accountId: string; productId: string; now?: Date; preview?: boolean }): Promise<PlanResult> {
+export async function generatePlan(db: Db, args: { accountId: string; productId: string; now?: Date; preview?: boolean; restartBase?: boolean }): Promise<PlanResult> {
   const now = args.now ?? new Date();
   const account = await db.account.findUnique({ where: { id: args.accountId }, select: { timezone: true } });
   if (!account) throw new PromoError('La cuenta no existe.');
@@ -256,7 +258,7 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   if (!promo) throw new PromoError('El producto no es de esta cuenta.');
   const settings = await loadPromoSettings(db, args.accountId);
   const today = startOfDay(now, account.timezone);
-  const result: PlanResult = { productId: promo.productId, name: promo.name, skipped: null, created: 0, updated: 0, repriced: 0, removed: 0, slots: 0 };
+  const result: PlanResult = { productId: promo.productId, name: promo.name, skipped: null, created: 0, updated: 0, repriced: 0, removed: 0, slots: 0, restarted: false };
   const rows = await db.promotionSlot.findMany({ where: { productId: promo.productId, finish: { gt: now } }, include: { items: true } });
   const existing = rows.map((s) => existingOf(s, now));
   let planned: PlannedSlot[] = [];
@@ -265,7 +267,7 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   else if (promo.options.length === 0) result.skipped = 'No tiene publicaciones en el canal.';
   else {
     const sold = await unitsLast90(db, promo.options.map((o) => o.publicationId), now);
-    planned = planSlots({
+    const base = {
       today,
       tags: promo.tags,
       rules: settings.rules,
@@ -274,8 +276,23 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
       campaigns: campaignInfos(promo.campaigns),
       hasSales: [...sold.values()].some((n) => n > 0),
       ...competitorMargins(promo, settings.rules.classify),
-      existing,
-    });
+    };
+    planned = planSlots({ ...base, existing });
+    if (args.restartBase) {
+      // La base en curso que armó el almanaque: si con las reglas de ahora le toca otra rentabilidad, se corta acá y
+      // la que sigue empieza ahora. El descuento del canal no se apaga: la nueva lo reemplaza al prenderse.
+      const running = rows.filter((s) => s.layer === 'BASE' && s.kind === 'OWN_DISCOUNT' && s.source !== 'MANUAL' && !s.cancelled && !hasNoEnd(s.finish) && s.start.getTime() <= now.getTime() && now.getTime() > today.getTime());
+      if (running.length > 0) {
+        const cut = existing.map((e) => (running.some((r) => r.id === e.id) ? { ...e, finish: now } : e));
+        const again = planSlots({ ...base, existing: cut });
+        const next = again.filter((s) => s.layer === 'BASE' && s.kind === 'OWN_DISCOUNT').sort((x, y) => x.start.getTime() - y.start.getTime())[0];
+        if (next && next.start.getTime() <= now.getTime() && running.some((r) => Number(r.targetMarginPct) !== next.targetMarginPct)) {
+          planned = again;
+          result.restarted = true;
+          if (!args.preview) await db.promotionSlot.updateMany({ where: { id: { in: running.map((r) => r.id) } }, data: { finish: now } });
+        }
+      }
+    }
   }
   // En Manual el almanaque es de la persona: rearmar no crea ni saca nada.
   if (promo.mode !== 'AUTO') return result;

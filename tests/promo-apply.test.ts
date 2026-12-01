@@ -129,6 +129,38 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(sent.map((s) => s.what)).toEqual(['discount', 'discount']);
   });
 
+  it('reiniciar la base: si cambia la rentabilidad, corta el tramo en curso y el descuento nuevo reemplaza al anterior sin apagarlo', async () => {
+    const { generatePlan } = await import('@/lib/promo/plan');
+    const { applyDue } = await import('@/lib/promo/apply');
+    const { savePromoSettings } = await import('@/lib/promo/settings');
+    await generatePlan(db, { accountId, productId, now });
+    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    const before = sent.map((s) => s.value);
+    sent.length = 0;
+    const later = new Date(now.getTime() + 3_600_000);
+    // Con las mismas reglas no hay nada que cortar.
+    expect(await generatePlan(db, { accountId, productId, now: later, restartBase: true })).toMatchObject({ restarted: false });
+    // Cambia la rentabilidad de la base: sin reiniciar, el tramo en curso sigue como está.
+    await savePromoSettings(db, { accountId, userId: null, rules: { recipes: { GROWING: { baseMarginPct: 21, baseSteps: [] } } } });
+    expect(await generatePlan(db, { accountId, productId, now: later, preview: true })).toMatchObject({ restarted: false });
+    // Con solo mostrar, lo dice y no guarda.
+    expect(await generatePlan(db, { accountId, productId, now: later, preview: true, restartBase: true })).toMatchObject({ restarted: true });
+    expect(await db.promotionSlot.count({ where: { productId, finish: later } })).toBe(0);
+    expect(await generatePlan(db, { accountId, productId, now: later, restartBase: true })).toMatchObject({ restarted: true });
+    const slots = await db.promotionSlot.findMany({ where: { productId, layer: 'BASE' }, orderBy: { start: 'asc' } });
+    expect(slots[0].finish).toEqual(later);
+    expect(slots[1].start).toEqual(later);
+    expect(Number(slots[1].targetMarginPct)).toBe(21);
+    const r = await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: new Date(later.getTime() + 60_000) });
+    expect(r.done.map((d) => [d.externalId, d.action, d.ok])).toEqual([
+      ['MLA1', 'ON', true],
+      ['MLA2', 'ON', true],
+    ]);
+    // Se mandó el descuento nuevo, más grande, y nunca un 0 para apagar el anterior.
+    expect(sent.map((s) => s.what)).toEqual(['discount', 'discount']);
+    sent.forEach((s, i) => expect(s.value).toBeGreaterThan(before[i]));
+  });
+
   it('sin tramo siguiente, al terminar se saca el descuento', async () => {
     const { generatePlan } = await import('@/lib/promo/plan');
     const { applyDue } = await import('@/lib/promo/apply');

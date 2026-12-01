@@ -34,8 +34,8 @@ import { kickPromotions } from '@/lib/promo/kick';
 // publicaciones las fotos de Registro de productos que quedaron listas, y al
 // final trae las ventas para la sección Ventas, con su envío y su pago, abre
 // las tareas de despachar y de reclamos, trae las publicaciones vendidas que
-// no están en la app, y manda las notificaciones. Las visitas de cada día se leen temprano, después de las preguntas. La llaman Vercel una vez por día
-// (vercel.json) y GitHub cada hora (.github/workflows/leer-canales.yml), con
+// no están en la app, y manda las notificaciones. Las visitas de cada día se leen temprano, después de las preguntas. La llama Vercel cada 5 minutos
+// (vercel.json), y GitHub de respaldo cuando arranca su horario (.github/workflows/leer-canales.yml), con
 // la clave CRON_SECRET. Cada pedido lee lo que alcanza en su tiempo; pending
 // dice si conviene llamar otra vez.
 
