@@ -3,7 +3,9 @@ import type { PrismaClient } from '@/generated/prisma/client';
 import { finalPriceOf, type InstallmentPlan } from '@/domain/pricing';
 import { marginAt, type Invite, type OptionEconomics } from '@/domain/promo/entry';
 import { readMode, readTags, TAG_GROUPS, type Mode, type PromoTags, type TagGroup } from '@/domain/promo/tags';
+import { brandKey, countedBrands } from '@/domain/promo/rules';
 import { competitorOwner, loadCompetitors } from '@/lib/competitors';
+import { loadPromoSettings } from './settings';
 import { loadOptionTable } from '@/lib/option-table';
 
 // Lo que hace falta de un producto para sus promociones: sus etiquetas, cada
@@ -206,9 +208,12 @@ export async function loadProductPromo(db: Db, accountId: string, productId: str
   let competitor: ProductPromo['competitor'] = null;
   if (heads.length > 0) {
     const owner = await competitorOwner(db, heads[0]);
-    const listed = owner ? await loadCompetitors(db, owner, { sellerName: true, title: true, listPrice: true, discountPct: true, surveyedAt: true }) : [];
+    const listed = owner ? await loadCompetitors(db, owner, { sellerName: true, title: true, listPrice: true, discountPct: true, surveyedAt: true, brand: true }) : [];
+    // Si la marca del producto tiene su lista de marcas que cuentan, el precio a igualar sale solo de esas.
+    const counted = countedBrands((await loadPromoSettings(db, accountId)).rules.classify, product.brand);
     for (const c of listed) {
       if (c.listPrice === null) continue;
+      if (counted && !counted.keys.has(brandKey(c.brand))) continue;
       const price = Math.round(finalPriceOf(Number(c.listPrice), Number(c.discountPct ?? 0)));
       if (price > 0 && (!competitor || price < competitor.price)) competitor = { price, seller: c.sellerName?.trim() || c.title, surveyedAt: c.surveyedAt };
     }

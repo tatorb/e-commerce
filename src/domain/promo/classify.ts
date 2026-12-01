@@ -19,6 +19,9 @@ export type ProductFacts = {
   // El precio para el comprador sin cuotas de hoy, y el del competidor más barato.
   flatPrice: number | null;
   competitorPrice: number | null;
+  // Con una lista de marcas que cuentan: cuáles son, y si tiene competidores cargados de otras marcas.
+  countedBrands?: string[] | null;
+  otherBrands?: boolean;
 };
 
 export type Proposal<T> = { value: T | null; why: string } | null;
@@ -41,11 +44,16 @@ export function proposeLifecycle(f: ProductFacts, rules: ClassifyRules): Proposa
 
 /** La competencia que propone la regla. Sin competidores cargados no propone nada: "sin competencia" se pone a mano. */
 export function proposeCompetition(f: ProductFacts, rules: ClassifyRules): Proposal<Competition> {
+  // Tiene competidores cargados, pero ninguno de las marcas que cuentan para su marca: no compite con nadie.
+  if (f.competitorPrice === null && f.countedBrands && f.otherBrands) {
+    return { value: 'NO_COMPETITION', why: `Ninguno de sus competidores cargados es de las marcas que cuentan (${f.countedBrands.join(', ')}).` };
+  }
   if (f.competitorPrice === null || f.flatPrice === null) return null;
+  const who = f.countedBrands ? `El competidor más barato de las marcas que cuentan (${f.countedBrands.join(', ')})` : 'El competidor más barato';
   const limit = f.flatPrice * (1 + rules.priceFightPct / 100);
   const gap = Math.round((f.competitorPrice / f.flatPrice - 1) * 1000) / 10;
   if (f.competitorPrice <= limit) {
-    return { value: 'PRICE_FIGHT', why: gap <= 0 ? `El competidor más barato está ${Math.abs(gap).toLocaleString('es-AR')} % por debajo del sin cuotas.` : `El competidor más barato está solo ${gap.toLocaleString('es-AR')} % por encima del sin cuotas.` };
+    return { value: 'PRICE_FIGHT', why: gap <= 0 ? `${who} está ${Math.abs(gap).toLocaleString('es-AR')} % por debajo del sin cuotas.` : `${who} está solo ${gap.toLocaleString('es-AR')} % por encima del sin cuotas.` };
   }
-  return { value: null, why: `El competidor más barato está ${gap.toLocaleString('es-AR')} % por encima del sin cuotas: no pelea por precio.` };
+  return { value: null, why: `${who} está ${gap.toLocaleString('es-AR')} % por encima del sin cuotas: no pelea por precio.` };
 }

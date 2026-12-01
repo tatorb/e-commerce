@@ -2,6 +2,7 @@ import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { finalPriceOf } from '@/domain/pricing';
 import { proposeCompetition, proposeLifecycle, type ProductFacts } from '@/domain/promo/classify';
 import { COMPETITION_LABEL, LIFECYCLE_LABEL, readMode, readTags, type Competition, type Lifecycle, type Mode, type TagGroup } from '@/domain/promo/tags';
+import { brandKey, countedBrands } from '@/domain/promo/rules';
 import { COST_SELECT, costLines } from '@/lib/costs';
 import { loadPromoSettings } from './settings';
 
@@ -84,6 +85,7 @@ export async function classifyAccount(
     select: {
       id: true,
       name: true,
+      brand: true,
       stockSince: true,
       promotion: true,
       ...COST_SELECT,
@@ -113,14 +115,23 @@ export async function classifyAccount(
   // La competencia de todos, en una sola consulta: la guardada en el producto y la guardada en sus publicaciones.
   const competitors = await db.competitorListing.findMany({
     where: { listPrice: { not: null }, OR: [{ productId: { in: products.map((p) => p.id) } }, { publicationId: { in: ids } }] },
-    select: { productId: true, publicationId: true, listPrice: true, discountPct: true },
+    select: { productId: true, publicationId: true, listPrice: true, discountPct: true, brand: true },
   });
   const productOf = new Map(products.flatMap((p) => p.publications.map((x) => [x.id, p.id] as const)));
   const cheapest = new Map<string, number>();
+  // Las marcas de la competencia que cuentan para la marca de cada producto, si su marca tiene lista.
+  const counted = new Map(products.map((p) => [p.id, countedBrands(rules, p.brand)] as const));
+  const others = new Set<string>();
   for (const c of competitors) {
     const owner = c.productId ?? (c.publicationId ? productOf.get(c.publicationId) : undefined);
     const price = Math.round(finalPriceOf(Number(c.listPrice), Number(c.discountPct ?? 0)));
-    if (owner && price > 0 && price < (cheapest.get(owner) ?? Infinity)) cheapest.set(owner, price);
+    if (!owner || !(price > 0)) continue;
+    const list = counted.get(owner);
+    if (list && !list.keys.has(brandKey(c.brand))) {
+      others.add(owner);
+      continue;
+    }
+    if (price < (cheapest.get(owner) ?? Infinity)) cheapest.set(owner, price);
   }
   const visitOf = new Map(firstVisits.map((v) => [v.publicationId, v._min.day]));
   const saleOf = new Map(firstSales.map((s) => [s.productId, s.first]));
@@ -151,12 +162,14 @@ export async function classifyAccount(
       stock: p.stockSince ? p.stock.reduce((n, s) => n + s.quantity, 0) : null,
       flatPrice: flat ? Math.round(finalPriceOf(Number(flat.channelCopy!.price), Number(flat.channelCopy!.discount ?? 0))) : null,
       competitorPrice: cheapest.get(p.id) ?? null,
+      countedBrands: counted.get(p.id)?.names ?? null,
+      otherBrands: others.has(p.id),
     };
     const tags = readTags(p.promotion);
     const manual = new Set((p.promotion?.manual ?? []) as TagGroup[]);
     const life = proposeLifecycle(facts, rules);
     const comp = proposeCompetition(facts, rules);
-    // "Sin competencia" solo se pone a mano: la regla no la saca.
+    // "Sin competencia" puesta a mano o por la regla: que el competidor esté lejos no la saca.
     const compKeeps = comp !== null && comp.value === null && tags.competition === 'NO_COMPETITION';
     // Sin costo no se sabe cuánto deja una oferta: sus publicaciones quedan afuera de todas.
     const costs = costLines(p).lines;

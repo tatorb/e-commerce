@@ -382,6 +382,48 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(await db.productPromotion.findUniqueOrThrow({ where: { productId } })).toMatchObject({ competition: 'PRICE_FIGHT' });
   });
 
+  it('con una lista de marcas que cuentan para la marca del producto, la competencia mira solo esas; y una etiqueta sacada a mano no vuelve', async () => {
+    const { classifyAccount } = await import('@/lib/promo/classify');
+    const { savePromoSettings } = await import('@/lib/promo/settings');
+    const { loadProductPromo } = await import('@/lib/promo/product');
+    const { setPromoTags } = await import('@/lib/promo/tags');
+    await db.product.update({ where: { id: productId }, data: { brand: 'RIK' } });
+    await db.productPromotion.update({ where: { productId }, data: { manual: [] } });
+    // Un competidor de segunda, mucho más barato, y uno de primera, mucho más caro.
+    await db.competitorListing.create({ data: { productId, title: 'Barato', brand: 'Akuro', listPrice: Math.round(listOf(0) * 0.5), position: 0 } });
+    await db.competitorListing.create({ data: { productId, title: 'De primera', brand: 'mahle', listPrice: Math.round(listOf(0) * 1.6), position: 1 } });
+    // Sin lista, pelea por precio contra el más barato de cualquier marca.
+    expect((await classifyAccount(db, { accountId, apply: false, now })).products[0].competition).toMatchObject({ proposed: 'PRICE_FIGHT' });
+    // Con la lista para RIK, solo cuenta el de primera, que está muy arriba: no pelea por precio.
+    await savePromoSettings(db, { accountId, userId: null, rules: { classify: { competitorBrands: { rik: ['Mahle', 'Perfect Circle'] } } } });
+    const far = (await classifyAccount(db, { accountId, apply: false, now })).products[0];
+    expect(far.competition).toMatchObject({ proposed: null });
+    expect(far.competition!.why).toContain('de las marcas que cuentan (Mahle, Perfect Circle)');
+    // El precio a igualar de "Pelea por precio" sale de la misma lista: el de primera, no el más barato.
+    await db.competitorListing.create({ data: { publicationId: flat, title: 'Barato', brand: 'Akuro', listPrice: 1000, position: 0 } });
+    await db.competitorListing.create({ data: { publicationId: flat, title: 'De primera', brand: 'Perfect Circle', listPrice: 9000, position: 1 } });
+    expect((await loadProductPromo(db, accountId, productId))!.competitor?.price).toBe(9000);
+    await db.competitorListing.deleteMany({ where: { publicationId: flat } });
+    // Si el de primera está cerca, sí pelea.
+    await db.competitorListing.updateMany({ where: { title: 'De primera' }, data: { listPrice: listOf(0) } });
+    expect((await classifyAccount(db, { accountId, apply: false, now })).products[0].competition).toMatchObject({ proposed: 'PRICE_FIGHT' });
+    // Sin ninguno de esas marcas en su tabla: sin competencia.
+    await db.competitorListing.deleteMany({ where: { title: 'De primera' } });
+    const none = (await classifyAccount(db, { accountId, apply: true, now })).products[0];
+    expect(none.competition).toMatchObject({ proposed: 'NO_COMPETITION' });
+    expect(await db.productPromotion.findUniqueOrThrow({ where: { productId } })).toMatchObject({ competition: 'NO_COMPETITION' });
+    // Otra marca de producto sigue mirando a todos.
+    await db.product.update({ where: { id: productId }, data: { brand: 'Persan' } });
+    expect((await classifyAccount(db, { accountId, apply: false, now })).products[0].competition).toMatchObject({ proposed: 'PRICE_FIGHT' });
+
+    // Sacar la etiqueta a mano la deja marcada como manual: la regla no la vuelve a poner.
+    await setPromoTags(db, { accountId, productIds: [productId], change: { competition: null }, userId: null });
+    expect(await db.productPromotion.findUniqueOrThrow({ where: { productId } })).toMatchObject({ competition: null, manual: expect.arrayContaining(['competition']) });
+    const again = await classifyAccount(db, { accountId, apply: true, now });
+    expect(again.products[0].competition).toMatchObject({ manual: true, changes: false });
+    expect((await db.productPromotion.findUniqueOrThrow({ where: { productId } })).competition).toBeNull();
+  });
+
   it('un producto nace en Manual con lo que ya tiene inscripto; pasa a Automático preguntando por lo que las reglas no incluirían, y vuelve a Manual con sus franjas', async () => {
     const { adoptExisting, clearManualPlan, modeConflicts, setMode } = await import('@/lib/promo/mode');
     const { generatePlan } = await import('@/lib/promo/plan');

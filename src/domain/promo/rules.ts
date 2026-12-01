@@ -67,12 +67,15 @@ const classifySchema = z.object({
   priceFightPct: z.number().min(0).max(100),
   // Cada cuántos días hay que volver a relevar los precios de la competencia.
   competitorDays: z.number().int().min(1).max(365),
+  // Por marca del producto (la de la ficha), las marcas de la competencia que cuentan: con lista, la regla y el precio
+  // objetivo de "Pelea por precio" miran solo los competidores de esas marcas. Sin lista, cuentan todos.
+  competitorBrands: z.record(z.string().trim().min(1).max(80), z.array(z.string().trim().min(1).max(80)).max(40)).default({}),
 });
 export type ClassifyRules = z.infer<typeof classifySchema>;
 
 // Calibrado con las ventas de una tienda de repuestos, donde vender pocas unidades es lo normal: madurada desde 3 en 90 días,
 // y "a liquidar" solo a mano. Lo que no vendió nada arranca como en crecimiento: un producto pasa a Automático porque alguien lo decide.
-const CLASSIFY: ClassifyRules = { newDays: 60, matureUnits90: 3, matureGrowthPct: 30, clearanceAuto: false, clearanceDays: 120, priceFightPct: 10, competitorDays: 14 };
+const CLASSIFY: ClassifyRules = { newDays: 60, matureUnits90: 3, matureGrowthPct: 30, clearanceAuto: false, clearanceDays: 120, priceFightPct: 10, competitorDays: 14, competitorBrands: {} };
 
 const timingSchema = z.object({
   // Hasta cuántos días adelante se arma el almanaque.
@@ -144,4 +147,22 @@ export function thresholdsProblem(t: Thresholds): string | null {
   if (t.floorMarginPct > t.healthyMarginPct) return 'El piso no puede ser más alto que la rentabilidad saludable.';
   if (t.healthyMarginPct > 500) return 'Revisá la rentabilidad saludable: es demasiado alta.';
   return null;
+}
+
+/** Cómo se compara una marca: sin mayúsculas, acentos ni espacios de más. */
+export const brandKey = (s: string | null | undefined) =>
+  (s ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+
+/** Las marcas de la competencia que cuentan para un producto de esa marca. Null: cuentan todas. */
+export function countedBrands(rules: ClassifyRules, productBrand: string | null | undefined): { keys: Set<string>; names: string[] } | null {
+  const mine = brandKey(productBrand);
+  if (!mine) return null;
+  const entry = Object.entries(rules.competitorBrands ?? {}).find(([brand]) => brandKey(brand) === mine);
+  if (!entry || entry[1].length === 0) return null;
+  return { keys: new Set(entry[1].map(brandKey)), names: entry[1] };
 }

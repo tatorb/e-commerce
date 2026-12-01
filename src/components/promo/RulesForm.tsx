@@ -47,6 +47,12 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
   const [classify, setClassify] = useState(() => Object.fromEntries(Object.entries(rules.classify).map(([k, v]) => [k, String(v)])) as Record<keyof PromoRules['classify'], string>);
   // Si la regla propone "a liquidar": apagado, esa etiqueta se pone solo a mano.
   const [clearanceAuto, setClearanceAuto] = useState(rules.classify.clearanceAuto);
+  // Una marca por renglón: "RIK: Mahle, Perfect Circle".
+  const [brands, setBrands] = useState(() =>
+    Object.entries(rules.classify.competitorBrands ?? {})
+      .map(([brand, list]) => `${brand}: ${list.join(', ')}`)
+      .join('\n'),
+  );
   const [timing, setTiming] = useState(() => Object.fromEntries(Object.entries(rules.timing).map(([k, v]) => [k, String(v)])) as Record<keyof PromoRules['timing'], string>);
   const setRecipe = (l: Lifecycle, patch: Partial<(typeof recipes)[Lifecycle]>) => setRecipes((r) => ({ ...r, [l]: { ...r[l], ...patch } }));
 
@@ -74,7 +80,22 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
             return [l, { base: r.base, baseMarginPct: margin(r.baseMarginPct), baseSteps: steps(r.steps), events: r.events, eventMarginPct: margin(r.eventMarginPct), peaks: r.peaks, peakMarginPct: margin(r.peakMarginPct), volume: r.volume }];
           }),
         ),
-        classify: { ...Object.fromEntries(Object.entries(classify).filter(([k]) => k !== 'clearanceAuto').map(([k, v]) => [k, num(v)])), clearanceAuto },
+        classify: {
+          ...Object.fromEntries(
+            Object.entries(classify)
+              .filter(([k]) => k !== 'clearanceAuto' && k !== 'competitorBrands')
+              .map(([k, v]) => [k, num(v)]),
+          ),
+          clearanceAuto,
+          competitorBrands: Object.fromEntries(
+            brands
+              .split('\n')
+              .map((line) => line.split(':'))
+              .filter((parts) => parts.length >= 2 && parts[0].trim())
+              .map(([brand, ...rest]) => [brand.trim(), rest.join(':').split(',').map((x) => x.trim()).filter(Boolean)] as const)
+              .filter(([, list]) => list.length > 0),
+          ),
+        },
         timing: Object.fromEntries(Object.entries(timing).map(([k, v]) => [k, num(v)])),
       };
       done(await saveRulesAction(accountSlug, patch as Parameters<typeof saveRulesAction>[1]).catch(() => null), 'Reglas guardadas. Valen desde el próximo armado del almanaque: lo que ya está prendido no se toca.');
@@ -197,6 +218,18 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
           </div>
           <Field label="Pelea por precio" suffix="%" value={classify.priceFightPct} onChange={(v) => setClassify((c) => ({ ...c, priceFightPct: v }))} hint="El competidor más barato está a este % o menos por encima del sin cuotas." />
           <Field label="Relevar la competencia" suffix="días" value={classify.competitorDays} onChange={(v) => setClassify((c) => ({ ...c, competitorDays: v }))} hint="Cada cuánto hay que volver a mirar los precios de la competencia." />
+          <label className="block space-y-1 text-sm sm:col-span-2">
+            <span className="font-medium">Marcas de competencia que cuentan</span>
+            <textarea
+              className="min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+              value={brands}
+              onChange={(e) => setBrands(e.target.value)}
+              placeholder="RIK: Mahle, Perfect Circle, NPR, Centrinel"
+            />
+            <span className="block text-xs text-muted-foreground">
+              Una marca de producto por renglón, con las marcas de la competencia contra las que se compara. Para esa marca, «Pelea por precio» mira solo los competidores cargados con esas marcas. Una marca sin renglón se compara contra todos.
+            </span>
+          </label>
         </div>
       </SectionCard>
 
