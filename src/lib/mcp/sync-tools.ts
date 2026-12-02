@@ -6,12 +6,15 @@ import { chooseFaces, readOne, runSyncStep, startSync, syncableStores, SyncError
 import { ConnectError } from '@/channels/connect';
 import { assignSaleOptions } from '@/lib/sale-options';
 import { loadSyncOverview } from '@/lib/queries/sync';
+import { recognizeCorrected } from './media-tools';
 import { McpToolError, accountArg, defineTool, findPublication, resolveAccount, when, type AccountRef, type McpContext } from './tool';
 
 // La sección Sincronización desde Claude: cómo va la lectura del canal, lo que
 // hay para elegir entre la app y el canal, elegir y pedir una lectura ahora.
 
 // El nombre de cada dato para Claude, y al revés.
+const flag = (v: unknown) => v === true || v === 'true';
+
 const FIELD_ARG = Object.fromEntries(FACE_FIELDS.map((f) => [FACE_FIELD_LABEL[f].toLowerCase(), f])) as Record<string, FaceField>;
 const FIELD_NAMES = Object.keys(FIELD_ARG) as [string, ...string[]];
 const clip = (s: string, n = 600) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -149,11 +152,13 @@ const syncNowTool = defineTool({
   section: 'sincronizacion',
   title: 'Leer ahora las publicaciones del canal',
   description:
-    'Como el botón Leer ahora de Sincronización: empieza una lectura de las publicaciones de la tienda en el canal, o sigue la que está en curso, y lee lo que alcanza en unos 40 segundos. Si no terminó, dice cuánto falta: volvé a llamarla para seguir, o dejala, que sigue sola con la lectura de cada hora. Con publicaciones, lee solo esas, enseguida y con su descripción, sin esperar la lectura completa: sirve para una que figura "Todavía no se leyó" o para ver ya algo que cambió allá. Solo lee: no sube nada al canal. Con varias tiendas, pasá la tienda.',
+    'Como el botón Leer ahora de Sincronización: empieza una lectura de las publicaciones de la tienda en el canal, o sigue la que está en curso, y lee lo que alcanza en unos 40 segundos. Si no terminó, dice cuánto falta: volvé a llamarla para seguir, o dejala, que sigue sola con la lectura de cada hora. Con publicaciones, lee solo esas, enseguida y con su descripción, sin esperar la lectura completa: sirve para una que figura "Todavía no se leyó" o para ver ya algo que cambió allá. Con reconocer_fotos_corregidas, después de leerlas compara sus fotos con las corregidas del producto (find_corrected_photos_in_channel). Solo lee: no sube nada al canal. Con varias tiendas, pasá la tienda.',
   input: z.object({
     cuenta: accountArg,
     tienda: z.string().optional().describe('El nombre de la tienda, si la cuenta tiene más de una.'),
     publicaciones: z.array(z.string().min(1)).min(1).max(30).optional().describe('Solo estas publicaciones: su código del canal, link o id, hasta 30.'),
+    reconocer_fotos_corregidas: z.union([z.boolean(), z.string()]).optional().describe('Con publicaciones: después de leerlas, compara sus fotos del canal con las corregidas del producto y guarda las que reconoce, como find_corrected_photos_in_channel.'),
+    solo_mostrar: z.union([z.boolean(), z.string()]).optional().describe('Con reconocer_fotos_corregidas: dice qué reconocería, sin guardar.'),
   }),
   readOnly: false,
   async run(ctx, args) {
@@ -188,7 +193,14 @@ const syncNowTool = defineTool({
       if (args.publicaciones.length === 1 && leidas[0]?.resultado === 'leída') {
         ctx.touched = { ...ctx.touched, publicationId: await findPublication(ctx.db, account.id, args.publicaciones[0]) };
       }
-      return { leidas, ...(quedan.length > 0 ? { quedan, aviso: 'No entraron todas en esta vuelta: volvé a llamar con la lista de quedan.' } : {}) };
+      // Con las fotos recién leídas: cuál es cada foto corregida que ya estaba en el canal, como en la lectura de cada hora.
+      let fotos: Record<string, unknown> | null = null;
+      if (flag(args.reconocer_fotos_corregidas)) {
+        const ids: string[] = [];
+        for (const ref of args.publicaciones) ids.push(await findPublication(ctx.db, account.id, ref).catch(() => ''));
+        fotos = await recognizeCorrected(ctx.db, ids.filter(Boolean), { dryRun: flag(args.solo_mostrar), budgetMs: 40_000 });
+      }
+      return { leidas, ...(fotos ? { fotos_corregidas_en_el_canal: fotos } : {}), ...(quedan.length > 0 ? { quedan, aviso: 'No entraron todas en esta vuelta: volvé a llamar con la lista de quedan.' } : {}) };
     }
     const stores = await syncableStores(ctx.db, account.id);
     if (stores.length === 0) throw new McpToolError('La cuenta no tiene una tienda conectada que se pueda leer. Se conecta en Conexión.');

@@ -617,6 +617,39 @@ const auditTool = defineTool({
   },
 });
 
+/** Compara las fotos del canal de todas las publicaciones de esos productos con sus corregidas, y lo cuenta. */
+export async function recognizeCorrected(db: PrismaClient, asked: string[], opts: { dryRun: boolean; budgetMs: number }) {
+  const products = await db.publication.findMany({ where: { id: { in: asked } }, select: { productId: true } });
+  const pubs = await db.publication.findMany({
+    where: { productId: { in: products.map((p) => p.productId) }, externalId: { not: null } },
+    select: { id: true },
+  });
+  const r = await findCorrectedPhotosInChannel(db, { publicationIds: pubs.map((p) => p.id), budgetMs: opts.budgetMs, dryRun: opts.dryRun, force: true });
+  const edits = await db.photoEdit.findMany({
+    where: { id: { in: [...new Set(r.scores.flatMap((x) => (x.editId ? [x.editId] : [])))] } },
+    select: { id: true, originalName: true },
+  });
+  const name = new Map(edits.map((e) => [e.id, e.originalName]));
+  const by = new Map<string, { publicacion: string | null; reconocidas: object[]; no_reconocidas: object[] }>();
+  for (const x of r.scores) {
+    const row = by.get(x.publicationId) ?? { publicacion: x.externalId, reconocidas: [], no_reconocidas: [] };
+    const hit = r.found.find((f) => f.publicationId === x.publicationId && f.photoId === x.photoId);
+    const line = { foto_en_el_canal: x.position, codigo_en_el_canal: x.photoId, ...(x.editId ? { corregida_mas_parecida: name.get(x.editId) ?? x.editId } : {}), diferencia: x.best, diferencia_con_la_segunda: x.second };
+    if (hit) row.reconocidas.push(line);
+    else row.no_reconocidas.push({ ...line, motivo: x.why ?? 'Otra foto del canal se parece más a esa corregida.' });
+    by.set(x.publicationId, row);
+  }
+  return {
+    listo: !r.pending,
+    ...(opts.dryRun ? { nota: 'No se guardó nada.' } : {}),
+    publicaciones_comparadas: r.checked,
+    fotos_reconocidas: r.found.length,
+    como_se_compara: `diferencia es de 0 (iguales) a 255. Se reconoce con ${SAME_MAX} o menos y ${MARGIN} o más de ventaja sobre la segunda.`,
+    publicaciones: [...by.values()],
+    ...(r.pending ? { quedan_por_comparar: 'No llegó a comparar todas: llamá de nuevo.' } : {}),
+  };
+}
+
 const findCorrectedTool = defineTool({
   name: 'find_corrected_photos_in_channel',
   section: ['pipeline', 'publicaciones'],
@@ -632,35 +665,7 @@ const findCorrectedTool = defineTool({
   async run(ctx, args) {
     const account = await resolveAccount(ctx, args.cuenta);
     const asked = [...new Set(await Promise.all(args.publicaciones.map((code) => resolvePublication(ctx, account.id, code))))];
-    const products = await ctx.db.publication.findMany({ where: { id: { in: asked } }, select: { productId: true } });
-    const pubs = await ctx.db.publication.findMany({
-      where: { productId: { in: products.map((p) => p.productId) }, externalId: { not: null } },
-      select: { id: true },
-    });
-    const r = await findCorrectedPhotosInChannel(ctx.db, { publicationIds: pubs.map((p) => p.id), budgetMs: 45_000, dryRun: args.solo_mostrar, force: true });
-    const edits = await ctx.db.photoEdit.findMany({
-      where: { id: { in: [...new Set(r.scores.flatMap((x) => (x.editId ? [x.editId] : [])))] } },
-      select: { id: true, originalName: true },
-    });
-    const name = new Map(edits.map((e) => [e.id, e.originalName]));
-    const by = new Map<string, { publicacion: string | null; reconocidas: object[]; no_reconocidas: object[] }>();
-    for (const x of r.scores) {
-      const row = by.get(x.publicationId) ?? { publicacion: x.externalId, reconocidas: [], no_reconocidas: [] };
-      const hit = r.found.find((f) => f.publicationId === x.publicationId && f.photoId === x.photoId);
-      const line = { foto_en_el_canal: x.position, codigo_en_el_canal: x.photoId, ...(x.editId ? { corregida_mas_parecida: name.get(x.editId) ?? x.editId } : {}), diferencia: x.best, diferencia_con_la_segunda: x.second };
-      if (hit) row.reconocidas.push(line);
-      else row.no_reconocidas.push({ ...line, motivo: x.why ?? 'Otra foto del canal se parece más a esa corregida.' });
-      by.set(x.publicationId, row);
-    }
-    return {
-      listo: !r.pending,
-      ...(args.solo_mostrar ? { nota: 'No se guardó nada.' } : {}),
-      publicaciones_comparadas: r.checked,
-      fotos_reconocidas: r.found.length,
-      como_se_compara: `diferencia es de 0 (iguales) a 255. Se reconoce con ${SAME_MAX} o menos y ${MARGIN} o más de ventaja sobre la segunda.`,
-      publicaciones: [...by.values()],
-      ...(r.pending ? { quedan_por_comparar: 'No llegó a comparar todas: llamá de nuevo.' } : {}),
-    };
+    return recognizeCorrected(ctx.db, asked, { dryRun: args.solo_mostrar, budgetMs: 45_000 });
   },
 });
 
