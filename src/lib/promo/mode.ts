@@ -119,7 +119,7 @@ async function manualSlots(db: Db, productId: string, now: Date) {
   return db.promotionSlot.findMany({ where: { productId, source: 'MANUAL', finish: { gt: now } }, include: { items: { include: { publication: { select: { externalId: true } } } } } });
 }
 
-/** Los grupos de campaña y si lleva base, según el plan que armarían las reglas con las etiquetas de ahora. */
+/** Los grupos de campaña y si lleva base, según el plan que armarían las reglas con las etiquetas de ahora. Con precio lleno no lleva base: el descuento propio que ya tiene se pregunta. */
 async function plannedBy(db: Db, accountId: string, promo: ProductPromo, now: Date): Promise<{ groups: Set<string>; base: boolean }> {
   const account = await db.account.findUniqueOrThrow({ where: { id: accountId }, select: { timezone: true } });
   const settings = settingsFor(await loadPromoSettings(db, accountId), promo.params);
@@ -136,7 +136,7 @@ async function plannedBy(db: Db, accountId: string, promo: ProductPromo, now: Da
     ...competitorMargins(promo, settings.rules.classify),
     existing: [],
   });
-  return { groups: new Set(planned.filter((s) => s.group).map((s) => s.group!)), base: planned.some((s) => s.kind === 'OWN_DISCOUNT') };
+  return { groups: new Set(planned.filter((s) => s.group).map((s) => s.group!)), base: planned.some((s) => s.kind === 'OWN_DISCOUNT') && !promo.params.fullPrice.value };
 }
 
 /**

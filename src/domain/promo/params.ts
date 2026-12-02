@@ -29,6 +29,8 @@ export type ResolvedParams = {
   healthyMarginPct: { value: number; from: ParamLevel };
   floorMarginPct: { value: number; from: ParamLevel };
   fullPrice: { value: boolean; from: ParamLevel | null };
+  // Si el piso cargado quedó más alto que la rentabilidad saludable de otro nivel y se bajó: el aviso para mostrar.
+  floorNote?: string | null;
 };
 
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
@@ -76,8 +78,13 @@ export function resolveParams(levels: { account: PromoParams; accountThresholds:
   const healthy = pick('healthyMarginPct') ?? { value: levels.accountThresholds.healthyMarginPct, from: 'cuenta' as const };
   let floor = pick('floorMarginPct') ?? { value: levels.accountThresholds.floorMarginPct, from: 'cuenta' as const };
   // El piso nunca queda arriba de lo saludable: si un nivel los cruza, vale lo saludable.
-  if (floor.value > healthy.value) floor = { value: healthy.value, from: healthy.from };
+  let floorNote: string | null = null;
+  if (floor.value > healthy.value) {
+    floorNote = `El piso cargado en ${floor.from === 'cuenta' ? 'la cuenta' : floor.from === 'marca' ? 'la marca' : 'el producto'} es de ${floor.value.toLocaleString('es-AR')} %, más alto que la rentabilidad saludable de ${healthy.value.toLocaleString('es-AR')} % que viene de ${healthy.from === 'cuenta' ? 'la cuenta' : healthy.from === 'marca' ? 'la marca' : 'el producto'}: vale ${healthy.value.toLocaleString('es-AR')} % como piso. Revisá cuál de los dos corregir.`;
+    floor = { value: healthy.value, from: healthy.from };
+  }
   return {
+    floorNote,
     maxDiscountPct: pick('maxDiscountPct') ?? { value: null, from: null },
     healthyMarginPct: healthy,
     floorMarginPct: floor,

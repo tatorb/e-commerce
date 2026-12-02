@@ -3,7 +3,7 @@ import { planLabel } from '@/domain/pricing';
 import { EVENT_TIERS, EVENT_TIER_LABEL, hasNoEnd, LAYER_LABEL } from '@/domain/promo/plan';
 import { COMPETITION_LABEL, LIFECYCLE_LABEL, OBJECTIVE_LABEL, PRIORITY_LABEL, tagsText, type Competition, type Lifecycle, type Priority, type PromoTags, type TagGroup } from '@/domain/promo/tags';
 import { applyDue, confirmBigDiscounts, dueActions, failedDiscountSwaps, pendingConfirmations, putBack, takeOut, type AppliedAction, type DueAction } from '@/lib/promo/apply';
-import { BIG_DISCOUNT_PCT, readParams, type ParamsPatch, type PromoParams, type ResolvedParams } from '@/domain/promo/params';
+import { BIG_DISCOUNT_PCT, brandKey, paramsProblem, patchParams, readParams, type ParamsPatch, type PromoParams, type ResolvedParams } from '@/domain/promo/params';
 import { listBrandParams, saveAccountParams, saveBrandParams, saveProductParams } from '@/lib/promo/params';
 import { previewPlan, type PlanPreview } from '@/lib/promo/preview';
 import { ITEM_STATE_LABEL } from '@/lib/promo/plan';
@@ -151,6 +151,7 @@ const paramsOut = (p: ResolvedParams) => ({
   rentabilidad_saludable_pct: { valor: p.healthyMarginPct.value, sale_de: p.healthyMarginPct.from },
   piso_pct: { valor: p.floorMarginPct.value, sale_de: p.floorMarginPct.from },
   precio_lleno: { valor: p.fullPrice.value, sale_de: p.fullPrice.from },
+  ...(p.floorNote ? { aviso_del_piso: p.floorNote } : {}),
 });
 
 /** Lo guardado en un nivel, con los nombres de la herramienta. */
@@ -445,6 +446,7 @@ const actionOut = (a: DueAction | AppliedAction) => ({
   ...(a.action === 'ON' && a.price !== null ? { precio_para_el_comprador: a.price } : {}),
   ...(a.action === 'ON' && a.marginPct !== null ? { rentabilidad_pct: a.marginPct } : {}),
   ...(a.action === 'ON' && a.capped ? { al_tope: true } : {}),
+  ...(a.action === 'OFF' && a.why ? { se_saca_antes_porque: a.why } : {}),
   ...(a.stock ? { unidades_reservadas: a.stock } : {}),
   ...('ok' in a ? { resultado: a.ok ? 'hecho' : 'no_se_pudo', ...(a.message ? { motivo: a.message } : {}) } : {}),
 });
@@ -840,7 +842,7 @@ const applyChanges = defineTool({
         const waiting = (await pendingConfirmations(ctx.db, { accountId: account.id, productIds })).filter((w) => !args.casilleros || args.casilleros.includes(w.itemId));
         if (!args.confirmar) return { vista_previa: true, por_confirmar: confirmOut(waiting, account), como_sigue: waiting.length > 0 ? 'Mostrale a la persona cada precio y su descuento. Con su confirmación, volvé a llamar con confirmar: true y los casilleros que aceptó.' : 'No hay descuentos grandes esperando confirmación.' };
         if (!args.casilleros) throw new McpToolError('Para confirmar, pasá los casilleros que la persona aceptó.');
-        const done = await confirmBigDiscounts(ctx.db, { accountId: account.id, itemIds: args.casilleros });
+        const done = await confirmBigDiscounts(ctx.db, { accountId: account.id, productIds, itemIds: args.casilleros });
         return { confirmados: done, aviso: 'Quedaron por entrar: la app los manda sola en su fecha, o ahora con accion lo_que_toca.' };
       }
       const needItems = args.accion !== 'lo_que_toca';
@@ -1103,6 +1105,10 @@ const setParams = defineTool({
       if (args.de_la_cuenta && (args.rentabilidad_saludable_pct !== undefined || args.piso_pct !== undefined)) throw new McpToolError('La rentabilidad saludable y el piso de la cuenta se cambian con update_promotion_settings.');
       const productIds = args.publicaciones ? await resolveProducts(ctx, account, { publicaciones: args.publicaciones }) : [];
       if (args.solo_mostrar) {
+        // La vista previa valida igual que al guardar: no muestra un almanaque con parámetros que después no se podrían guardar.
+        const tried = patchParams({}, patch);
+        const problem = paramsProblem(tried) ?? (tried.healthyMarginPct !== undefined && tried.floorMarginPct !== undefined && tried.floorMarginPct > tried.healthyMarginPct ? 'El piso no puede ser más alto que la rentabilidad saludable.' : null);
+        if (problem) throw new McpToolError(problem);
         if (!args.publicaciones) return { vista_previa: true, guardado: false, cambiaria: args.marca ? { marca: args.marca } : { cuenta: account.slug }, parametros: levelOut(readParams(Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== null)))), nota: 'Para ver el almanaque con estos parámetros, pasá publicaciones con solo_mostrar.' };
         const started = Date.now();
         const out = [];
@@ -1121,7 +1127,9 @@ const setParams = defineTool({
         saved = { productos: productIds.length, parametros_propios: rows[0] ?? null };
       } else if (args.marca) {
         saved = { marca: args.marca, parametros_de_la_marca: levelOut(await saveBrandParams(ctx.db, { accountId: account.id, brand: args.marca, patch, userId: ctx.userId })) };
-        affected = (await ctx.db.product.findMany({ where: { accountId: account.id, brand: { equals: args.marca.trim(), mode: 'insensitive' } }, select: { id: true } })).map((p) => p.id);
+        // La marca se compara como al heredar: sin mirar mayúsculas, acentos ni espacios de más.
+        const key = brandKey(args.marca);
+        affected = (await ctx.db.product.findMany({ where: { accountId: account.id, brand: { not: null } }, select: { id: true, brand: true } })).filter((p) => brandKey(p.brand) === key).map((p) => p.id);
       } else {
         saved = { cuenta: account.slug, parametros_de_la_cuenta: levelOut(await saveAccountParams(ctx.db, { accountId: account.id, patch, userId: ctx.userId })) };
         affected = (await ctx.db.product.findMany({ where: { accountId: account.id }, select: { id: true } })).map((p) => p.id);
@@ -1135,12 +1143,14 @@ const setParams = defineTool({
         await generatePlan(ctx.db, { accountId: account.id, productId });
         replanned++;
       }
+      // Los que no entraron en el tiempo quedan marcados: la corrida automática los rearma sola.
+      if (auto.length > replanned) await ctx.db.productPromotion.updateMany({ where: { productId: { in: auto.slice(replanned) } }, data: { replanAt: new Date() } });
       const waiting = await pendingConfirmations(ctx.db, { accountId: account.id, productIds: auto.slice(0, replanned) });
       return {
         guardado: true,
         ...(saved as object),
         almanaques_rearmados: replanned,
-        ...(auto.length > replanned ? { quedan_por_rearmar: auto.length - replanned, aviso: 'No entraron todos: rearmá el resto con generate_promotion_plan.' } : {}),
+        ...(auto.length > replanned ? { quedan_por_rearmar: auto.length - replanned, aviso: 'No entraron todos: el resto lo rearma sola la corrida automática, de a varios por vuelta. Para no esperar, generate_promotion_plan.' } : {}),
         ...(waiting.length > 0 ? { por_confirmar: confirmOut(waiting, account) } : {}),
         como_se_ve: 'get_promotions con una publicación del producto muestra los parámetros que le valen y de qué nivel sale cada uno.',
       };

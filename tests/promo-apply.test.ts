@@ -605,7 +605,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(low.rows.map((r) => [r.problem, r.warning?.includes('menos que el piso de 10 %')])).toEqual([[null, true], [null, true]]);
     // Lo que el canal no va a aceptar no entra: un descuento propio de menos de 5 %.
     const tiny = await quoteEnroll(db, { accountId, input: { productId, kind: 'OWN_DISCOUNT', rows: both('PCT', 3) }, now });
-    expect(tiny.rows.every((r) => r.problem?.includes('menos de 5 %'))).toBe(true);
+    expect(tiny.rows.every((r) => r.problem?.includes('más de 5 %'))).toBe(true);
     await expect(enrollManual(db, { accountId, input: { productId, kind: 'OWN_DISCOUNT', rows: both('PCT', 3) }, now })).rejects.toThrow('No se pudo inscribir ninguna');
     expect(await db.promotionSlot.count()).toBe(0);
 

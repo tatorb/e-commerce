@@ -136,9 +136,13 @@ export async function cancelSlot(
   args: { accountId: string; slotId: string; cancelled: boolean; takeOutNow?: boolean; why?: string | null; userId: string | null; now?: Date },
 ): Promise<{ takenOut: AppliedAction[] }> {
   const now = args.now ?? new Date();
-  const slot = await db.promotionSlot.findFirst({ where: { id: args.slotId, accountId: args.accountId }, include: { items: { select: { id: true, state: true } } } });
+  const slot = await db.promotionSlot.findFirst({ where: { id: args.slotId, accountId: args.accountId }, include: { items: { select: { id: true, state: true, fixed: true } } } });
   if (!slot) throw new PromoError('Esa franja ya no está en el almanaque.');
-  await db.promotionSlot.update({ where: { id: slot.id }, data: { cancelled: args.cancelled, source: 'MANUAL', ...(args.why !== undefined ? { note: args.why?.trim().slice(0, 300) || null } : {}) } });
+  // La que se saca queda como decidida a mano, para que el almanaque no la vuelva a armar. Al volver a ponerla, si la
+  // habían armado las reglas (ninguna publicación con precio cargado a mano), vuelve a ser de las reglas.
+  const mode = (await db.productPromotion.findUnique({ where: { productId: slot.productId }, select: { mode: true } }))?.mode;
+  const source = args.cancelled || mode !== 'AUTO' || slot.items.some((i) => i.fixed) ? 'MANUAL' : 'PLAN';
+  await db.promotionSlot.update({ where: { id: slot.id }, data: { cancelled: args.cancelled, source, ...(args.why !== undefined ? { note: args.why?.trim().slice(0, 300) || null } : {}) } });
   let takenOut: AppliedAction[] = [];
   if (args.cancelled && args.takeOutNow) {
     const inside = slot.items.filter((i) => i.state === 'ON' || i.state === 'SCHEDULED').map((i) => i.id);

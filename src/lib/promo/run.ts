@@ -58,17 +58,30 @@ export async function promotionsPass(db: Db, args: { budgetMs: number; trigger?:
     await db.promotionRun.updateMany({ where: { accountId: a.accountId, finishedAt: null, startedAt: { lte: stale } }, data: { finishedAt: new Date(), note: 'Se cortó por tiempo antes de terminar. La siguiente sigue desde donde quedó.' } });
     out.accounts++;
     const settings = await loadPromoSettings(db, a.accountId);
-    const run = await db.promotionRun.create({ data: { accountId: a.accountId, trigger: args.trigger ?? 'programada', paused: settings.paused }, select: { id: true } });
+    const run = await db.promotionRun.create({ data: { accountId: a.accountId, trigger: args.trigger ?? 'programada', paused: settings.paused }, select: { id: true, startedAt: true } });
+    // Si otra corrida arrancó en el mismo instante, sigue una sola: la que se anotó primero.
+    const rival = await db.promotionRun.findFirst({
+      where: { accountId: a.accountId, finishedAt: null, id: { not: run.id }, OR: [{ startedAt: { gt: stale, lt: run.startedAt } }, { startedAt: run.startedAt, id: { lt: run.id } }] },
+      select: { id: true },
+    });
+    if (rival) {
+      await db.promotionRun.delete({ where: { id: run.id } });
+      out.busy = true;
+      out.accounts--;
+      continue;
+    }
     const row = { due: 0, applied: 0, failed: 0, skipped: 0, remaining: 0, swept: 0, planned: 0, measured: 0 };
     const notes: string[] = [];
     let more = false;
     try {
       // 0. Los productos en Automático a los que les cambió el precio: su almanaque se rearma antes de mandar nada.
-      const replanned = await replanChangedPrices(db, { accountId: a.accountId, now, limit: 15, budgetMs: REPLAN_MS }).catch((e) => {
+      const unplanned: string[] = [];
+      const replanned = await replanChangedPrices(db, { accountId: a.accountId, now, limit: 15, budgetMs: REPLAN_MS, failed: unplanned }).catch((e) => {
         console.error('Promociones: no se pudo rearmar por un cambio de precio.', e instanceof Error ? e.message : e);
         return 0;
       });
-      if (replanned > 0) notes.push(`Se rearmó el almanaque de ${replanned} ${replanned === 1 ? 'producto' : 'productos'} por un cambio de precio.`);
+      if (replanned > 0) notes.push(`Se rearmó el almanaque de ${replanned} ${replanned === 1 ? 'producto' : 'productos'} por un cambio de precio o de parámetros.`);
+      if (unplanned.length > 0) notes.push(`No se pudo rearmar el almanaque de ${unplanned.length} ${unplanned.length === 1 ? 'producto' : 'productos'}: se vuelve a probar en el próximo armado general.`);
       row.planned += replanned;
       // 1. Prender y apagar lo que toca, en Manual y en Automático, salvo con el freno de emergencia puesto.
       if (settings.paused) notes.push('Con el freno de emergencia puesto: no se prende ni se apaga nada.');
@@ -114,14 +127,23 @@ export async function promotionsPass(db: Db, args: { budgetMs: number; trigger?:
           select: { productId: true },
           take: 200,
         });
+        let planFailed = 0;
         for (const p of old) {
           if (left() <= 0) {
             more = true;
             break;
           }
-          await generatePlan(db, { accountId: a.accountId, productId: p.productId, now }).catch((e) => console.error('Promociones: no se pudo armar el almanaque.', e instanceof Error ? e.message : e));
-          row.planned++;
+          try {
+            await generatePlan(db, { accountId: a.accountId, productId: p.productId, now });
+            row.planned++;
+          } catch (e) {
+            // El que falla no se reintenta en cada vuelta ni frena a los demás: se da por visto hasta el próximo armado general.
+            console.error('Promociones: no se pudo armar el almanaque.', p.productId, e instanceof Error ? e.message.slice(0, 300) : e);
+            await db.productPromotion.updateMany({ where: { productId: p.productId }, data: { plannedAt: now } });
+            planFailed++;
+          }
         }
+        if (planFailed > 0) notes.push(`No se pudo armar el almanaque de ${planFailed} ${planFailed === 1 ? 'producto' : 'productos'}: se vuelve a probar en el próximo armado general.`);
         // Un almanaque recién armado puede traer algo para hoy: lo manda la vuelta siguiente.
         if (row.planned > 0 && !settings.paused) more = true;
         // Las reservas que esperan la invitación del canal: se miran con las invitaciones recién leídas.

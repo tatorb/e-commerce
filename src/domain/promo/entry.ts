@@ -132,7 +132,8 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
   if (invite.minPrice === null && invite.maxPrice === null) return { in: false, reason: 'CHANNEL_ONLY', text: 'El canal no informa entre qué precios acepta: no se manda sin saberlo.', price: null, marginPct: null };
   // Eligiendo el precio: el que deja la rentabilidad buscada, dentro de lo que acepta el canal.
   // Con tope de descuento, nunca menos que el precio del tope.
-  const wanted = Math.max(priceForMargin(eco, args.targetMarginPct, invite.channelPct, listPrice)!, lowest ?? 0);
+  // Si la franja quedó con una rentabilidad buscada menor que el piso, vale el piso.
+  const wanted = Math.max(priceForMargin(eco, Math.max(args.targetMarginPct, args.floorMarginPct), invite.channelPct, listPrice)!, lowest ?? 0);
   // Lo más alto que acepta: su tope, o un peso menos que el precio publicado.
   // below: en una relámpago o una oferta del día el canal además pide quedar por debajo de lo que el comprador paga hoy.
   // Para que el canal lo tome como una oferta, tiene que mejorar ese precio por lo menos en el descuento mínimo que acepta.
@@ -142,7 +143,10 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
   if (lowest !== null && Number.isFinite(top) && campaignPrice(top) < lowest) return overCap(campaignPrice(top));
   if (wanted <= top) {
     const price = Math.max(wanted, invite.minPrice !== null ? Math.ceil(invite.minPrice) : 0);
-    return { in: true, capped: false, price, discountPct: null, marginPct: round2(at(price)!), note: null };
+    const margin = at(price)!;
+    // Ningún precio elegido por la app entra dejando menos que el piso.
+    if (margin < args.floorMarginPct) return { in: false, reason: 'BELOW_FLOOR', text: `A ${formatPrice(price)} deja ${pctText(margin)}: menos que el piso de ${pctText(args.floorMarginPct)}.`, price, marginPct: round2(margin) };
+    return { in: true, capped: false, price, discountPct: null, marginPct: round2(margin), note: null };
   }
   if (!Number.isFinite(top)) return { in: false, reason: 'CHANNEL_ONLY', text: 'El canal no informa entre qué precios acepta.', price: null, marginPct: null };
   const price = campaignPrice(top);
@@ -159,6 +163,8 @@ export const OWN_DISCOUNT_RANGE = { min: 5, max: 79.99 };
 // El descuento propio más chico que manda la app: el canal pide más de 5 %, y con 5 % justo lo rechaza
 // ("must be more than 5 Percent").
 export const OWN_DISCOUNT_SMALLEST = 5.01;
+/** Si ese descuento propio es menos de lo que acepta el canal, contando el redondeo del precio a pesos. */
+export const ownDiscountTooSmall = (listPrice: number, pct: number) => pct < OWN_DISCOUNT_SMALLEST || effectivePct(listPrice, dealPrice(listPrice, pct)) <= OWN_DISCOUNT_RANGE.min;
 
 /**
  * El descuento propio de la capa base: el % sobre el precio publicado que
@@ -175,7 +181,7 @@ export function decideOwnDiscount(args: { eco: OptionEconomics; targetMarginPct:
   // El descuento más grande que no baja de ese precio: el redondeo queda a favor de la tienda.
   let pct = pctUpToPrice(list, wanted) ?? 0;
   // La receta pide menos que el mínimo del canal: no se manda. Queda afuera con ese motivo.
-  if (pct < OWN_DISCOUNT_RANGE.min || effectivePct(list, dealPrice(list, pct)) < OWN_DISCOUNT_RANGE.min) {
+  if (ownDiscountTooSmall(list, pct)) {
     const text =
       pct > 0
         ? `Para dejar ${pctText(args.targetMarginPct)} hace falta un descuento de ${pctText(pct)}, menos que el ${pctText(OWN_DISCOUNT_RANGE.min)} que acepta el canal: no se manda.`
@@ -189,7 +195,7 @@ export function decideOwnDiscount(args: { eco: OptionEconomics; targetMarginPct:
   if (cap !== null && (pct > cap || dealPrice(list, pct) < capPrice(list, cap)!)) {
     const wantedPct = pct;
     pct = pctUpToPrice(list, capPrice(list, cap)!) ?? 0;
-    if (pct < OWN_DISCOUNT_RANGE.min || effectivePct(list, dealPrice(list, pct)) < OWN_DISCOUNT_RANGE.min) {
+    if (ownDiscountTooSmall(list, pct)) {
       return { in: false, reason: 'OVER_CAP', text: `La receta pide ${pctText(wantedPct)} y el tope de descuento es de ${pctText(cap)}, menos que el ${pctText(OWN_DISCOUNT_RANGE.min)} que acepta el canal: sin descuento propio.`, price: null, marginPct: null };
     }
     atCap = true;
@@ -203,7 +209,9 @@ export function decideOwnDiscount(args: { eco: OptionEconomics; targetMarginPct:
 }
 
 /** El descuento que resulta de verdad, con el precio con descuento ya redondeado a pesos. */
-export const effectivePct = (listPrice: number, deal: number) => (listPrice > 0 ? (1 - deal / listPrice) * 100 : 0);
+export function effectivePct(listPrice: number, deal: number): number {
+  return listPrice > 0 ? (1 - deal / listPrice) * 100 : 0;
+}
 
 /**
  * Un descuento por cantidad: lo que deja cada unidad cuando el comprador

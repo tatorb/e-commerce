@@ -567,6 +567,8 @@ export async function pushDrafts(
       }
       await accept(field, value, extra);
       if (field === 'price' && Number(app.discount) > 0) resendDiscount = true;
+      // Con otro precio u otra forma de cobro en el canal, el almanaque de promociones del producto se rearma en la próxima corrida.
+      if (field === 'price' || field === 'installments') await db.productPromotion.updateMany({ where: { productId: p.productId, mode: 'AUTO' }, data: { replanAt: now } });
       // Lo que quedó sin subir de los datos de catálogo, con su motivo.
       if (problems.length > 0) await reject(field, problems.join(' '));
     }

@@ -3155,6 +3155,8 @@ model ProductPromotion {
   why          Json      @default("{}")
   // Cuándo se armó su almanaque por última vez.
   plannedAt    DateTime?
+  // Quedó por rearmar desde ese momento: cambió su precio en el canal o los parámetros de su marca. Null: está al día.
+  replanAt     DateTime?
   // Los parámetros de promoción propios del producto: lo que no tiene lo hereda de su marca y de la cuenta.
   params       Json      @default("{}")
   updatedById  String?

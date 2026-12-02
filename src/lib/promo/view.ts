@@ -112,6 +112,8 @@ export type ProductGrid = {
 
 export function cellLabel(state: ItemState, capped: boolean, reason: OutReason | null): string {
   if (state === 'OUT') return reason ? `Afuera: ${OUT_REASON_LABEL[reason].toLowerCase()}` : 'Afuera';
+  // Prendido, pero las reglas ya lo marcaron para sacarlo en la próxima corrida.
+  if (state === 'ON' && reason) return `Adentro, se saca: ${OUT_REASON_LABEL[reason].toLowerCase()}`;
   if (capped && (state === 'PLANNED' || state === 'SCHEDULED' || state === 'ON')) return state === 'PLANNED' ? 'Por entrar, al tope' : `${ITEM_STATE_LABEL[state]}, al tope`;
   return ITEM_STATE_LABEL[state];
 }

@@ -1,7 +1,7 @@
 import type { PrismaClient } from '@/generated/prisma/client';
 import { formatPrice } from '@/domain/money';
 import { shares } from '@/domain/pricing';
-import { OWN_DISCOUNT_RANGE } from '@/domain/promo/entry';
+import { OWN_DISCOUNT_RANGE, ownDiscountTooSmall } from '@/domain/promo/entry';
 import { capPrice } from '@/domain/promo/params';
 import { hasNoEnd, layerOfType, NO_END, type Layer, type SlotKind } from '@/domain/promo/plan';
 import { quote, type Calc, type PriceBy } from '@/domain/promo/quote';
@@ -95,7 +95,7 @@ function quoteRow(args: { kind: EnrollKind; option: PromoOption; row: EnrollRow;
   if (kind === 'OWN_DISCOUNT') {
     // El canal toma el descuento en %: el más grande que no baja de ese precio.
     discountPct = pctUpToPrice(listPrice, q.price) ?? 0;
-    if (discountPct < OWN_DISCOUNT_RANGE.min) return no(`El canal no acepta un descuento propio de menos de ${pctText(OWN_DISCOUNT_RANGE.min)}.`);
+    if (ownDiscountTooSmall(listPrice, discountPct)) return no(`El canal pide un descuento propio de más de ${pctText(OWN_DISCOUNT_RANGE.min)}.`);
     if (discountPct > OWN_DISCOUNT_RANGE.max) return no('El canal no acepta un descuento propio de 80 % o más.');
     price = Math.round(listPrice * (1 - discountPct / 100));
   }

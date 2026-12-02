@@ -1,11 +1,13 @@
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { decideCampaign, decideOwnDiscount, decideVolume, marginAt, type Decision, type OutReason } from '@/domain/promo/entry';
+import { dealPrice } from '@/domain/promotions';
+import { formatPrice } from '@/domain/money';
 import { diffSlots, hasNoEnd, planSlots, type CalendarEvent, type ChannelCampaignInfo, type EventTier, type ExistingSlot, type Layer, type PlannedSlot, type SlotKind } from '@/domain/promo/plan';
 import { competitorOverPct, type ClassifyRules } from '@/domain/promo/rules';
 import { unitsLast90 } from '@/lib/sales/units';
 import { loadProductPromo, type ProductPromo, type PromoOption, type StoredCampaign } from './product';
 import { loadPromoSettings, PromoError, type PromoSettings } from './settings';
-import { BIG_DISCOUNT_PCT, discountOf } from '@/domain/promo/params';
+import { BIG_DISCOUNT_PCT, capPrice, discountOf } from '@/domain/promo/params';
 import { settingsFor } from './params';
 
 // El almanaque de un producto en la base: arma las franjas de hoy en adelante
@@ -168,7 +170,53 @@ export function decideItem(args: {
   return done(d, { ref: invite?.ref ?? null });
 }
 
+const pctText = (n: number) => `${(Math.round(n * 100) / 100).toLocaleString('es-AR')} %`;
+
+/** Los motivos por los que un descuento propio que ya está prendido se saca antes de que termine su franja. */
+export const TAKE_DOWN_REASONS: OutReason[] = ['BELOW_FLOOR', 'OVER_CAP', 'FULL_PRICE'];
+
+/**
+ * Un descuento propio que ya está prendido, mirado con el precio, el costo y los parámetros de ahora: si quedó
+ * dejando menos que el piso, pasando el tope de descuento, o el producto pasó a precio lleno, ya no vale. Null: sigue bien.
+ */
+export function runningOwnProblem(o: PromoOption, promo: ProductPromo, discountPct: number | null): { reason: OutReason; text: string } | null {
+  if (promo.params.fullPrice.value) return { reason: 'FULL_PRICE', text: 'Precio lleno: el producto ya no lleva descuento propio. Se saca.' };
+  const list = o.eco.listPrice;
+  if (list === null || !(list > 0) || discountPct === null || !(discountPct > 0)) return null;
+  const price = dealPrice(list, discountPct);
+  const lowest = capPrice(list, promo.params.maxDiscountPct.value);
+  if (lowest !== null && price < lowest) return { reason: 'OVER_CAP', text: `Con ${pctText(discountPct)} el comprador paga ${formatPrice(price)} y el tope de descuento de ${pctText(promo.params.maxDiscountPct.value!)} no deja bajar de ${formatPrice(lowest)}.` };
+  const margin = marginAt(o.eco, price, null, list);
+  const floor = promo.params.floorMarginPct.value;
+  if (margin !== null && margin < floor) return { reason: 'BELOW_FLOOR', text: `Con el precio y el costo de ahora, el ${pctText(discountPct)} que está prendido deja ${pctText(margin)}: menos que el piso de ${pctText(floor)}.` };
+  return null;
+}
+
 const sameNumber = (a: { toString(): string } | null, b: number | null) => (a === null || b === null ? a === null && b === null : Math.abs(Number(a.toString()) - b) < 0.005);
+
+/** Lo que deja hoy una forma de cobro que está por entrar a una franja armada a mano, con su aviso. No cambia lo que cargó la persona. */
+async function refreshManualItem(db: Db, args: { slot: SlotRow; item: SlotRow['items'][number]; promo: ProductPromo }): Promise<void> {
+  const { slot, item, promo } = args;
+  const o = promo.options.find((x) => x.publicationId === item.publicationId);
+  if (!o) return;
+  const invite = slot.group ? (promo.campaigns.find((c) => c.group === slot.group && c.publicationId === item.publicationId) ?? null) : null;
+  const list = invite?.listPrice ?? o.eco.listPrice;
+  const pct = item.discountPct === null ? null : Number(item.discountPct);
+  // El descuento propio va en %: su precio sigue al precio publicado.
+  const price = slot.kind === 'OWN_DISCOUNT' ? (list !== null && pct !== null ? dealPrice(list, pct) : null) : item.price === null ? null : Number(item.price);
+  if (price === null || list === null) return;
+  const margin = marginAt(o.eco, price, invite?.channelPct ?? null, list);
+  const floor = promo.params.floorMarginPct.value;
+  const lowest = capPrice(list, promo.params.maxDiscountPct.value);
+  const warnings = [
+    margin === null ? 'No tiene el costo cargado: no se sabe cuánto deja.' : margin < floor ? `Deja ${pctText(margin)}, menos que el piso de ${pctText(floor)}.` : null,
+    lowest !== null && price < lowest ? `Supera el tope de descuento de ${pctText(promo.params.maxDiscountPct.value!)}: con el tope no bajaría de ${formatPrice(lowest)}.` : null,
+  ].filter(Boolean);
+  const text = warnings.length > 0 ? warnings.join(' ') : null;
+  const rounded = margin === null ? null : Math.round(margin * 100) / 100;
+  if (sameNumber(item.price, price) && sameNumber(item.marginPct, rounded) && item.reasonText === text) return;
+  await db.promotionSlotItem.update({ where: { id: item.id }, data: { price, marginPct: rounded, reasonText: text } });
+}
 
 /** Guarda lo decidido para cada forma de cobro de una franja. Lo que ya se hizo en el canal o se sacó a mano no se pisa. */
 export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: ProductPromo; settings: PromoSettings; now: Date; redecide?: boolean; reset?: boolean }): Promise<void> {
@@ -177,6 +225,9 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
   // con las reglas. Solo se mira si el canal ya la muestra adentro o anotada.
   if (!(args.redecide ?? slot.source !== 'MANUAL')) {
     for (const item of slot.items) {
+      // Lo que está por entrar con el precio que cargó la persona: se guarda lo que deja con el costo de ahora y, si
+      // quedó bajo el piso o pasando el tope, el aviso. No se frena: a mano decide la persona.
+      if (item.state === 'PLANNED') await refreshManualItem(db, { slot, item, promo });
       if (!slot.group || item.state === 'ENDED' || item.state === 'OUT') continue;
       const invite = promo.campaigns.find((c) => c.group === slot.group && c.publicationId === item.publicationId);
       if (!invite) continue;
@@ -204,6 +255,25 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
     const rejected = prev && ((prev.state === 'OUT' && prev.reason === 'REJECTED') || prev.state === 'FAILED');
     if (rejected && !args.reset) continue;
     const d = decideItem({ slot: { kind: slot.kind as SlotKind, group: slot.group, targetMarginPct: Number(slot.targetMarginPct) }, option: o, promo, settings });
+    // Un descuento propio que ya está prendido se vuelve a mirar con el precio, el costo y los parámetros de ahora.
+    // Si quedó bajo el piso o pasando el tope, entra de nuevo con lo que dan las reglas; si las reglas ya no lo
+    // llevan, queda marcado para sacarlo del canal en la próxima corrida.
+    if (prev && prev.state === 'ON' && slot.kind === 'OWN_DISCOUNT' && promo.mode === 'AUTO') {
+      const problem = runningOwnProblem(o, promo, prev.discountPct === null ? null : Number(prev.discountPct));
+      if (problem === null) {
+        if (prev.reason !== null && TAKE_DOWN_REASONS.includes(prev.reason as OutReason)) await db.promotionSlotItem.update({ where: { id: prev.id }, data: { reason: null, reasonText: null, nextTryAt: null } });
+        continue;
+      }
+      if (d.state === 'PLANNED') {
+        await db.promotionSlotItem.update({
+          where: { id: prev.id },
+          data: { state: 'PLANNED', capped: d.capped, reason: null, reasonText: d.reasonText, price: d.price, discountPct: d.discountPct, marginPct: d.marginPct, appliedAt: null, attempts: 0, lastError: null, nextTryAt: null, confirmNeeded: Boolean(d.big) && !(prev.confirmedPrice != null && d.price !== null && d.price >= Number(prev.confirmedPrice)) },
+        });
+      } else if (prev.reason !== problem.reason || prev.reasonText !== problem.text) {
+        await db.promotionSlotItem.update({ where: { id: prev.id }, data: { reason: problem.reason, reasonText: problem.text, nextTryAt: null } });
+      }
+      continue;
+    }
     // Lo que la app ya mandó sigue como quedó, salvo que el canal ya lo muestre adentro o anotado.
     const applied = prev?.appliedAt != null;
     if (applied && d.state !== 'ON' && d.state !== 'SCHEDULED') continue;
@@ -329,7 +399,7 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   const fields = (s: PlannedSlot) => ({ layer: s.layer, kind: s.kind, group: s.group, name: s.name, eventId: s.eventId, start: s.start, finish: s.finish, targetMarginPct: s.targetMarginPct });
   for (const u of diff.update) await db.promotionSlot.update({ where: { id: u.id }, data: fields(u.slot) });
   for (const s of diff.create) await db.promotionSlot.create({ data: { accountId: args.accountId, productId: promo.productId, ...fields(s) } });
-  await db.productPromotion.upsert({ where: { productId: promo.productId }, create: { productId: promo.productId, plannedAt: now }, update: { plannedAt: now } });
+  await db.productPromotion.upsert({ where: { productId: promo.productId }, create: { productId: promo.productId, plannedAt: now }, update: { plannedAt: now, replanAt: null } });
   await evaluateProduct(db, { promo, settings, now, reset: true });
   return result;
 }
@@ -344,10 +414,12 @@ export async function evaluateProduct(db: Db, args: { promo: ProductPromo; setti
 }
 
 /**
- * Rearma el almanaque de los productos en Automático a los que se les guardó un precio después del último armado:
- * sus casilleros quedan decididos con el precio nuevo, listos para la próxima corrida. productIds: solo esos.
+ * Rearma el almanaque de los productos en Automático que quedaron por rearmar: se les guardó un precio después del
+ * último armado, cambió su precio en el canal, o cambiaron los parámetros de su marca. Sus casilleros quedan decididos
+ * con lo nuevo, listos para la próxima corrida. productIds: solo esos. Un producto que falla no frena a los demás:
+ * queda anotado en failed y se vuelve a probar en el próximo armado general.
  */
-export async function replanChangedPrices(db: Db, args: { accountId: string; productIds?: string[]; now?: Date; limit?: number; budgetMs?: number }): Promise<number> {
+export async function replanChangedPrices(db: Db, args: { accountId: string; productIds?: string[]; now?: Date; limit?: number; budgetMs?: number; failed?: string[] }): Promise<number> {
   const now = args.now ?? new Date();
   const started = Date.now();
   const rows = await db.$queryRaw<{ productId: string }[]>`
@@ -355,18 +427,29 @@ export async function replanChangedPrices(db: Db, args: { accountId: string; pro
     FROM product_promotions pp
     JOIN products pr ON pr.id = pp."productId"
     WHERE pr."accountId" = ${args.accountId} AND pp.mode = 'AUTO' AND pp.lifecycle IS NOT NULL AND pp."plannedAt" IS NOT NULL
-      AND EXISTS (
-        SELECT 1 FROM price_decisions d JOIN publications pu ON pu.id = d."publicationId"
-        WHERE pu."productId" = pp."productId" AND d."decidedAt" > pp."plannedAt"
+      AND (
+        pp."replanAt" IS NOT NULL
+        OR EXISTS (
+          SELECT 1 FROM price_decisions d JOIN publications pu ON pu.id = d."publicationId"
+          WHERE pu."productId" = pp."productId" AND d."decidedAt" > pp."plannedAt"
+        )
       )
-    LIMIT ${args.limit ?? 50}`;
+    ORDER BY pp."replanAt" ASC NULLS LAST
+    LIMIT ${args.productIds ? 5000 : (args.limit ?? 50)}`;
   const ids = rows.map((r) => r.productId).filter((id) => !args.productIds || args.productIds.includes(id));
   let done = 0;
   for (const productId of ids) {
     // Lo que no entra en el tiempo lo rearma la vuelta siguiente.
     if (args.budgetMs !== undefined && Date.now() - started > args.budgetMs) break;
-    await generatePlan(db, { accountId: args.accountId, productId, now });
-    done++;
+    try {
+      await generatePlan(db, { accountId: args.accountId, productId, now });
+      done++;
+    } catch (e) {
+      // No se queda reintentando el mismo en cada vuelta: se da por visto hasta el próximo armado general.
+      console.error('Promociones: no se pudo rearmar un almanaque.', productId, e instanceof Error ? e.message.slice(0, 300) : e);
+      await db.productPromotion.updateMany({ where: { productId }, data: { plannedAt: now, replanAt: null } });
+      args.failed?.push(productId);
+    }
   }
   return done;
 }

@@ -16,7 +16,7 @@ import type { PriceBy } from '@/domain/promo/quote';
 import { enrollManual, repriceManual, type EnrollKind } from '@/lib/promo/enroll';
 import { clearManualPlan, modeConflicts, setMode } from '@/lib/promo/mode';
 import { loadPromoSettings, PromoError, savePromoSettings } from '@/lib/promo/settings';
-import type { ParamsPatch } from '@/domain/promo/params';
+import { brandKey, type ParamsPatch } from '@/domain/promo/params';
 import { saveBrandParams, saveProductParams } from '@/lib/promo/params';
 import { refreshPublications, sweepInvitations } from '@/lib/promo/sweep';
 import { setOptionsExcluded, setPromoTags } from '@/lib/promo/tags';
@@ -224,7 +224,8 @@ export async function classifyProductAction(accountSlug: string, productId: stri
 
 /** Relee del canal las invitaciones de un producto. */
 export async function refreshProductAction(accountSlug: string, productId: string) {
-  return act(accountSlug, { section: 'promociones', level: 'read' }, async ({ account }) =>
+  // Leer las invitaciones rearma el almanaque del producto: pide el permiso de cambiar Promociones.
+  return act(accountSlug, { section: 'promociones', does: 'Releyó las invitaciones de un producto y rearmó su almanaque', productId }, async ({ account }) =>
     guarded(async () => {
       const pubs = await prisma.publication.findMany({
         where: { product: { accountId: account.id }, productId: String(productId), externalId: { not: null }, channelStatus: { notIn: ['CLOSED', 'DELETED'] }, channelCopy: { is: { missingSince: null } } },
@@ -412,7 +413,7 @@ export async function deleteEventAction(accountSlug: string, id: string) {
 /**
  * Cambia los parámetros de promoción del producto, o los de su marca: un valor
  * lo pone y null vuelve a heredar. Rearma el almanaque del producto si está en
- * Automático; los demás de la marca se rearman en su próximo armado.
+ * Automático; los demás de la marca los rearma la corrida automática.
  */
 export async function saveParamsAction(accountSlug: string, productId: string, level: 'producto' | 'marca', patch: ParamsPatch) {
   return act(accountSlug, { section: 'promociones', does: level === 'marca' ? 'Cambió los parámetros de promoción de una marca' : 'Cambió los parámetros de promoción de un producto', productId }, async ({ account, user }) =>
@@ -422,6 +423,10 @@ export async function saveParamsAction(accountSlug: string, productId: string, l
       if (level === 'marca') {
         if (!product.brand?.trim()) throw new PromoError('El producto no tiene marca en la ficha.');
         await saveBrandParams(prisma, { accountId: account.id, brand: product.brand, patch, userId: user.id });
+        // Los demás productos de la marca en Automático quedan marcados: la corrida automática los rearma sola.
+        const key = brandKey(product.brand);
+        const same = (await prisma.product.findMany({ where: { accountId: account.id, brand: { not: null }, id: { not: product.id } }, select: { id: true, brand: true } })).filter((p) => brandKey(p.brand) === key).map((p) => p.id);
+        if (same.length > 0) await prisma.productPromotion.updateMany({ where: { productId: { in: same }, mode: 'AUTO' }, data: { replanAt: new Date() } });
       } else await saveProductParams(prisma, { accountId: account.id, productId: product.id, patch, userId: user.id });
       if (product.promotion?.mode === 'AUTO' && product.promotion.lifecycle) await generatePlan(prisma, { accountId: account.id, productId: product.id });
       refresh(account.slug);
@@ -430,12 +435,18 @@ export async function saveParamsAction(accountSlug: string, productId: string, l
   );
 }
 
-/** Confirma los descuentos grandes de esos casilleros: quedan para que la app los mande en su fecha. */
-export async function confirmBigDiscountsAction(accountSlug: string, productId: string, itemIds: string[]) {
-  return act(accountSlug, { section: 'promociones', does: 'Confirmó descuentos grandes de promociones', productId }, async ({ account }) =>
+/**
+ * Confirma los descuentos grandes de esos casilleros de ese producto: quedan para que la app los mande en su fecha.
+ * Es dar el visto bueno para mandar al canal: pide el permiso de subir. seen: el precio que la persona vio de cada uno;
+ * el que mientras tanto bajó no se confirma.
+ */
+export async function confirmBigDiscountsAction(accountSlug: string, productId: string, itemIds: string[], seen: Record<string, number | null> = {}) {
+  return act(accountSlug, { section: ['subir'], does: 'Confirmó descuentos grandes de promociones', productId }, async ({ account }) =>
     guarded(async () => {
-      const confirmed = await confirmBigDiscounts(prisma, { accountId: account.id, itemIds: itemIds.map(String) });
+      const ids = itemIds.map(String);
+      const confirmed = await confirmBigDiscounts(prisma, { accountId: account.id, productIds: [String(productId)], itemIds: ids, seen });
       refresh(account.slug);
+      if (confirmed < ids.length) throw new PromoError(confirmed === 0 ? 'No se confirmó ninguno: cambiaron desde que los viste. Miralos de nuevo.' : `Se confirmaron ${confirmed} de ${ids.length}: los demás cambiaron desde que los viste. Miralos de nuevo.`);
       return { confirmed };
     }),
   );

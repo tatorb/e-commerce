@@ -714,8 +714,8 @@ export const mercadolibrePublisher: ChannelPublisher = {
     const deal = dealPrice(listPrice, pct);
     if (pct !== 0 && !(deal > 0 && deal < listPrice)) throw new PublishError('Falta el precio publicado para calcular el descuento.');
     // Con el redondeo a pesos puede quedar debajo del mínimo: Mercado Libre lo rechaza (MINIMUM_DISCOUNT_PERCENT). No se manda.
-    if (pct !== 0 && (1 - deal / listPrice) * 100 < DISCOUNT_RANGE.min) {
-      throw new PublishError(`No se mandó el descuento: con el precio redondeado queda en menos del ${DISCOUNT_RANGE.min} % que acepta Mercado Libre.`);
+    if (pct !== 0 && (1 - deal / listPrice) * 100 <= DISCOUNT_RANGE.min) {
+      throw new PublishError(`No se mandó el descuento: con el precio redondeado no queda en más del ${DISCOUNT_RANGE.min} %, que es lo que pide Mercado Libre.`);
     }
     const id = encodeURIComponent(externalId);
     try {

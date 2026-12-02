@@ -119,21 +119,49 @@ export async function previewPlan(db: Db, args: { accountId: string; productId: 
   const diff = diffSlots(existing, planned);
   result.removed = diff.remove.length;
   const final: { slot: PlannedSlot; change: PreviewSlot['change'] }[] = [];
+  // De las franjas que ya están, lo guardado en cada casillero: lo que ya se mandó, lo confirmado y lo cargado a mano.
+  const stored = new Map<PlannedSlot, (typeof rows)[number]>();
   for (const r of rows) {
     if (diff.remove.includes(r.id) || r.cancelled) continue;
     const u = diff.update.find((x) => x.id === r.id);
     const before: PlannedSlot = { layer: r.layer as Layer, kind: r.kind as SlotKind, group: r.group, name: r.name, eventId: r.eventId, start: r.start, finish: r.finish, targetMarginPct: Number(r.targetMarginPct) };
     const changed = u && (u.slot.start.getTime() !== r.start.getTime() || u.slot.finish.getTime() !== r.finish.getTime() || u.slot.targetMarginPct !== Number(r.targetMarginPct));
-    final.push({ slot: u ? u.slot : before, change: changed ? 'cambia' : 'sigue' });
+    const slot = u ? u.slot : before;
+    stored.set(slot, r);
+    final.push({ slot, change: changed ? 'cambia' : 'sigue' });
   }
   for (const s of diff.create) final.push({ slot: s, change: 'nueva' });
   final.sort((a, b) => a.slot.start.getTime() - b.slot.start.getTime());
   const live = promo.options.filter((o) => o.status !== 'CLOSED' && o.status !== 'DELETED');
   for (const { slot, change } of final) {
-    const items = live.map((o): PreviewItem => {
+    const row = stored.get(slot);
+    const items = live.flatMap((o): PreviewItem[] => {
+      const prev = row?.items.find((i) => i.publicationId === o.publicationId);
+      // Una franja armada a mano, y lo que ya se mandó o se sacó a mano, no lo vuelven a decidir las reglas: va como está guardado.
+      if (row && (row.source === 'MANUAL' || (prev && (prev.appliedAt !== null || prev.state === 'ENDED' || prev.reason === 'MANUAL')))) {
+        if (!prev) return [];
+        const price = prev.price === null ? null : Number(prev.price);
+        const inside = prev.state !== 'OUT' && prev.state !== 'FAILED';
+        return [{
+          publicationId: o.publicationId,
+          externalId: o.externalId,
+          measure: o.measure,
+          plan: o.plan,
+          listPrice: o.eco.listPrice,
+          state: prev.state as ItemState,
+          price: inside ? price : null,
+          discountPct: inside ? discountOf(o.eco.listPrice, price) : null,
+          marginPct: prev.marginPct === null ? null : Number(prev.marginPct),
+          reason: prev.reason as OutReason | null,
+          text: prev.reasonText,
+          big: prev.confirmNeeded && prev.state === 'PLANNED',
+        }];
+      }
       const d = decideItem({ slot: { kind: slot.kind, group: slot.group, targetMarginPct: slot.targetMarginPct }, option: o, promo: promo!, settings });
       const inside = d.state !== 'OUT';
-      return {
+      // Lo que la persona ya confirmó a ese precio o a uno más bajo no vuelve a esperar confirmación.
+      const confirmed = prev?.confirmedPrice != null && d.price !== null && d.price >= Number(prev.confirmedPrice);
+      return [{
         publicationId: o.publicationId,
         externalId: o.externalId,
         measure: o.measure,
@@ -145,8 +173,8 @@ export async function previewPlan(db: Db, args: { accountId: string; productId: 
         marginPct: d.marginPct,
         reason: d.reason,
         text: d.reasonText,
-        big: Boolean(d.big),
-      };
+        big: Boolean(d.big) && !confirmed,
+      }];
     });
     result.toConfirm += items.filter((i) => i.big).length;
     result.slots.push({ change, layer: slot.layer, kind: slot.kind, group: slot.group, name: slot.name, start: slot.start, finish: slot.finish, targetMarginPct: slot.targetMarginPct, items });

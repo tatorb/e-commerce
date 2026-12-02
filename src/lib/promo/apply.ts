@@ -5,7 +5,8 @@ import type { SlotKind } from '@/domain/promo/plan';
 import { CampaignError, sendCampaignNow } from '@/lib/channel-campaigns';
 import { pushDrafts, PushError } from '@/lib/channel-push';
 import { changeVolumeItems, VolumeError } from '@/lib/volume-campaigns';
-import { evaluateProduct, type ItemState } from './plan';
+import { evaluateProduct, TAKE_DOWN_REASONS, type ItemState } from './plan';
+import type { OutReason } from '@/domain/promo/entry';
 import { loadProductPromo, type ProductPromo } from './product';
 import { LOW_DISCOUNT_TEXT } from '@/channels/publish-types';
 import { loadPromoSettings, PromoError } from './settings';
@@ -53,6 +54,8 @@ export type DueAction = {
   externalId: string | null;
   // ON: prender; OFF: apagar.
   action: 'ON' | 'OFF';
+  // Al apagar: por qué se saca antes de que termine la franja. Null: terminó la franja.
+  why: string | null;
   kind: SlotKind;
   layer: string;
   name: string;
@@ -83,7 +86,11 @@ function loadItems(db: Db, where: { accountId: string; productIds?: string[]; it
   });
 }
 
+/** Un descuento propio prendido que las reglas marcaron para sacar antes de que termine su franja. */
+const takenDown = (i: ItemRow) => i.state === 'ON' && i.slot.kind === 'OWN_DISCOUNT' && i.reason !== null && TAKE_DOWN_REASONS.includes(i.reason as OutReason);
+
 const actionOf = (i: ItemRow, action: 'ON' | 'OFF', now: Date = new Date()): DueAction => ({
+  why: action === 'OFF' && takenDown(i) && i.slot.finish > now ? (i.reasonText ?? 'Ya no cumple las reglas.') : null,
   current: action === 'OFF' || i.slot.start <= now,
   itemId: i.id,
   slotId: i.slotId,
@@ -136,7 +143,8 @@ export async function dueActions(
   }
   const out: DueAction[] = [];
   // El descuento propio que le toca ahora a cada publicación: si empieza uno, el que termina no hace falta apagarlo.
-  const ownStarting = new Set(items.filter((i) => i.slot.kind === 'OWN_DISCOUNT' && i.state === 'PLANNED' && !i.slot.cancelled && i.slot.start <= now && i.slot.finish > now).map((i) => i.publicationId));
+  // Uno que espera confirmación no cuenta: mientras nadie lo confirme no entra, y el anterior se apaga en su fecha.
+  const ownStarting = new Set(items.filter((i) => i.slot.kind === 'OWN_DISCOUNT' && i.state === 'PLANNED' && !i.confirmNeeded && !i.slot.cancelled && i.slot.start <= now && i.slot.finish > now).map((i) => i.publicationId));
   for (const i of items) {
     const s = i.slot;
     if (i.state === 'PLANNED') {
@@ -157,6 +165,11 @@ export async function dueActions(
         if (deadline && deadline.getTime() - DAY < from.getTime()) from = new Date(deadline.getTime() - DAY);
       }
       if (args.force || from <= now) out.push(actionOf(i, 'ON', now));
+    } else if (takenDown(i) && s.finish > now) {
+      // Quedó bajo el piso, pasando el tope o con precio lleno: se saca del canal sin esperar a que termine la franja.
+      if (i.nextTryAt && i.nextTryAt > now && !args.force) continue;
+      if (ownStarting.has(i.publicationId)) continue;
+      out.push(actionOf(i, 'OFF', now));
     } else if ((i.state === 'ON' || i.state === 'SCHEDULED') && s.finish <= now) {
       // Una salida que el canal rechazó espera su plazo antes de volver a pedirse.
       if (i.nextTryAt && i.nextTryAt > now && !args.force) continue;
@@ -265,9 +278,16 @@ export async function applyDue(
       if (!inside) await log(db, { ...ctx, publicationId: a.publicationId, slotItemId: a.itemId, kind: 'SKIP', text: `${a.name}: no se prendió. ${why}`, auto: args.auto });
       return;
     }
+    if (a.action === 'ON' && item.confirmNeeded) {
+      // Al volver a mirar con el precio y el costo de ahora quedó un descuento grande: espera que una persona lo confirme.
+      const why = 'Es un descuento grande y el producto no tiene tope: espera confirmación.';
+      result.skipped.push({ itemId: a.itemId, publicationId: a.publicationId, externalId: a.externalId, name: a.name, why });
+      await log(db, { ...ctx, publicationId: a.publicationId, slotItemId: a.itemId, kind: 'SKIP', text: `${a.name}: no se prendió. ${why}`, auto: args.auto });
+      return;
+    }
     if (a.action === 'ON' && !args.force) {
       // La toma esta corrida: si otra la está mandando en este momento, no se manda dos veces.
-      const mine = await db.promotionSlotItem.updateMany({ where: { id: item.id, state: 'PLANNED', OR: [{ nextTryAt: null }, { nextTryAt: { lte: now } }] }, data: { nextTryAt: new Date(now.getTime() + CLAIM_MS) } });
+      const mine = await db.promotionSlotItem.updateMany({ where: { id: item.id, state: 'PLANNED', confirmNeeded: false, OR: [{ nextTryAt: null }, { nextTryAt: { lte: now } }] }, data: { nextTryAt: new Date(now.getTime() + CLAIM_MS) } });
       if (mine.count === 0) return;
     }
     // Entre pedido y pedido se espera un poco: muchos seguidos hacen que el canal empiece a fallar.
@@ -293,18 +313,20 @@ export async function applyDue(
     }
     const what = act.kind === 'OWN_DISCOUNT' ? `descuento propio de ${pctText(act.discountPct)}` : act.name;
     if (error === null) {
-      const state: ItemState = act.action === 'OFF' ? 'ENDED' : act.kind === 'OWN_DISCOUNT' || item.slot.start <= now ? 'ON' : 'SCHEDULED';
+      // Lo que se sacó antes de tiempo por las reglas queda afuera con su motivo: si vuelve a cumplir, las reglas lo meten de nuevo.
+      const early = act.action === 'OFF' && act.why !== null;
+      const state: ItemState = early ? 'OUT' : act.action === 'OFF' ? 'ENDED' : act.kind === 'OWN_DISCOUNT' || item.slot.start <= now ? 'ON' : 'SCHEDULED';
       const from = item.slot.start > now ? item.slot.start : now;
       await db.promotionSlotItem.update({
         where: { id: item.id },
-        data: act.action === 'ON' ? { state, appliedAt: now, attempts: item.attempts + 1, lastError: null, nextTryAt: null, measureAt: new Date(from.getTime() + settings.rules.timing.measureDays * DAY) } : { state, endedAt: now, lastError: null, nextTryAt: null },
+        data: act.action === 'ON' ? { state, appliedAt: now, attempts: item.attempts + 1, lastError: null, nextTryAt: null, measureAt: new Date(from.getTime() + settings.rules.timing.measureDays * DAY) } : { state, endedAt: now, lastError: null, nextTryAt: null, ...(early ? { appliedAt: null, attempts: 0 } : {}) },
       });
       // Un descuento propio nuevo reemplaza al que tenía esa publicación: el anterior queda terminado sin tocar el canal.
       if (act.action === 'ON' && act.kind === 'OWN_DISCOUNT') {
         await db.promotionSlotItem.updateMany({ where: { publicationId: act.publicationId, id: { not: item.id }, state: 'ON', slot: { kind: 'OWN_DISCOUNT' } }, data: { state: 'ENDED', endedAt: now } });
       }
       const detail = act.action === 'ON' ? `${act.price !== null ? `, el comprador paga ${formatPrice(act.price)}` : ''}${act.marginPct !== null ? `, deja ${pctText(act.marginPct)}` : ''}${act.capped ? ', al tope del canal' : ''}` : '';
-      await log(db, { ...ctx, publicationId: act.publicationId, slotItemId: item.id, kind: act.action, text: `${act.action === 'ON' ? 'Se prendió' : 'Se apagó'} ${what}${detail}.`, auto: args.auto, data: { price: act.price, discountPct: act.discountPct, marginPct: act.marginPct, capped: act.capped } });
+      await log(db, { ...ctx, publicationId: act.publicationId, slotItemId: item.id, kind: act.action, text: `${act.action === 'ON' ? 'Se prendió' : 'Se apagó'} ${what}${detail}.${early ? ` ${act.why}` : ''}`, auto: args.auto, data: { price: act.price, discountPct: act.discountPct, marginPct: act.marginPct, capped: act.capped } });
       result.done.push({ ...act, ok: true, message: null, state });
       return;
     }
@@ -436,7 +458,7 @@ export async function takeOut(db: Db, args: { accountId: string; itemIds: string
 }
 
 // Lo que quedó como rechazo al cambiar un descuento propio por otro, cuando en realidad había que reintentar.
-// Y los que el canal rechazó por ser de 5 % justo: ahora la app manda 5,01 %.
+// Y los que el canal rechazó por ser de 5 % justo: la app ya no manda menos de 5,01 %.
 const SWAP_ERROR = /no candidates found|todav[ií]a no deja poner el descuento nuevo|Cambi[oó] tambi[eé]n en|MINIMUM_DISCOUNT_PERCENT|more than 5 Percent/i;
 
 /** Los casilleros de descuento propio vigentes que quedaron en "no se pudo" por el cambio de un descuento por otro. */
@@ -457,7 +479,11 @@ export async function putBack(db: Db, args: { accountId: string; itemIds: string
   const items = await loadItems(db, { accountId: args.accountId, itemIds: args.itemIds });
   const back = items.filter((i) => i.state === 'FAILED' || (i.state === 'OUT' && (i.reason === 'MANUAL' || i.reason === 'REJECTED')));
   if (back.length === 0) return 0;
-  await db.promotionSlotItem.updateMany({ where: { id: { in: back.map((i) => i.id) } }, data: { state: 'OUT', reason: null, reasonText: null, attempts: 0, lastError: null, nextTryAt: null, appliedAt: null, endedAt: null } });
+  // En una franja armada a mano no deciden las reglas: vuelve a quedar por entrar con el precio que cargó la persona.
+  const byHand = (i: ItemRow) => i.slot.source === 'MANUAL' && !i.slot.cancelled && i.slot.finish > now && (i.price !== null || i.slot.group === null);
+  const clean = { reason: null, reasonText: null, attempts: 0, lastError: null, nextTryAt: null, appliedAt: null, endedAt: null };
+  await db.promotionSlotItem.updateMany({ where: { id: { in: back.filter((i) => !byHand(i)).map((i) => i.id) } }, data: { state: 'OUT', ...clean } });
+  await db.promotionSlotItem.updateMany({ where: { id: { in: back.filter(byHand).map((i) => i.id) } }, data: { state: 'PLANNED', ...clean } });
   const settings = await loadPromoSettings(db, args.accountId);
   for (const productId of new Set(back.map((i) => i.slot.productId))) {
     const promo = await loadProductPromo(db, args.accountId, productId);
@@ -496,8 +522,14 @@ export async function pendingConfirmations(db: Db, args: { accountId: string; pr
 }
 
 /** Confirma esos descuentos grandes: quedan para que la app los mande en su fecha. */
-export async function confirmBigDiscounts(db: Db, args: { accountId: string; itemIds: string[]; now?: Date }): Promise<number> {
-  const pending = (await pendingConfirmations(db, { accountId: args.accountId, now: args.now })).filter((p) => args.itemIds.includes(p.itemId));
+/** seen: el precio que la persona vio de cada uno; si mientras tanto bajó, ese no se confirma y hay que mirarlo de nuevo. */
+export async function confirmBigDiscounts(db: Db, args: { accountId: string; itemIds: string[]; productIds?: string[]; seen?: Record<string, number | null>; now?: Date }): Promise<number> {
+  const pending = (await pendingConfirmations(db, { accountId: args.accountId, productIds: args.productIds, now: args.now }))
+    .filter((p) => args.itemIds.includes(p.itemId))
+    .filter((p) => {
+      const seen = args.seen?.[p.itemId];
+      return seen === undefined || seen === null || (p.price !== null && p.price >= seen);
+    });
   for (const p of pending) await db.promotionSlotItem.update({ where: { id: p.itemId }, data: { confirmNeeded: false, confirmedPrice: p.price } });
   return pending.length;
 }

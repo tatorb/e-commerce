@@ -263,7 +263,7 @@ export function ProductPromoPanel({ accountSlug, timeZone, grid, log, compact = 
             count={waiting.length}
             description={`El producto no tiene tope de descuento y estas ofertas bajan más de ${BIG_DISCOUNT_PCT} % el precio publicado. La app no las manda hasta que las confirmes. Para que no vuelva a pasar, ponele un tope en Parámetros de promoción.`}
             action={
-              <Button access="promociones" size="sm" disabled={busy} onClick={() => run(() => confirmBigDiscountsAction(accountSlug, grid.productId, waiting.map((w) => w.cell.itemId!)), 'Confirmados: la app los manda en su fecha.')}>
+              <Button access="subir" size="sm" disabled={busy} onClick={() => run(() => confirmBigDiscountsAction(accountSlug, grid.productId, waiting.map((w) => w.cell.itemId!), Object.fromEntries(waiting.map((w) => [w.cell.itemId!, w.cell.price]))), 'Confirmados: la app los manda en su fecha.')}>
                 Confirmar todos
               </Button>
             }
@@ -302,7 +302,7 @@ export function ProductPromoPanel({ accountSlug, timeZone, grid, log, compact = 
         }
         action={
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="outline" access="view" disabled={busy} onClick={() => run(() => refreshProductAction(accountSlug, grid.productId), 'Se leyeron las invitaciones del canal.')}>
+            <Button size="sm" variant="outline" access="promociones" disabled={busy} onClick={() => run(() => refreshProductAction(accountSlug, grid.productId), 'Se leyeron las invitaciones del canal.')}>
               <RefreshCw />
               Leer invitaciones
             </Button>
@@ -770,6 +770,7 @@ function ParamsCard({
           </li>
         ))}
       </ul>
+      {p.floorNote ? <p className="border-t px-4 py-2 text-sm text-amber-700 dark:text-amber-400">{p.floorNote}</p> : null}
       <div className="space-y-3 border-t px-4 py-3">
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <span className="text-muted-foreground">Cambiar los</span>
