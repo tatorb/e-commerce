@@ -29,6 +29,10 @@ export type AuditRow = {
   techTable: { exists: boolean; inChannel: boolean };
   // Las fotos que la medida tiene hoy en el canal y la app no reconoce como del protocolo, ni como imagen con texto ni tabla: su código allá.
   oldPhotos: string[];
+  // La portada de la principal es una foto vieja.
+  oldCover: boolean;
+  // Lo que no está en su lugar en la galería de la principal.
+  misplaced: string[];
   clip: ClipState;
   // La clave de la edición que espera aprobación.
   clipEdit: string | null;
@@ -62,7 +66,7 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
         shootStepId: { not: null },
         OR: [{ asIs: true }, { runs: { some: { step: LAST_PHOTO_STEP, status: 'APPROVED', jpgUrl: { not: null } } } }],
       },
-      select: { id: true, productId: true, variantKey: true, shootStep: { select: { title: true } } },
+      select: { id: true, productId: true, variantKey: true, shootStep: { select: { title: true, mediaPosition: true, protocol: { select: { position: true } } } } },
     }),
     db.publicationTextImage.findMany({
       where: { publication: { product }, textImage: { pngRef: { not: null } } },
@@ -75,7 +79,7 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
     }),
   ]);
   const uploaded = new Set(clips.map((c) => c.publicationId));
-  const rows = new Map<string, AuditRow & { pubIds: Set<string>; photoIds: Set<string>; origins: Set<string>; originOf: Map<string, string>; known: string[] }>();
+  const rows = new Map<string, AuditRow & { pubIds: Set<string>; photoIds: Set<string>; origins: Set<string>; originOf: Map<string, string>; known: string[]; mainGallery: string[] }>();
   for (const p of pubs) {
     const measures = measuresOf(p.product.variants);
     const copy = p.channelCopy && !p.channelCopy.missingSince ? p.channelCopy : null;
@@ -97,6 +101,9 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
         textImage: { exists: false, inChannel: false },
         techTable: { exists: false, inChannel: false },
         oldPhotos: [],
+        oldCover: false,
+        misplaced: [],
+        mainGallery: [],
         clip: 'sin video',
         clipEdit: null,
         action: 'nada',
@@ -112,6 +119,8 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
     row.publications.push({ id: p.id, externalId: p.externalId, status: p.channelStatus, main: p.mainOptionId === null });
     row.pubIds.add(p.id);
     const ids = strings(copy?.photoIds);
+    // La galería que ve el comprador: la de la principal, en su orden.
+    if (p.mainOptionId === null && row.mainGallery.length === 0) row.mainGallery = ids;
     ids.forEach((id) => row.photoIds.add(id));
     const origins = photoOriginsOf(copy?.photoOrigins);
     for (const id of ids) {
@@ -139,6 +148,21 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
     const mineIds = new Set(mine.map((e) => e.id));
     const textCodes = new Set(texts.filter((x) => row.pubIds.has(x.publicationId)).flatMap((x) => (x.channelPhotoId ? [x.channelPhotoId] : [])));
     row.oldPhotos = [...row.photoIds].filter((id) => !textCodes.has(id) && !mineIds.has(row.originOf.get(id) ?? ''));
+    const gallery = row.mainGallery;
+    const olds = new Set(row.oldPhotos);
+    row.oldCover = gallery.length > 0 && olds.has(gallery[0]);
+    // El orden de la galería armada: la primera del protocolo de portada, la imagen con texto 1 segunda y la tabla técnica tercera.
+    if (mine.length > 0 && gallery.length > 0 && row.oldPhotos.length === 0 && row.inChannel >= mine.length) {
+      const placeOf = (e: (typeof mine)[number]) => [e.shootStep?.protocol.position ?? 0, e.shootStep?.mediaPosition ?? 0] as const;
+      const first = mine.reduce((a, b) => (placeOf(b)[0] < placeOf(a)[0] || (placeOf(b)[0] === placeOf(a)[0] && placeOf(b)[1] < placeOf(a)[1]) ? b : a));
+      const firsts = new Set(mine.filter((e) => placeOf(e)[0] === placeOf(first)[0] && placeOf(e)[1] === placeOf(first)[1]).map((e) => e.id));
+      if (!firsts.has(row.originOf.get(gallery[0]) ?? '')) row.misplaced.push(`la portada no es la de «${first.shootStep?.title ?? 'el primer paso'}»`);
+      const mineTexts = texts.filter((x) => row.pubIds.has(x.publicationId) && x.channelPhotoId && gallery.includes(x.channelPhotoId));
+      const textOne = mineTexts.find((x) => !x.textImage.fromDrive && x.textImage.slot === 1);
+      const table = mineTexts.find((x) => x.textImage.fromDrive && /tabla/i.test(x.textImage.fileName ?? ''));
+      if (textOne && gallery[1] !== textOne.channelPhotoId) row.misplaced.push('la imagen con texto 1 no está segunda');
+      if (table && gallery[textOne ? 2 : 1] !== table.channelPhotoId) row.misplaced.push(`la tabla técnica no está ${textOne ? 'tercera' : 'segunda'}`);
+    }
     // El clip: el subido a alguna publicación de la medida; si no, el editado para esta medida o para todas.
     const edited = videos.filter((v) => {
       const of = v.variantKey ?? v.editedBy?.video.variantKey ?? null;
@@ -153,7 +177,7 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
     // Fotos del protocolo con una medida que ya no está en la ficha: no se sabe de cuál son.
     const lost = row.known.length >= 2 ? edits.filter((e) => e.productId === row.productId && e.variantKey !== null && !row.known.includes(e.variantKey)).length : 0;
     const issue = lost > 0 ? `${lost === 1 ? 'Una foto del protocolo tiene' : `${lost} fotos del protocolo tienen`} una medida que ya no está en la ficha (check_photo_measures).` : null;
-    const a = auditAction({ protocolPhotos: row.protocolPhotos, inChannel: row.inChannel, clip: row.clip, issue });
+    const a = auditAction({ protocolPhotos: row.protocolPhotos, inChannel: row.inChannel, clip: row.clip, issue, oldPhotos: row.oldPhotos.length, oldCover: row.oldCover, misplaced: row.misplaced });
     row.action = a.action;
     row.why = a.why;
     // La principal primero.
@@ -172,6 +196,8 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
     textImage: r.textImage,
     techTable: r.techTable,
     oldPhotos: r.oldPhotos,
+    oldCover: r.oldCover,
+    misplaced: r.misplaced,
     clip: r.clip,
     clipEdit: r.clipEdit,
     action: r.action,

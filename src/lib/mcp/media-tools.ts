@@ -552,13 +552,13 @@ const auditTool = defineTool({
   section: ['pipeline', 'publicaciones'],
   title: 'Revisar en tanda qué publicaciones tienen que cambiar fotos o clip',
   description:
-    'Revisa en tanda la multimedia de unos productos: una fila por producto y medida publicada (las finalizadas no cuentan), con sus publicaciones (la principal y sus formas de cobro) y su estado en el canal; fotos_del_protocolo: cuántas fotos corregidas del paso Fotos le tocan a esa medida, solo las que salieron de un paso del protocolo de Registro de productos (las sueltas no cuentan), y de qué pasos; en_el_canal: cuántas de esas ya están en la galería de esa medida en el canal, las que subió la app y las que reconoció comparando las imágenes (find_corrected_photos_in_channel); imagen_con_texto y tabla_tecnica: si existen y si están en la galería del canal (la imagen con texto es de la medida: vale la de la principal o la de cualquiera de sus formas de cobro); fotos_viejas_que_quedarian: los códigos de las fotos que la medida tiene hoy en el canal y la app no reconoce como del protocolo, ni como imagen con texto ni tabla, para mirarlas antes de reemplazarlas; clip: en el canal, listo sin aprobar (con la clave de la edición, para review_video_edit), aprobado sin subir o sin video; y accion: subir fotos, aprobar clip, nada o revisar, con el motivo. Hay que dar al menos un filtro: marca, tipo_de_producto o publicaciones. No cambia nada.',
+    'Revisa en tanda la multimedia de unos productos: una fila por producto y medida publicada (las finalizadas no cuentan), con sus publicaciones (la principal y sus formas de cobro) y su estado en el canal; fotos_del_protocolo: cuántas fotos corregidas del paso Fotos le tocan a esa medida, solo las que salieron de un paso del protocolo de Registro de productos (las sueltas no cuentan), y de qué pasos; en_el_canal: cuántas de esas ya están en la galería de esa medida en el canal, las que subió la app y las que reconoció comparando las imágenes (find_corrected_photos_in_channel); imagen_con_texto y tabla_tecnica: si existen y si están en la galería del canal (la imagen con texto es de la medida: vale la de la principal o la de cualquiera de sus formas de cobro); fotos_viejas_que_quedarian: los códigos de las fotos que la medida tiene hoy en el canal y la app no reconoce como del protocolo, ni como imagen con texto ni tabla, para mirarlas antes de reemplazarlas; clip: en el canal, listo sin aprobar (con la clave de la edición, para review_video_edit), aprobado sin subir o sin video; y accion: subir fotos, reordenar, aprobar clip, nada o revisar, con el motivo. Cuando una medida tiene fotos del protocolo, la galería va con el combo completo nuevo de portada, la imagen con texto 1 segunda, la tabla técnica tercera y el resto del protocolo, sin ninguna foto vieja del canal: si queda alguna vieja, aunque las nuevas ya estén, da subir fotos (portada_vieja dice si es la portada); si están todas y sin viejas pero la portada, la imagen con texto 1 o la tabla no están en su lugar, da reordenar (fuera_de_lugar). Se arregla con set_publication_media y ordenar_como_el_protocolo, y subiendo. Hay que dar al menos un filtro: marca, tipo_de_producto o publicaciones. No cambia nada.',
   input: z.object({
     cuenta: accountArg,
     marca: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Marca del producto, de la ficha. Sin importar mayúsculas.'),
     tipo_de_producto: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Tipo de producto, entero o una parte, por ejemplo "Subconjunto".'),
     publicaciones: z.preprocess(oneOrMany, z.array(z.string().min(1)).max(100).optional()).describe('Una publicación de cada producto: su id, su código en el canal o su link.'),
-    accion: z.preprocess(oneOrMany, z.array(z.enum(['subir fotos', 'aprobar clip', 'nada', 'revisar'])).optional()).describe('Solo las filas con esa acción.'),
+    accion: z.preprocess(oneOrMany, z.array(z.enum(['subir fotos', 'reordenar', 'aprobar clip', 'nada', 'revisar'])).optional()).describe('Solo las filas con esa acción.'),
     desde: z.coerce.number().int().min(0).optional().describe('Cuántas filas saltear, para seguir.'),
     limite: z.coerce.number().int().min(1).max(300).optional().describe('Cuántas filas traer. Sin decir, 150.'),
   }),
@@ -595,7 +595,7 @@ const auditTool = defineTool({
     return {
       cuenta: account.slug,
       filas: rows.length,
-      resumen: { subir_fotos: count('subir fotos'), aprobar_clip: count('aprobar clip'), revisar: count('revisar'), nada: count('nada') },
+      resumen: { subir_fotos: count('subir fotos'), reordenar: count('reordenar'), aprobar_clip: count('aprobar clip'), revisar: count('revisar'), nada: count('nada') },
       medidas: page.map((r) => ({
         producto: r.product,
         numero_de_pieza: r.partNumber,
@@ -607,6 +607,8 @@ const auditTool = defineTool({
         imagen_con_texto: where(r.textImage),
         tabla_tecnica: where(r.techTable),
         fotos_viejas_que_quedarian: r.oldPhotos,
+        ...(r.oldCover ? { portada_vieja: true } : {}),
+        ...(r.misplaced.length > 0 ? { fuera_de_lugar: r.misplaced } : {}),
         clip: r.clip,
         ...(r.clipEdit ? { edicion: r.clipEdit } : {}),
         accion: r.action,

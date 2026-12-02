@@ -18,6 +18,13 @@ describe('fotos nuevas y video nuevo', () => {
     expect(auditAction({ protocolPhotos: 4, inChannel: 1, clip: 'listo sin aprobar' })).toMatchObject({ action: 'subir fotos', why: 'Faltan 3 de las 4 del protocolo en el canal.' });
     expect(auditAction({ protocolPhotos: 4, inChannel: 4, clip: 'listo sin aprobar' }).action).toBe('aprobar clip');
     expect(auditAction({ protocolPhotos: 4, inChannel: 4, clip: 'en el canal' }).action).toBe('nada');
+    // Con las nuevas ya arriba, una foto vieja en la galería sigue siendo subir fotos.
+    expect(auditAction({ protocolPhotos: 4, inChannel: 4, clip: 'en el canal', oldPhotos: 1, oldCover: true })).toEqual({ action: 'subir fotos', why: 'Las 4 del protocolo ya están en el canal, pero queda 1 foto vieja en la galería, una de portada.' });
+    expect(auditAction({ protocolPhotos: 4, inChannel: 2, clip: 'en el canal', oldPhotos: 3 }).why).toBe('Faltan 2 de las 4 del protocolo en el canal. Quedan 3 fotos viejas en la galería.');
+    // Sin fotos del protocolo, conserva las suyas: no hay nada que hacer.
+    expect(auditAction({ protocolPhotos: 0, inChannel: 0, clip: 'sin video', oldPhotos: 6, oldCover: true }).action).toBe('nada');
+    // Todas arriba y sin viejas, pero fuera de lugar: solo reordenar.
+    expect(auditAction({ protocolPhotos: 4, inChannel: 4, clip: 'en el canal', misplaced: ['la imagen con texto 1 no está segunda'] })).toEqual({ action: 'reordenar', why: 'Están todas, pero la imagen con texto 1 no está segunda.' });
     expect(auditAction({ protocolPhotos: 4, inChannel: 4, clip: 'aprobado sin subir' }).action).toBe('revisar');
     expect(auditAction({ protocolPhotos: 4, inChannel: 0, clip: 'sin video', issue: 'Algo' })).toEqual({ action: 'revisar', why: 'Algo' });
   });
