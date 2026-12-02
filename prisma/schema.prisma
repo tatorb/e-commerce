@@ -1594,6 +1594,10 @@ model ChannelCopy {
   // corregida salió cada una que subió la app: { "<código>": "<id de la foto>" }.
   photoIds          Json          @default("[]")
   photoOrigins      Json          @default("{}")
+  // Las de photoOrigins que no subió la app: las reconoció comparando las fotos
+  // del canal con las corregidas. Y lo ya comparado, para no volver a bajarlas.
+  photoFound        Json          @default("[]")
+  photoCheckedKey   String?
   // Cada variante de la publicación en el canal, con el código de sus fotos:
   // lista de { sku, measure, photoIds }.
   variations        Json          @default("[]")

@@ -163,13 +163,21 @@ export function TextImagesStep({
           ) : null}
         </nav>
 
+        {data.conflicts.map((c) => (
+          <p key={c} className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            {c.replace(' (save_text_images con usar_la_de)', '')}
+          </p>
+        ))}
+
         <SectionCard
           title={`Imagen con texto ${data.slot}`}
           icon={<Type />}
           description={
             data.sharedBy > 1
               ? `Es de la familia: se guarda una sola vez para las ${data.sharedBy} medidas, y el PNG queda para todas.`
-              : 'Le da seguridad al comprador: con qué es compatible, con qué no y lo que tiene que saber. Todo sale del paso Información.'
+              : data.sharedInMeasure > 1
+                ? `Es de la medida: la comparten la principal y sus formas de cobro, ${data.sharedInMeasure} publicaciones.`
+                : 'Le da seguridad al comprador: con qué es compatible, con qué no y lo que tiene que saber. Todo sale del paso Información.'
           }
         >
           <SectionBody>

@@ -4,7 +4,7 @@ import { storageError } from '@/lib/stored-files';
 import { brandUsage, listBrands } from '@/lib/text-images/brands';
 import { RenderError } from '@/lib/text-images/render';
 import { mergeTextImageFolders } from '@/lib/text-images/drive-files';
-import { generateTextImage, loadTextImageStep, MAX_MEDIA_PLACE, MAX_TEXT_IMAGES, previewTextImageDrafts, saveTextImage, TextImageError } from '@/lib/text-images/step';
+import { chooseSharedTextImage, generateTextImage, loadTextImageStep, MAX_MEDIA_PLACE, MAX_TEXT_IMAGES, previewTextImageDrafts, saveTextImage, TextImageError } from '@/lib/text-images/step';
 import type { FoundCode, TextDraft, TextDraftsResult } from '@/lib/text-images/channel-codes';
 import { McpToolError, accountArg, appLink, defineTool, publicationArg, resolveAccount, resolvePublication, type McpContext } from './tool';
 
@@ -44,7 +44,7 @@ const getStep = defineTool({
   name: 'get_text_images_step',
   section: ['pipeline', 'publicaciones'],
   title: 'Ver el paso Imágenes con texto',
-  description: `Una publicación puede tener hasta ${MAX_TEXT_IMAGES} imágenes con texto (imagen 1, 2...), cada una con su contenido y, si se eligió, su lugar fijo en Organización de multimedia, que le gana al orden del protocolo: las demás fotos llenan los huecos. Muestra una imagen con texto de una publicación (una imagen de 1200 × 1200 que le da seguridad al comprador sobre la compatibilidad): su contenido, la versión que corresponde (A o B), la foto elegida y las que se pueden elegir del paso Fotos, el PNG generado y si está desactualizado, lo que falta para generarlo y las marcas que usa sin logo. En una familia, la pieza es una sola para todas sus medidas. ${RULES}`,
+  description: `Una publicación puede tener hasta ${MAX_TEXT_IMAGES} imágenes con texto (imagen 1, 2...), cada una con su contenido y, si se eligió, su lugar fijo en Organización de multimedia, que le gana al orden del protocolo: las demás fotos llenan los huecos. Muestra una imagen con texto de una publicación (una imagen de 1200 × 1200 que le da seguridad al comprador sobre la compatibilidad): su contenido, la versión que corresponde (A o B), la foto elegida y las que se pueden elegir del paso Fotos, el PNG generado y si está desactualizado, lo que falta para generarlo y las marcas que usa sin logo. En una familia, la pieza es una sola para todas sus medidas. La principal y sus formas de cobro comparten la pieza de la medida, la haya cargado quien la haya cargado; si dos de la misma medida tienen imágenes distintas, avisos dice cuál queda y no se elige sola (save_text_images con usar_la_de). ${RULES}`,
   input: z.object({ cuenta: accountArg, publicacion: publicationArg, imagen: slotArg }),
   readOnly: true,
   async run(ctx, args) {
@@ -57,6 +57,8 @@ const getStep = defineTool({
       contenido: s.content,
       version: s.version,
       ...(s.sharedBy > 1 ? { familia: `La pieza es de la familia: se guarda en sus ${s.sharedBy} medidas.` } : {}),
+      ...(s.sharedInMeasure > 1 ? { medida: `La comparten la principal y las formas de cobro de la medida: ${s.sharedInMeasure} publicaciones.` } : {}),
+      ...(s.conflicts.length > 0 ? { avisos: s.conflicts } : {}),
       foto: s.photoEditId,
       fotos_para_elegir: s.photos.map((p) => ({ foto: p.editId, nombre: p.label, sin_fondo: p.transparent })),
       png: s.png
@@ -75,7 +77,7 @@ const saveTool = defineTool({
   name: 'save_text_images',
   section: ['pipeline', 'publicaciones'],
   title: 'Guardar la imagen con texto',
-  description: `Guarda una imagen con texto de una publicación (imagen 1, 2...; una que no existe se crea), entera o una parte: lo que no mandes queda como está. Las listas (compatible, no_compatible, dudas) se reemplazan enteras. foto es la clave de una foto de fotos_para_elegir de get_text_images_step; null la saca. lugar_en_multimedia es el lugar fijo en Organización de multimedia, desde 1, que le gana al orden del protocolo (con el PNG generado, la imagen queda ahí sola); null le saca el lugar fijo. Dos imágenes de la misma publicación no pueden tener el mismo lugar. En una familia se guarda en todas sus medidas. Después de cambiar algo, el PNG queda desactualizado: generalo con generate_text_image_png. ${RULES}`,
+  description: `Guarda una imagen con texto de una publicación (imagen 1, 2...; una que no existe se crea), entera o una parte: lo que no mandes queda como está. Las listas (compatible, no_compatible, dudas) se reemplazan enteras. foto es la clave de una foto de fotos_para_elegir de get_text_images_step; null la saca. lugar_en_multimedia es el lugar fijo en Organización de multimedia, desde 1, que le gana al orden del protocolo (con el PNG generado, la imagen queda ahí sola); null le saca el lugar fijo. Dos imágenes de la misma publicación no pueden tener el mismo lugar. En una familia se guarda en todas sus medidas, y en la principal y las formas de cobro de cada una. usar_la_de, solo: cuando dos publicaciones de la misma medida tienen imágenes con texto distintas, deja la de esa publicación para toda la medida y saca las otras (su PNG queda en el Drive); confirmalo antes con la persona. Después de cambiar algo, el PNG queda desactualizado: generalo con generate_text_image_png. ${RULES}`,
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
@@ -88,15 +90,22 @@ const saveTool = defineTool({
     dudas: z.array(pieceDoubtSchema).max(8).optional(),
     foto: z.string().nullable().optional(),
     imagen: slotArg,
-    lugar_en_multimedia: z.number().int().min(1).max(MAX_MEDIA_PLACE).nullable().optional(),
+    lugar_en_multimedia: z.coerce.number().int().min(1).max(MAX_MEDIA_PLACE).nullable().optional(),
+    usar_la_de: z.string().min(1).optional().describe('La publicación de la misma medida (la principal o una forma de cobro) cuya imagen con texto queda para toda la medida.'),
   }),
   readOnly: false,
   destructive: true,
   async run(ctx, args) {
     const { account, id } = await target(ctx, args);
-    const { cuenta: _c, publicacion: _p, foto, imagen, lugar_en_multimedia, ...rest } = args;
+    const { cuenta: _c, publicacion: _p, foto, imagen, lugar_en_multimedia, usar_la_de, ...rest } = args;
     void _c;
     void _p;
+    if (usar_la_de) {
+      const fromId = await resolvePublication(ctx, account.id, usar_la_de);
+      const r = await asToolError(() => chooseSharedTextImage(ctx.db, { accountId: account.id, publicationId: id, fromPublicationId: fromId, slot: imagen }));
+      const s = await loadTextImageStep(ctx.db, { accountId: account.id, publicationId: id, slot: imagen });
+      return { listo: true, imagen: s.slot, queda_la_de: usar_la_de, imagenes_que_salieron: r.removed, avisos: s.conflicts, link_app: appLink(ctx, account, id) };
+    }
     const content = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined)) as Partial<PieceContent>;
     if (Object.keys(content).length === 0 && foto === undefined && lugar_en_multimedia === undefined) throw new McpToolError('No mandaste nada para guardar.');
     await asToolError(() =>

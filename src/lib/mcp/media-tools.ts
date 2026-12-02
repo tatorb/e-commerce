@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { loadFamilyMedia, saveFamilyMedia } from '@/lib/family-media';
 import { familyOf } from '@/lib/families';
 import { mediaAudit } from '@/lib/media-audit';
+import { findCorrectedPhotosInChannel, MARGIN, SAME_MAX } from '@/lib/photo-channel-codes';
 import { CHANNEL_STATUS_LABEL } from '@/domain/channel-status';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { getChannelAdapter } from '@/channels';
@@ -103,6 +104,7 @@ function mediaOut(
     ...(sources.soleMeasure ? { vende_solo_la_medida: sources.soleMeasure.label } : {}),
     ...(sources.channelWithoutVariants ? { aviso: 'En el canal la publicación no tiene medidas: todas las fotos se ven juntas.' } : {}),
     ...(sources.sharedWith.length > 0 ? { comparten_las_fotos_en_el_canal: sources.sharedWith } : {}),
+    ...(sources.textConflicts.length > 0 ? { avisos_de_imagenes_con_texto: sources.textConflicts } : {}),
     ...(sources.textInChannel.length > 0
       ? {
           imagenes_con_texto_en_el_canal: sources.textInChannel.map((t) => ({
@@ -258,6 +260,7 @@ async function arrangeByProtocol(ctx: McpContext, accountId: string, id: string)
   const left = sources.protocolLeftOut;
   if (left.loose.length > 0) warnings.push(`No entraron por no ser de un paso del protocolo: ${left.loose.map((m) => m.label).join(', ')}.`);
   if (left.repeated.length > 0) warnings.push(`No entraron por ser la segunda foto de un mismo paso y medida: ${left.repeated.map((m) => `${m.label} (${m.shot?.step}${m.shot?.measureLabel ? `, ${m.shot.measureLabel}` : ''})`).join(', ')}.`);
+  warnings.push(...sources.textConflicts);
   if (!sources.protocolTexts.some((t) => t.place === 2)) warnings.push('No tiene la imagen con texto 1 generada: el lugar 2 lo ocupa la foto que sigue.');
   const known = new Map([...sources.available.corrected, ...sources.available.text].map((m) => [m.key, m]));
   // Cómo quedó cada medida: en una familia, la principal de cada una.
@@ -549,7 +552,7 @@ const auditTool = defineTool({
   section: ['pipeline', 'publicaciones'],
   title: 'Revisar en tanda qué publicaciones tienen que cambiar fotos o clip',
   description:
-    'Revisa en tanda la multimedia de unos productos: una fila por producto y medida publicada (las finalizadas no cuentan), con sus publicaciones (la principal y sus formas de cobro) y su estado en el canal; fotos_del_protocolo: cuántas fotos corregidas del paso Fotos le tocan a esa medida, solo las que salieron de un paso del protocolo de Registro de productos (las sueltas no cuentan), y de qué pasos; en_el_canal: cuántas de esas ya están en la galería de esa medida en el canal; imagen_con_texto y tabla_tecnica: si existen y si están en la galería del canal; fotos_viejas_que_quedarian: los códigos de las fotos que la medida tiene hoy en el canal y la app no reconoce como del protocolo, ni como imagen con texto ni tabla, para mirarlas antes de reemplazarlas; clip: en el canal, listo sin aprobar (con la clave de la edición, para review_video_edit), aprobado sin subir o sin video; y accion: subir fotos, aprobar clip, nada o revisar, con el motivo. Hay que dar al menos un filtro: marca, tipo_de_producto o publicaciones. No cambia nada.',
+    'Revisa en tanda la multimedia de unos productos: una fila por producto y medida publicada (las finalizadas no cuentan), con sus publicaciones (la principal y sus formas de cobro) y su estado en el canal; fotos_del_protocolo: cuántas fotos corregidas del paso Fotos le tocan a esa medida, solo las que salieron de un paso del protocolo de Registro de productos (las sueltas no cuentan), y de qué pasos; en_el_canal: cuántas de esas ya están en la galería de esa medida en el canal, las que subió la app y las que reconoció comparando las imágenes (find_corrected_photos_in_channel); imagen_con_texto y tabla_tecnica: si existen y si están en la galería del canal (la imagen con texto es de la medida: vale la de la principal o la de cualquiera de sus formas de cobro); fotos_viejas_que_quedarian: los códigos de las fotos que la medida tiene hoy en el canal y la app no reconoce como del protocolo, ni como imagen con texto ni tabla, para mirarlas antes de reemplazarlas; clip: en el canal, listo sin aprobar (con la clave de la edición, para review_video_edit), aprobado sin subir o sin video; y accion: subir fotos, aprobar clip, nada o revisar, con el motivo. Hay que dar al menos un filtro: marca, tipo_de_producto o publicaciones. No cambia nada.',
   input: z.object({
     cuenta: accountArg,
     marca: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Marca del producto, de la ficha. Sin importar mayúsculas.'),
@@ -587,7 +590,8 @@ const auditTool = defineTool({
     const from = args.desde ?? 0;
     const page = rows.slice(from, from + (args.limite ?? 150));
     const count = (a: string) => rows.filter((r) => r.action === a).length;
-    const where = (x: { exists: boolean; inChannel: boolean }) => (!x.exists ? 'no hay' : x.inChannel ? 'en el canal' : 'sin subir');
+    const where = (x: { exists: boolean; inChannel: boolean; conflict?: boolean }) =>
+      (!x.exists ? 'no hay' : x.inChannel ? 'en el canal' : 'sin subir') + (x.conflict ? ', y hay dos distintas en la medida: falta elegir cuál queda (get_text_images_step)' : '');
     return {
       cuenta: account.slug,
       filas: rows.length,
@@ -613,4 +617,51 @@ const auditTool = defineTool({
   },
 });
 
-export const MEDIA_TOOLS = [getMediaTool, setMediaTool, addChannelPhotosTool, setAsIsTool, redoWithoutAiTool, auditTool];
+const findCorrectedTool = defineTool({
+  name: 'find_corrected_photos_in_channel',
+  section: ['pipeline', 'publicaciones'],
+  title: 'Reconocer las fotos corregidas que ya están en el canal',
+  description:
+    'Compara las fotos que cada publicación tiene en el canal con las fotos corregidas del paso Fotos de su producto, y guarda el código del canal de cada corregida que reconoce: desde ahí media_audit y get_publication_media la muestran como «en el canal», sin volver a compararla. Sirve para las que se subieron por otro camino; las que sube la app ya se saben. Mira todas las publicaciones del producto de cada una que se pida. Una foto del canal se reconoce si es igual a una sola corregida y esa corregida es de la medida de la publicación (o de todas): una foto de otra medida no se reconoce, y lo dice. La app lo hace sola en cada sincronización; esto lo hace ya. Con solo_mostrar no guarda nada. No cambia nada en el canal. Tarda unos segundos por producto; si no llegó, quedan_por_comparar lo dice y se vuelve a llamar.',
+  input: z.object({
+    cuenta: accountArg,
+    publicaciones: z.preprocess(oneOrMany, z.array(z.string().min(1)).min(1).max(20)).describe('Una publicación de cada producto: su id, su código en el canal o su link.'),
+    solo_mostrar: z.preprocess((v) => (v === 'true' ? true : v === 'false' ? false : v), z.boolean().default(false)).describe('true: dice qué reconocería, sin guardar.'),
+  }),
+  readOnly: false,
+  async run(ctx, args) {
+    const account = await resolveAccount(ctx, args.cuenta);
+    const asked = [...new Set(await Promise.all(args.publicaciones.map((code) => resolvePublication(ctx, account.id, code))))];
+    const products = await ctx.db.publication.findMany({ where: { id: { in: asked } }, select: { productId: true } });
+    const pubs = await ctx.db.publication.findMany({
+      where: { productId: { in: products.map((p) => p.productId) }, externalId: { not: null } },
+      select: { id: true },
+    });
+    const r = await findCorrectedPhotosInChannel(ctx.db, { publicationIds: pubs.map((p) => p.id), budgetMs: 45_000, dryRun: args.solo_mostrar, force: true });
+    const edits = await ctx.db.photoEdit.findMany({
+      where: { id: { in: [...new Set(r.scores.flatMap((x) => (x.editId ? [x.editId] : [])))] } },
+      select: { id: true, originalName: true },
+    });
+    const name = new Map(edits.map((e) => [e.id, e.originalName]));
+    const by = new Map<string, { publicacion: string | null; reconocidas: object[]; no_reconocidas: object[] }>();
+    for (const x of r.scores) {
+      const row = by.get(x.publicationId) ?? { publicacion: x.externalId, reconocidas: [], no_reconocidas: [] };
+      const hit = r.found.find((f) => f.publicationId === x.publicationId && f.photoId === x.photoId);
+      const line = { foto_en_el_canal: x.position, codigo_en_el_canal: x.photoId, ...(x.editId ? { corregida_mas_parecida: name.get(x.editId) ?? x.editId } : {}), diferencia: x.best, diferencia_con_la_segunda: x.second };
+      if (hit) row.reconocidas.push(line);
+      else row.no_reconocidas.push({ ...line, motivo: x.why ?? 'Otra foto del canal se parece más a esa corregida.' });
+      by.set(x.publicationId, row);
+    }
+    return {
+      listo: !r.pending,
+      ...(args.solo_mostrar ? { nota: 'No se guardó nada.' } : {}),
+      publicaciones_comparadas: r.checked,
+      fotos_reconocidas: r.found.length,
+      como_se_compara: `diferencia es de 0 (iguales) a 255. Se reconoce con ${SAME_MAX} o menos y ${MARGIN} o más de ventaja sobre la segunda.`,
+      publicaciones: [...by.values()],
+      ...(r.pending ? { quedan_por_comparar: 'No llegó a comparar todas: llamá de nuevo.' } : {}),
+    };
+  },
+});
+
+export const MEDIA_TOOLS = [getMediaTool, setMediaTool, addChannelPhotosTool, setAsIsTool, redoWithoutAiTool, auditTool, findCorrectedTool];

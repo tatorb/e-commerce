@@ -23,7 +23,8 @@ export type AuditRow = {
   protocolPhotos: number;
   steps: string[];
   inChannel: number;
-  textImage: { exists: boolean; inChannel: boolean };
+  // conflict: dos publicaciones de la medida tienen imágenes con texto distintas con el mismo número.
+  textImage: { exists: boolean; inChannel: boolean; conflict?: boolean };
   techTable: { exists: boolean; inChannel: boolean };
   // Las fotos que la medida tiene hoy en el canal y la app no reconoce como del protocolo, ni como imagen con texto ni tabla: su código allá.
   oldPhotos: string[];
@@ -64,7 +65,7 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
     }),
     db.publicationTextImage.findMany({
       where: { publication: { product }, textImage: { pngRef: { not: null } } },
-      select: { publicationId: true, channelPhotoId: true, textImage: { select: { fromDrive: true, fileName: true } } },
+      select: { publicationId: true, channelPhotoId: true, textImage: { select: { id: true, slot: true, fromDrive: true, fileName: true } } },
     }),
     db.publicationClip.findMany({ where: { uploadedAt: { not: null }, publication: { product } }, select: { publicationId: true } }),
     db.productVideo.findMany({
@@ -130,6 +131,9 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
       slot.exists = true;
       if (t.channelPhotoId && row.photoIds.has(t.channelPhotoId)) slot.inChannel = true;
     }
+    const bySlot = new Map<number, Set<string>>();
+    for (const t of texts.filter((x) => row.pubIds.has(x.publicationId) && !x.textImage.fromDrive)) bySlot.set(t.textImage.slot, (bySlot.get(t.textImage.slot) ?? new Set()).add(t.textImage.id));
+    if ([...bySlot.values()].some((ids) => ids.size >= 2)) row.textImage.conflict = true;
     // Lo que quedaría de antes: lo que hay en el canal que no salió de una foto del protocolo ni es imagen con texto o tabla.
     const mineIds = new Set(mine.map((e) => e.id));
     const textCodes = new Set(texts.filter((x) => row.pubIds.has(x.publicationId)).flatMap((x) => (x.channelPhotoId ? [x.channelPhotoId] : [])));

@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import { parseMedia, photoKey, placeFixedPhotos, type PhotoRef } from '@/domain/media';
 import { productPublicationsMedia } from '@/lib/media';
+import { sharedTexts } from './sharing';
 
 // Las imágenes con texto con lugar fijo en Organización de multimedia: le
 // ganan al orden del protocolo. Las demás fotos llenan los huecos, en su
@@ -12,15 +13,14 @@ type Tx = Prisma.TransactionClient;
 
 /** Las imágenes con texto con PNG y lugar fijo de cada publicación. */
 export async function fixedTextPlaces(db: Db | Tx, publicationIds: string[]): Promise<Map<string, { ref: PhotoRef; place: number; channelPhotoId: string | null }[]>> {
-  const links = await db.publicationTextImage.findMany({
-    where: { publicationId: { in: publicationIds }, textImage: { pngRef: { not: null }, mediaPlace: { not: null } } },
-    select: { publicationId: true, channelPhotoId: true, textImage: { select: { id: true, mediaPlace: true } } },
-  });
+  const shared = await sharedTexts(db, publicationIds);
   const out = new Map<string, { ref: PhotoRef; place: number; channelPhotoId: string | null }[]>();
-  for (const l of links) {
-    const list = out.get(l.publicationId) ?? [];
-    list.push({ ref: { kind: 'text', id: l.textImage.id }, place: l.textImage.mediaPlace!, channelPhotoId: l.channelPhotoId });
-    out.set(l.publicationId, list);
+  // Las suyas y las que le llegan de su medida.
+  for (const [publicationId, s] of shared) {
+    const list = s.pieces
+      .filter((x) => x.textImage.pngRef && x.textImage.mediaPlace)
+      .map((x) => ({ ref: { kind: 'text', id: x.textImage.id } as PhotoRef, place: x.textImage.mediaPlace!, channelPhotoId: x.channelPhotoId }));
+    if (list.length > 0) out.set(publicationId, list);
   }
   return out;
 }

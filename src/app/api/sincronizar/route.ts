@@ -15,6 +15,7 @@ import { stockAlarmPass } from '@/lib/stock-alarms';
 import { settleReactivations } from '@/lib/restock';
 import { placeAllShotPhotos } from '@/lib/shoot';
 import { findTextImagesInChannel } from '@/lib/text-images/channel-codes';
+import { findCorrectedPhotosInChannel } from '@/lib/photo-channel-codes';
 import { readAllSales } from '@/lib/sales/read';
 import { saleAlarmPass } from '@/lib/sales/alarms';
 import { readAllVisits } from '@/lib/visits';
@@ -70,6 +71,8 @@ const TOTAL_MS = 45_000;
 // Las publicaciones vendidas que no están en la app: se traen del canal.
 const SOLD_BUDGET_MS = 5_000;
 const TEXT_CODES_BUDGET_MS = 10_000;
+// Reconocer las fotos corregidas que ya están en el canal, comparando las imágenes.
+const PHOTO_CODES_BUDGET_MS = 10_000;
 // Las notificaciones: las de las tareas, las que no salieron al instante y el resumen del día.
 const NOTICES_BUDGET_MS = 4_000;
 // Las que quedaron por finalizar al recrear un producto en otra categoría: se reintentan.
@@ -115,6 +118,10 @@ export async function GET(request: Request) {
   const texts = await findTextImagesInChannel(prisma, { budgetMs: budget(TEXT_CODES_BUDGET_MS) }).catch((e) => {
     console.error('No se pudieron buscar las imágenes con texto en el canal.', e);
     return { pending: false };
+  });
+  // Y cuál es cada foto corregida que se subió por otro camino.
+  await findCorrectedPhotosInChannel(prisma, { budgetMs: budget(PHOTO_CODES_BUDGET_MS) }).catch((e) => {
+    console.error('No se pudieron buscar las fotos corregidas en el canal.', e instanceof Error ? e.message : e);
   });
   const ledger = await readAllSales(prisma, { budgetMs: budget(LEDGER_BUDGET_MS) });
   const saleTasks = await saleAlarmPass(prisma);

@@ -1,3 +1,4 @@
+import { conflictNotes, sharedTexts } from '@/lib/text-images/sharing';
 import { familyMemberIds } from '@/domain/family-members';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { Prisma } from '@/generated/prisma/client';
@@ -172,7 +173,7 @@ const viewUrl = (runId: string) => `/api/imagenes/ver?tipo=vista&paso=${encodeUR
  * Las fotos del paso Fotos que se pueden usar: las corregidas, con su JPG
  * final aprobado, y las que se usan tal cual, con su original sin tocar.
  */
-type FinishedEdit = {
+export type FinishedEdit = {
   id: string;
   asIs: boolean;
   file: { url: string; type: string; name: string; size: number | null };
@@ -190,7 +191,7 @@ type FinishedEdit = {
 // Los originales que el navegador muestra; los demás, como las HEIC, se ven por la vista que armó la Mac.
 const SHOWABLE = ['image/jpeg', 'image/png', 'image/webp'];
 
-async function finishedEdits(db: Db, productId: string): Promise<FinishedEdit[]> {
+export async function finishedEdits(db: Db, productId: string): Promise<FinishedEdit[]> {
   const edits = await db.photoEdit.findMany({
     where: { productId, archivedAt: null },
     orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
@@ -337,7 +338,6 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
       media: true,
       videoVariants: true,
       variantKey: true,
-      textImages: { select: { textImage: { select: { id: true, slot: true, mediaPlace: true, pngRef: true, pngAt: true, fromDrive: true, fileName: true } } } },
       store: { select: { id: true, channel: { select: { kind: true, name: true } } } },
       product: {
         select: {
@@ -351,7 +351,7 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
         },
       },
       clips: { orderBy: [{ position: 'asc' }, { chosenAt: 'asc' }], select: { videoId: true } },
-      channelCopy: { select: { photos: true, photoIds: true, photoOrigins: true, variations: true, details: true, missingSince: true } },
+      channelCopy: { select: { photos: true, photoIds: true, photoOrigins: true, photoFound: true, variations: true, details: true, missingSince: true } },
     },
   });
   if (!p) throw new MediaError('La publicación no está en la cuenta.');
@@ -364,6 +364,8 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
   const measures = sole ? [] : allMeasures;
   const marks = (keys: string[]) => knownVariants(keys, measures);
   const origins = photoOriginsOf(copy?.photoOrigins);
+  // Las que no subió la app: las reconoció comparando las fotos del canal con las corregidas.
+  const recognized = new Set(Array.isArray(copy?.photoFound) ? copy.photoFound.filter((x): x is string => typeof x === 'string') : []);
   const edits = await finishedEdits(db, p.productId);
   const editName = new Map(edits.map((e, i) => [e.id, editLabel(e, i + 1)]));
 
@@ -382,7 +384,7 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
       note: text
         ? channelTextNote(text)
         : from && editName.has(from)
-          ? `Es ${editName.get(from)!.startsWith('Original') ? 'el' : 'la'} ${editName.get(from)!.toLowerCase()}`
+          ? `Es ${editName.get(from)!.startsWith('Original') ? 'el' : 'la'} ${editName.get(from)!.toLowerCase()}${recognized.has(id) ? ' (reconocida comparando las fotos)' : ''}`
           : null,
     };
   });
@@ -419,7 +421,9 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
     return out;
   });
   // Los PNG del paso Imágenes con texto que ya se generaron, con su lugar fijo si tienen.
-  const pieces = p.textImages.map((t) => t.textImage).sort((a, b) => Number(a.fromDrive) - Number(b.fromDrive) || a.slot - b.slot);
+  // Las suyas y las de su medida: la principal y sus formas de cobro comparten la imagen con texto.
+  const shared = (await sharedTexts(db, [p.id])).get(p.id) ?? { pieces: [], conflicts: [], group: [p.id] };
+  const pieces = shared.pieces.map((t) => t.textImage).sort((a, b) => Number(a.fromDrive) - Number(b.fromDrive) || a.slot - b.slot);
   const textPlaces = pieces.flatMap((ti) => (ti.pngRef && ti.pngAt && ti.mediaPlace ? [{ ref: { kind: 'text' as const, id: ti.id }, place: ti.mediaPlace }] : []));
   const text: MediaItem[] = pieces.flatMap((ti) =>
     ti.pngRef && ti.pngAt
@@ -485,6 +489,8 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
     protocol: protocolMedia(corrected, sole ? [sole.key] : allMeasures.map((m) => m.key), allMeasures, protocolTexts),
     // Lo que entra al armar como el protocolo además de las fotos, y lo que queda afuera y por qué.
     protocolTexts,
+    // Dos imágenes con texto distintas con el mismo número en la medida: cuál queda.
+    textConflicts: conflictNotes(shared.conflicts),
     protocolLeftOut: protocolLeftOut(corrected, sole ? [sole.key] : allMeasures.map((m) => m.key), allMeasures),
     // Las imágenes con texto con lugar fijo, que le ganan al orden del protocolo.
     textPlaces: textFixed,

@@ -29,6 +29,7 @@ import type { PieceFit } from './piece-html';
 import { renderPiece, type PieceRenderer } from './render';
 import { draftsForTextImage, findTextImagesInChannel, type FoundCode, type TextDraftsResult } from './channel-codes';
 import { placeTextImages } from './place';
+import { conflictNotes, optionGroups, sharedTexts, type SharedPiece } from './sharing';
 
 // El paso Imágenes con texto: las piezas de una publicación, o de toda su
 // familia (las mismas para todas sus medidas), cada una con su número
@@ -55,21 +56,73 @@ async function publicationFor(db: Db, accountId: string, publicationId: string) 
   return pub;
 }
 
-/** Las publicaciones que comparten la pieza: toda la familia, o solo ella. */
-async function sharing(db: Db, publicationId: string): Promise<{ ids: string[]; family: boolean }> {
+/** Las publicaciones que comparten la pieza: toda la familia, o solo ella, cada una con sus formas de cobro. */
+async function sharing(db: Db, publicationId: string): Promise<{ ids: string[]; family: boolean; measure: number }> {
   const family = await familyOf(db, publicationId);
-  return family && family.members.length > 1 ? { ids: family.members.map((m) => m.id), family: true } : { ids: [publicationId], family: false };
+  const base = family && family.members.length > 1 ? family.members.map((m) => m.id) : [publicationId];
+  const groups = await optionGroups(db, base);
+  const ids = [...new Set([...base, ...[...groups.values()].flatMap((g) => g.map((p) => p.id))])];
+  return { ids, family: base.length > 1, measure: groups.get(publicationId)?.length ?? 1 };
 }
 
-/** Las piezas de la publicación y su familia, por número. Si dos tienen el mismo número, la de ella. */
-async function piecesOf(db: Db, publicationId: string) {
+/**
+ * Las piezas de la publicación, por número: la suya; si no, la de su medida
+ * (la principal y sus formas de cobro); si no, la de su familia. Con dos
+ * distintas en la medida no se elige sola: queda la suya o ninguna, con aviso.
+ */
+async function piecesWith(db: Db, publicationId: string) {
   const { ids } = await sharing(db, publicationId);
-  const links = await db.publicationTextImage.findMany({ where: { publicationId: { in: ids }, textImage: { fromDrive: false } }, select: { publicationId: true, textImage: true } });
-  const bySlot = new Map<number, (typeof links)[number]['textImage']>();
-  for (const l of [...links].sort((a, b) => Number(b.publicationId === publicationId) - Number(a.publicationId === publicationId))) {
-    if (!bySlot.has(l.textImage.slot)) bySlot.set(l.textImage.slot, l.textImage);
+  const shared = (await sharedTexts(db, [publicationId])).get(publicationId);
+  const bySlot = new Map<number, SharedPiece>();
+  for (const x of [...(shared?.pieces ?? [])].sort((a, b) => Number(b.own) - Number(a.own))) {
+    if (!x.textImage.fromDrive && !bySlot.has(x.textImage.slot)) bySlot.set(x.textImage.slot, x.textImage);
   }
-  return [...bySlot.values()].sort((a, b) => a.slot - b.slot);
+  const conflicts = shared?.conflicts ?? [];
+  const blocked = new Set(conflicts.map((c) => c.slot));
+  const links = await db.publicationTextImage.findMany({ where: { publicationId: { in: ids }, textImage: { fromDrive: false } }, select: { textImage: true } });
+  for (const l of links) if (!bySlot.has(l.textImage.slot) && !blocked.has(l.textImage.slot)) bySlot.set(l.textImage.slot, l.textImage);
+  return { pieces: [...bySlot.values()].sort((a, b) => a.slot - b.slot), conflicts };
+}
+
+async function piecesOf(db: Db, publicationId: string) {
+  return (await piecesWith(db, publicationId)).pieces;
+}
+
+/** Deja la pieza en las publicaciones que la comparten y no tienen otra con ese número. */
+async function linkShared(db: Db | Prisma.TransactionClient, piece: { id: string; slot: number }, ids: string[]): Promise<void> {
+  const taken = await db.publicationTextImage.findMany({
+    where: { publicationId: { in: ids }, textImageId: { not: piece.id }, textImage: { fromDrive: false, slot: piece.slot } },
+    select: { publicationId: true },
+  });
+  const skip = new Set(taken.map((t) => t.publicationId));
+  await db.publicationTextImage.createMany({ data: ids.filter((id) => !skip.has(id)).map((publicationId) => ({ publicationId, textImageId: piece.id })), skipDuplicates: true });
+}
+
+/**
+ * Con dos imágenes con texto distintas en la misma medida: deja la de una
+ * publicación para toda la medida. Las otras salen de esas publicaciones y de
+ * su Organización de multimedia; su PNG queda en el Drive.
+ */
+export async function chooseSharedTextImage(db: Db, args: { accountId: string; publicationId: string; fromPublicationId: string; slot?: number }): Promise<{ kept: string; removed: number }> {
+  const slot = args.slot ?? 1;
+  checkSlot(slot);
+  const pub = await publicationFor(db, args.accountId, args.publicationId);
+  const group = (await optionGroups(db, [pub.id])).get(pub.id)!.map((p) => p.id);
+  if (!group.includes(args.fromPublicationId)) throw new TextImageError('Esa publicación no es de la misma medida: tiene que ser la principal o una de sus formas de cobro.');
+  const links = await db.publicationTextImage.findMany({
+    where: { publicationId: { in: group }, textImage: { fromDrive: false, slot } },
+    select: { publicationId: true, textImageId: true },
+  });
+  const kept = links.find((l) => l.publicationId === args.fromPublicationId)?.textImageId;
+  if (!kept) throw new TextImageError(`Esa publicación no tiene la imagen con texto ${slot}.`);
+  const others = [...new Set(links.filter((l) => l.textImageId !== kept).map((l) => l.textImageId))];
+  if (others.length > 0) {
+    await placeTextImages(db, group, { remove: others });
+    await db.publicationTextImage.deleteMany({ where: { publicationId: { in: group }, textImageId: { in: others } } });
+  }
+  await db.publicationTextImage.createMany({ data: group.map((publicationId) => ({ publicationId, textImageId: kept })), skipDuplicates: true });
+  await placeTextImages(db, group);
+  return { kept, removed: others.length };
 }
 
 /** La pieza de ese número, o null si todavía no hay. */
@@ -157,7 +210,7 @@ export async function loadTextImageStep(db: Db, args: { accountId: string; publi
   const slot = args.slot ?? 1;
   checkSlot(slot);
   const pub = await publicationFor(db, args.accountId, args.publicationId);
-  const [pieces, share, photos, brands] = await Promise.all([piecesOf(db, pub.id), sharing(db, pub.id), photoOptions(db, pub.productId), listBrands(db)]);
+  const [{ pieces, conflicts }, share, photos, brands] = await Promise.all([piecesWith(db, pub.id), sharing(db, pub.id), photoOptions(db, pub.productId), listBrands(db)]);
   const row = pieces.find((p) => p.slot === slot) ?? null;
   const content = row ? parsePiece(row.content) : emptyPiece();
   const photo = photos.find((p) => p.editId === row?.photoEditId) ?? null;
@@ -168,6 +221,10 @@ export async function loadTextImageStep(db: Db, args: { accountId: string; publi
     publication: { id: pub.id, title: pub.title, productName: pub.product.name },
     // En una familia, cuántas publicaciones comparten la pieza.
     sharedBy: share.family ? share.ids.length : 1,
+    // La principal y sus formas de cobro comparten la pieza.
+    sharedInMeasure: share.measure,
+    // Dos distintas con el mismo número en la medida: cuál queda.
+    conflicts: conflictNotes(conflicts),
     // La imagen que se está viendo, y todas las que tiene la publicación.
     slot,
     mediaPlace: row?.mediaPlace ?? null,
@@ -244,8 +301,8 @@ export async function saveTextImage(
       ...(args.mediaPlace !== undefined ? { mediaPlace: args.mediaPlace } : {}),
     };
     const id = row ? (await tx.textImage.update({ where: { id: row.id }, data })).id : (await tx.textImage.create({ data: { accountId: args.accountId, slot, ...data } })).id;
-    // Todas las medidas de la familia la usan.
-    await tx.publicationTextImage.createMany({ data: ids.map((publicationId) => ({ publicationId, textImageId: id })), skipDuplicates: true });
+    // Todas las medidas de la familia la usan, y las formas de cobro de cada una.
+    await linkShared(tx, { id, slot }, ids);
   });
   // Si ya tiene PNG y cambió su lugar, se mueve en Organización de multimedia.
   if (row?.pngRef && args.mediaPlace !== undefined && args.mediaPlace !== row.mediaPlace) await placeTextImages(db, ids);
@@ -313,6 +370,8 @@ export async function generateTextImage(
   const missing = pieceMissing(content);
   if (missing.length > 0) throw new TextImageError(missing.join(' '));
   const { ids } = await sharing(db, pub.id);
+  // La principal y las formas de cobro de la medida la llevan aunque se haya cargado en una sola.
+  await linkShared(db, row, ids);
   // Antes de cambiar el PNG: en las que no tienen el código, cuál de las fotos del canal es la anterior.
   const found = row.pngRef ? await findOld(db, ids) : [];
   const { png, fit } = await render(await paintFor(db, content, photo?.file ?? null));
