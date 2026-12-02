@@ -14,6 +14,8 @@ vi.hoisted(() => {
 const steps: string[] = [];
 let failPlan: number | null = null;
 let nextCode = 500;
+// Si el canal dejó la nueva en la familia de la otra medida.
+let inFamily: boolean | null = true;
 
 vi.mock('@/lib/channel-create', async (orig) => {
   const real = await orig<typeof import('@/lib/channel-create')>();
@@ -36,8 +38,9 @@ vi.mock('@/lib/channel-create', async (orig) => {
       steps.push(`crear principal ${code} a ${args.price}${args.recreate ? ' recreando' : ''}`);
       await db.publication.update({ where: { id: args.publicationId }, data: { externalId: code, channelStatus: 'ACTIVE' } });
       await db.channelCopy.create({ data: { publicationId: args.publicationId, readAt: new Date(), status: 'ACTIVE', channelProductId: 'UP-NUEVO', categoryId: 'MLA458878' } });
-      return { externalId: code, url: null, warnings: [], confirmed: true, created: [] };
+      return { externalId: code, url: null, warnings: [], confirmed: true, created: [], family: null };
     },
+    sameChannelFamily: async () => inFamily,
   };
 });
 vi.mock('@/lib/sale-option-copy', async (orig) => {
@@ -107,6 +110,7 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
   beforeEach(async () => {
     steps.length = 0;
     failPlan = null;
+    inFamily = true;
     stillUnderReview.clear();
     gatewayAt = null;
     await db.$executeRawUnsafe('TRUNCATE text_images, tasks, channel_copies, channel_sync_changes, publication_notes, pipeline_movements, publications, products, stores, channels, accounts, users CASCADE');
@@ -303,6 +307,50 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     const fresh2 = await db.publication.findUniqueOrThrow({ where: { id: r.newMainId } });
     expect(fresh2).toMatchObject({ variantKey: std, familyId: family.id, channelStatus: 'ACTIVE', recreatedFromId: stdOld });
     expect(fresh2.externalId).toBe(r.created[0].externalId);
+  });
+
+  it('una medida suelta se crea de nuevo en la familia de la otra medida y las viejas no se finalizan sin confirmación', async () => {
+    const { variantKey } = await import('@/domain/media');
+    const variants = [{ sku: 'SP-600-00', measure: 'STD' }, { sku: 'SP-600-50', measure: '0,50' }];
+    const [std, half] = variants.map((v) => variantKey(v)!);
+    const product = await db.product.create({ data: { accountId, name: 'Subconjunto SP-600', productType: 'Otros', variants: { create: variants.map((v, position) => ({ ...v, position })) } } });
+    const make = async (code: string, key: string) => {
+      const p = await db.publication.create({ data: { productId: product.id, storeId, externalId: code, title: 'Subconjunto', variantKey: key, installments: 0, price: 900, channelStatus: 'ACTIVE' } });
+      await db.channelCopy.create({ data: { publicationId: p.id, readAt: new Date(), status: 'ACTIVE', installments: 0, price: 900, categoryId: 'MLA458878' } });
+      return p.id;
+    };
+    // Las dos en la misma categoría, pero la STD quedó suelta en el canal.
+    const halfMain = await make('MLA800', half);
+    const stdOld = await make('MLA810', std);
+    const base = { accountId, publicationId: stdOld, measure: 'STD', allPlans: true, joinFamilyOfId: halfMain };
+
+    await expect(planRecreate(db, { ...base, joinFamilyOfId: stdOld })).rejects.toThrow('tiene que ser de la otra');
+    const plan = await planRecreate(db, base);
+    expect(plan.category.id).toBe('MLA458878');
+    expect(plan.old.map((o) => o.externalId)).toEqual(['MLA810']);
+    expect(plan.notes.join(' ')).toContain('no se finalizan: quedan activas hasta que la persona lo confirme');
+
+    // Sin confirmar: crea la nueva y no finaliza nada.
+    const r = await applyRecreate(db, { ...base, userId: 'u1' });
+    expect(r).toMatchObject({ joined: true, closed: [], keptOld: ['MLA810'] });
+    expect(steps.filter((x) => x.startsWith('finalizar'))).toEqual([]);
+    expect((await db.publication.findUniqueOrThrow({ where: { id: stdOld } })).channelStatus).toBe('ACTIVE');
+    const created = steps.filter((x) => x.startsWith('crear principal'));
+    expect(created).toHaveLength(1);
+
+    // Con la confirmación, pero el canal dice que no quedó en la familia: no finaliza.
+    inFamily = false;
+    const no = await applyRecreate(db, { ...base, closeOld: true, userId: 'u1' });
+    expect(no).toMatchObject({ joined: false, closed: [], keptOld: ['MLA810'] });
+    expect(no.warnings.join(' ')).toContain('las viejas no se finalizaron');
+    expect(steps.filter((x) => x.startsWith('finalizar'))).toEqual([]);
+
+    // Con la confirmación y en la familia: retoma sin crear de nuevo y finaliza la vieja.
+    inFamily = true;
+    const yes = await applyRecreate(db, { ...base, closeOld: true, userId: 'u1' });
+    expect(yes).toMatchObject({ joined: true, closed: ['MLA810'], keptOld: [] });
+    expect(steps.filter((x) => x.startsWith('crear principal'))).toHaveLength(1);
+    expect((await db.publication.findUniqueOrThrow({ where: { id: halfMain } })).channelStatus).toBe('ACTIVE');
   });
 
   it('no recrea sin publicaciones vivas, ni en una categoría que no existe', async () => {

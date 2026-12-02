@@ -20,6 +20,8 @@ export type VariantInfo = {
   familyId: string | null;
   // Las características que parecen la de variante: las que no son del formulario de la categoría, o se llaman como una medida.
   variant: VariantAttribute[];
+  // Todas, para buscar la de la medida por su valor.
+  attributes: VariantAttribute[];
 };
 
 /** Cómo está una publicación en Mercado Libre: su producto, su familia y su característica de variante. */
@@ -37,10 +39,10 @@ export async function readVariantInfo(accessToken: string, itemId: string): Prom
     }
   }
   const attributes = Array.isArray(o.attributes) ? o.attributes.filter(isObj) : [];
-  const variant = attributes
-    .map((a) => ({ id: text(a.id), name: text(a.name) ?? '', value: text(a.value_name) }))
+  const all = attributes.map((a) => ({ id: text(a.id), name: text(a.name) ?? '', value: text(a.value_name) })).filter((a) => a.name);
+  const variant = all
     .filter((a) => a.name && (!a.id || /^medidas?$/i.test(a.name) || /^(MEDIDA|MEDIDAS|SIZE)$/i.test(a.id ?? '')));
-  return { itemId, status: text(o.status), familyName: text(o.family_name), userProductId, familyId, variant };
+  return { itemId, status: text(o.status), familyName: text(o.family_name), userProductId, familyId, variant, attributes: all };
 }
 
 /** Lo que respondió Mercado Libre, tal cual, para entender un rechazo. */

@@ -11,7 +11,7 @@ import { planLabel } from '@/domain/pricing';
 import { ensureChannelCategory } from '@/lib/catalog-categories';
 import { loadCatalogData, saveCatalogData } from '@/lib/catalog-data';
 import { parseNameValueList } from '@/domain/name-value';
-import { createChecks, createInChannel } from '@/lib/channel-create';
+import { createChecks, createInChannel, sameChannelFamily } from '@/lib/channel-create';
 import { changeStatus } from '@/lib/channel-status';
 import { readOne } from '@/lib/channel-sync';
 import { listScoredPublications } from '@/lib/queries/scoring';
@@ -122,6 +122,11 @@ export type RecreateArgs = {
   // Una sola medida, por su nombre ("STD", "0,50"): se recrean solo sus opciones y las demás no se tocan.
   measure?: string | null;
   allPlans: boolean;
+  // Para una medida que en el canal quedó suelta: la publicación de otra medida a cuya familia del canal se suma.
+  // Se recrea en su misma categoría, con su característica de variante y su nombre de familia.
+  joinFamilyOfId?: string | null;
+  // Con joinFamilyOfId, las viejas no se finalizan hasta que se pida.
+  closeOld?: boolean;
 };
 
 const sameMeasure = (a: string | null | undefined, b: string | null | undefined) => measureText(a) !== null && measureText(a) === measureText(b);
@@ -154,11 +159,19 @@ export async function planRecreate(db: Db, args: RecreateArgs): Promise<Recreate
     : [];
   // La categoría destino: la pedida, o la que tiene la mayoría de las opciones activas del producto.
   const groups = await productChannelCategories(db, { productId: pub.productId, storeId: pub.storeId });
+  // Para sumarla a la familia de otra medida: en la categoría de esa medida.
+  const joinRef = args.joinFamilyOfId ? everything.find((p) => p.id === args.joinFamilyOfId) ?? null : null;
+  if (args.joinFamilyOfId) {
+    if (!joinRef || !isLive(joinRef)) throw new RecreateError('La publicación de la otra medida tiene que ser del mismo producto y estar viva en el canal.');
+    if (!measure) throw new RecreateError('Para sumarla a la familia de otra medida, pasá la medida que quedó suelta.');
+    if (joinRef.variantKey === measure.key) throw new RecreateError('La publicación de referencia es de la misma medida: tiene que ser de la otra.');
+    if (!args.categoryId?.trim() && joinRef.channelCopy?.categoryId) args = { ...args, categoryId: joinRef.channelCopy.categoryId };
+  }
   const proposed = !args.categoryId?.trim() ? (groups[0] ?? null) : null;
   if (!args.categoryId?.trim() && !proposed) throw new RecreateError(`No se sabe en qué categoría están las opciones activas del producto en ${channelName}: pasá la categoría destino.`);
   const categoryId = args.categoryId?.trim() || proposed!.categoryId;
   const inTarget = all.filter((p) => isLive(p) && p.channelCopy?.categoryId === categoryId);
-  if (measure && inTarget.length > 0 && inTarget.length === all.filter(isLive).length) {
+  if (!joinRef && measure && inTarget.length > 0 && inTarget.length === all.filter(isLive).length) {
     throw new RecreateError(`Las opciones de ${measure.label} ya están en esa categoría (${categoryId}): no hay nada que recrear.`);
   }
   let category;
@@ -230,8 +243,12 @@ export async function planRecreate(db: Db, args: RecreateArgs): Promise<Recreate
     );
   } else if (chosen) {
     if (chosen.channelCategory !== category.id) notes.push(`La publicación nueva está en otra categoría en la app: al aplicar se le pone ${category.name} (${category.id}) y hay que revisar sus datos de catálogo.`);
-    const info = await createChecks(db, { accountId: args.accountId, publicationId: chosen.id, recreate: true });
+    const info = await createChecks(db, { accountId: args.accountId, publicationId: chosen.id, recreate: true, familyRefId: joinRef?.id });
     if (info.blocked) missing.push(info.blocked);
+    if (joinRef && info.familyShape) {
+      const f = info.familyShape;
+      notes.push(`Va con la característica «${f.variantName}», valor «${Object.values(f.values)[0] ?? measure?.label ?? ''}» y nombre de familia «${f.familyName}», ${f.source === 'canal' ? `leídos de ${joinRef.externalId}` : 'porque no se pudo leer la otra medida del canal'}.`, ...f.notes);
+    }
     for (const c of info.checks) {
       if (c.ok || !c.blocking) continue;
       // La categoría se pone al aplicar: lo que diga ahora de la categoría no frena.
@@ -246,7 +263,10 @@ export async function planRecreate(db: Db, args: RecreateArgs): Promise<Recreate
   }
   if (toCreate.some((t) => t.price === null)) missing.push('Falta el precio de alguna forma de cobro.');
   for (const o of old) if (o.closeBlocked) notes.push(`${o.externalId}: ${o.closeBlocked}`);
-  notes.push(`Las viejas se finalizan recién al final, cuando la nueva y sus opciones ya existen en ${channelName}.`);
+  if (joinRef) {
+    notes.push(`Se crea ${measure!.label} de nuevo para que quede en la familia de ${joinRef.externalId} en ${channelName}. Si no hay una sin publicar de ${measure!.label}, la característica y el nombre de familia se leen del canal al aplicar.`);
+    notes.push(args.closeOld ? `Las viejas de ${measure!.label} se finalizan al final, cuando la nueva y sus opciones ya existen.` : `Las viejas de ${measure!.label} no se finalizan: quedan activas hasta que la persona lo confirme (finalizar_viejas).`);
+  } else notes.push(`Las viejas se finalizan recién al final, cuando la nueva y sus opciones ya existen en ${channelName}.`);
 
   return {
     product: { id: pub.productId, name: pub.product.name },
@@ -293,6 +313,10 @@ export type RecreateResult = {
   closed: string[];
   pending: { externalId: string; why: string }[];
   warnings: string[];
+  // Si la nueva quedó en la familia del canal de la otra medida. Null: no se pidió o no se pudo saber.
+  joined: boolean | null;
+  // Las viejas que quedaron activas, sin finalizar.
+  keptOld: string[];
 };
 
 /** Copia en la app la principal vieja como una publicación nueva, sin publicar. */
@@ -334,6 +358,7 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
   let newMainId: string;
   let newCode: string;
   const created: RecreateResult['created'] = [];
+  let joined: boolean | null = null;
 
   if (plan.resume) {
     // Se cortó a mitad: la nueva ya está en el canal. No se crea de nuevo.
@@ -355,7 +380,7 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
       const kept = attributesForCategory(parseNameValueList(current.attributes), form.fields.map((f) => f.label));
       await db.publication.update({ where: { id: newMainId }, data: { attributes: kept as Prisma.InputJsonValue } });
     }
-    const info = await createChecks(db, { accountId: args.accountId, publicationId: newMainId, recreate: true });
+    const info = await createChecks(db, { accountId: args.accountId, publicationId: newMainId, recreate: true, familyRefId: args.joinFamilyOfId });
     const failing = info.checks.filter((c) => c.blocking && !c.ok).map((c) => `${c.label}: ${c.detail}`);
     if (info.blocked || failing.length > 0) throw new RecreateError(`No se puede crear la nueva: ${[info.blocked, ...failing].filter(Boolean).join(' ')}`);
 
@@ -372,8 +397,10 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
       userId: args.userId,
       now: args.now,
       recreate: true,
+      familyRefId: args.joinFamilyOfId,
     });
     warnings.push(...made.warnings);
+    joined = made.family?.joined ?? null;
     newCode = made.externalId;
     if (oldFamily) await db.publication.update({ where: { id: newMainId }, data: { familyId: oldFamily } });
     created.push({ plan: main.plan, label: main.label, externalId: made.externalId, confirmed: made.confirmed, error: null });
@@ -431,6 +458,22 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
     });
   }
 
+  // Para sumarla a la familia de otra medida, las viejas no se finalizan sin que la persona lo confirme.
+  if (args.joinFamilyOfId) {
+    // Se vuelve a leer del canal: también cuando se retoma, que la nueva ya estaba creada.
+    if (joined === null) joined = await sameChannelFamily(db, newMainId, args.joinFamilyOfId);
+    const keptOld = plan.old.map((o) => o.externalId);
+    if (!args.closeOld) return { plan, newMainId, created, closed: [], pending: [], warnings, joined, keptOld };
+    // Si la nueva no quedó en la familia de la otra medida, finalizar las viejas no arregla nada: quedan.
+    if (joined !== true) {
+      warnings.push(
+        joined === false
+          ? `La nueva ${newCode} no quedó en la misma familia del canal que la otra medida: las viejas no se finalizaron.`
+          : `No se pudo confirmar en el canal que la nueva ${newCode} quedó en la familia de la otra medida: las viejas no se finalizaron.`,
+      );
+      return { plan, newMainId, created, closed: [], pending: [], warnings, joined, keptOld };
+    }
+  }
   // 6. Recién ahora, las viejas que siguen vivas se finalizan. Las que no se pueden quedan pendientes.
   const closable = plan.old.filter((o) => !o.closeBlocked).map((o) => o.id);
   const r = closable.length > 0 ? await changeStatus(db, { accountId: args.accountId, publicationIds: closable, action: 'close', userId: args.userId }) : { done: [], failed: [] };
@@ -438,7 +481,7 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
   const pendingRows = plan.old.filter((o) => o.closeBlocked || failedIds.has(o.id));
   const pending = pendingRows.map((o) => ({ externalId: o.externalId, why: r.failed.find((f) => f.id === o.id)?.message ?? o.closeBlocked! }));
   if (pendingRows.length > 0) await markPendingClose(db, { accountId: args.accountId, publicationIds: pendingRows.map((o) => o.id), why, userId: args.userId, now: args.now });
-  return { plan, newMainId, created, closed: plan.old.filter((o) => r.done.some((d) => d.id === o.id)).map((o) => o.externalId), pending, warnings };
+  return { plan, newMainId, created, closed: plan.old.filter((o) => r.done.some((d) => d.id === o.id)).map((o) => o.externalId), pending, warnings, joined, keptOld: [] };
 }
 
 /** Deja anotado que hay que finalizarlas, con una tarea que lo avisa. */

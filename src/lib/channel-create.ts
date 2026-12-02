@@ -2,7 +2,8 @@ import type { PrismaClient } from '@/generated/prisma/client';
 import { Prisma } from '@/generated/prisma/client';
 import { getChannelAdapter } from '@/channels';
 import { ConnectError } from '@/channels/connect';
-import { getChannelPublisher, PublishError, type ChannelAttributeUpdate, type ChannelPicture } from '@/channels/publish';
+import { getChannelPublisher, PublishError, type ChannelAttributeUpdate, type ChannelPicture, type ChannelPublisher } from '@/channels/publish';
+import { measureAttribute, mostCommon, valueLike } from '@/domain/variant-format';
 import { planLabel } from '@/domain/pricing';
 import { packageState } from '@/lib/package-check';
 import { mergeCatalogAttributes, normalizeText, readCatalogValues } from '@/domain/catalog-data';
@@ -185,10 +186,112 @@ function measuresCheck(measures: Measure[], targets: Target[], published: { labe
   };
 }
 
+/** Cómo va la medida nueva en el canal para quedar en la misma familia que las publicadas. */
+export type FamilyShape = {
+  // canal: se leyó de las medidas publicadas. nueva: la familia no tiene nada publicado. sin leer: no se pudo leer del canal.
+  source: 'canal' | 'nueva' | 'sin leer';
+  variantName: string;
+  familyName: string;
+  // El valor con que va cada medida que se crea, por su clave.
+  values: Record<string, string>;
+  // Las medidas publicadas de donde salió.
+  references: { externalId: string; measure: string | null; variantName: string | null; value: string | null; familyName: string | null; channelProductId: string | null; familyId: string | null }[];
+  notes: string[];
+};
+
+const DEFAULT_VARIANT_NAME = 'Medida';
+const LIVE_OUT: ('CLOSED' | 'DELETED' | 'UNPUBLISHED')[] = ['CLOSED', 'DELETED', 'UNPUBLISHED'];
+
+/**
+ * Si dos publicaciones quedaron en la misma familia del canal. Null: no se pudo saber.
+ */
+export async function sameChannelFamily(db: Db, aId: string, bId: string): Promise<boolean | null> {
+  const pubs = await db.publication.findMany({
+    where: { id: { in: [aId, bId] }, externalId: { not: null } },
+    select: { id: true, externalId: true, store: { select: { id: true, channel: { select: { kind: true } } } } },
+  });
+  if (pubs.length !== 2 || pubs[0].store.id !== pubs[1].store.id) return null;
+  const publisher = getChannelPublisher(pubs[0].store.channel.kind);
+  if (!publisher?.variantInfo) return null;
+  try {
+    const [a, b] = await Promise.all(pubs.map((x) => withAccessToken(db, x.store.id, (token) => publisher.variantInfo!(token, x.externalId!))));
+    if (!a.familyId || !b.familyId) return null;
+    return a.familyId === b.familyId;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Antes de crear una medida en una familia que ya tiene medidas publicadas: lee
+ * del canal el nombre exacto de su característica de variante, cómo escriben
+ * sus valores y su nombre de familia, para usar los mismos. Con otro nombre el
+ * canal la deja suelta, sin selector de medida. «Medida» y el título solo
+ * cuando la familia es nueva. refId: la publicación a cuya familia hay que sumarla.
+ */
+async function familyShape(db: Db, p: Loaded, targets: Target[], publisher: ChannelPublisher | null, refId?: string | null): Promise<FamilyShape> {
+  const measures = measuresOf(p.product.variants);
+  const title = p.title?.trim() ?? '';
+  const plain = (source: FamilyShape['source'], notes: string[] = []): FamilyShape => ({
+    source,
+    variantName: DEFAULT_VARIANT_NAME,
+    familyName: title,
+    values: Object.fromEntries(targets.flatMap((t) => (t.measure ? [[t.key, t.measure]] : []))),
+    references: [],
+    notes,
+  });
+  const keys = new Set(targets.map((t) => t.key));
+  const ids = targets.flatMap((t) => (t.id ? [t.id] : []));
+  const rows = await db.publication.findMany({
+    where: refId
+      ? { id: refId, productId: p.product.id, externalId: { not: null } }
+      : { productId: p.product.id, storeId: p.store.id, externalId: { not: null }, mainOptionId: null, id: { notIn: ids }, channelStatus: { notIn: LIVE_OUT }, NOT: { channelCopy: { missingSince: { not: null } } } },
+    orderBy: { createdAt: 'asc' },
+    select: { id: true, externalId: true, variantKey: true, familyId: true },
+  });
+  // Las otras medidas: primero las de su familia en la app.
+  const others = rows.filter((r) => refId || (r.variantKey && !keys.has(r.variantKey)));
+  const refs = [...others.filter((r) => p.familyId && r.familyId === p.familyId), ...others.filter((r) => !p.familyId || r.familyId !== p.familyId)].slice(0, 3);
+  if (refs.length === 0) return plain('nueva');
+  if (!publisher?.variantInfo) return plain('sin leer', ['No se puede leer del canal cómo están las medidas publicadas.']);
+  const references: FamilyShape['references'] = [];
+  const notes: string[] = [];
+  for (const r of refs) {
+    const measure = measures.find((m) => m.key === r.variantKey) ?? null;
+    try {
+      const info = await withAccessToken(db, p.store.id, (token) => publisher.variantInfo!(token, r.externalId!));
+      const attr = measureAttribute(info.attributes.filter((a) => a.id !== 'SELLER_SKU'), measure?.measure ?? measure?.label ?? null);
+      references.push({ externalId: r.externalId!, measure: measure?.label ?? null, variantName: attr?.name ?? null, value: attr?.value ?? null, familyName: info.familyName, channelProductId: info.channelProductId, familyId: info.familyId });
+    } catch (e) {
+      if (!(e instanceof PublishError || e instanceof ConnectError || e instanceof Error)) throw e;
+      notes.push(`No se pudo leer ${r.externalId} del canal: ${e.message}`);
+    }
+  }
+  const variantName = mostCommon(references.map((r) => r.variantName));
+  if (!variantName) {
+    return { ...plain('sin leer', [...notes, `No se encontró la característica de la medida en ${refs.map((r) => r.externalId).join(', ')}: iría «${DEFAULT_VARIANT_NAME}» y puede quedar suelta. Revisalo antes de crear.`]), references };
+  }
+  const familyName = mostCommon(references.map((r) => r.familyName)) ?? title;
+  const variantNames = [...new Set(references.flatMap((r) => (r.variantName ? [r.variantName] : [])))];
+  if (variantNames.length > 1) notes.push(`Las medidas publicadas no usan el mismo nombre de característica (${variantNames.map((n) => `«${n}»`).join(', ')}): va «${variantName}», el de la mayoría. Las otras siguen sueltas (join_family_in_channel).`);
+  const families = [...new Set(references.flatMap((r) => (r.familyName ? [r.familyName] : [])))];
+  if (families.length > 1) notes.push(`Las medidas publicadas no tienen el mismo nombre de familia: va «${familyName}».`);
+  if (familyName !== title) notes.push(`El nombre de familia en el canal es «${familyName}», distinto del título de la app: se usa el del canal para que quede en la misma familia.`);
+  const samples = references.flatMap((r) => (r.variantName === variantName && r.value ? [r.value] : []));
+  return {
+    source: 'canal',
+    variantName,
+    familyName,
+    values: Object.fromEntries(targets.flatMap((t) => (t.measure ? [[t.key, valueLike(t.measure, samples)]] : []))),
+    references,
+    notes,
+  };
+}
+
 /** Qué está listo y qué falta para crear la publicación en el canal. Con varias medidas, una por medida. */
 // recreate: la crea el flujo de recrear el producto en otra categoría (src/lib/recreate.ts), que finaliza
 // las viejas al final: que estén en otra categoría solo se avisa.
-export async function createChecks(db: Db, args: { accountId: string; publicationId: string; recreate?: boolean }) {
+export async function createChecks(db: Db, args: { accountId: string; publicationId: string; recreate?: boolean; familyRefId?: string | null }) {
   const minPhotos = MIN_CREATE_PHOTOS;
   const p = await load(db, args.accountId, args.publicationId);
   const channelName = getChannelAdapter(p.store.channel.kind, p.store.channel.name).name;
@@ -330,6 +433,8 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
     // Las medidas de la familia que ya están publicadas.
     published,
     stock,
+    // Con medidas: el nombre de la característica, el nombre de familia y el valor de cada una, como van al canal.
+    familyShape: byMeasure && targets.length > 0 && publisher && p.store.connection?.status === 'ACTIVE' ? await familyShape(db, p, targets, publisher, args.familyRefId) : null,
   };
 }
 
@@ -349,6 +454,8 @@ type CreateArgs = {
   recreate?: boolean;
   // La forma de cobro con que se crea, como en create_sale_option: se pone apenas se crea. Sin decirla, la del tipo.
   plan?: number;
+  // La publicación de otra medida a cuya familia del canal hay que sumarla: se usan su característica y su nombre de familia.
+  familyRefId?: string | null;
 };
 type Created = {
   // La primera que se creó.
@@ -358,6 +465,8 @@ type Created = {
   confirmed: boolean;
   // Con medidas, cada una con su código.
   created: { label: string; externalId: string }[];
+  // Con medidas: cómo se mandó y si quedó en la familia del canal de las otras. joined null: no se pudo saber.
+  family: { variantName: string; familyName: string; source: FamilyShape['source']; joined: boolean | null; members: { label: string; externalId: string; channelProductId: string | null; familyId: string | null }[] } | null;
 };
 
 /**
@@ -469,10 +578,14 @@ async function create(db: Db, args: CreateArgs, info: CreateInfo): Promise<Creat
 
   // La de la publicación, la de la cuenta o la de la ficha.
   const { warranty } = warrantyForCreate(p.warranty, await accountWarranty(db, args.accountId), p.product.warranty);
+  // En una familia que ya tiene medidas publicadas: el mismo nombre de característica, de familia y formato de valor.
+  const shape = byMeasure ? await familyShape(db, p, targets, publisher, args.familyRefId) : null;
+  if (shape) warnings.push(...shape.notes);
   let created;
   try {
     created = await withAccessToken(db, p.store.id, (token) =>
       publisher.create(token, {
+        ...(shape ? { familyName: shape.familyName, variantName: shape.variantName } : {}),
         title: p.title!.trim(),
         categoryId: category.id,
         currency: p.currency,
@@ -484,6 +597,7 @@ async function create(db: Db, args: CreateArgs, info: CreateInfo): Promise<Creat
         members: targets.map((t, i) => ({
           sku: t.sku,
           measure: t.measure,
+          variantValue: shape?.values[t.key] ?? null,
           price: priceOf(t),
           quantity: byMeasure ? args.quantities![t.key] : args.quantity!,
           pictures: own[i],
@@ -596,8 +710,27 @@ async function create(db: Db, args: CreateArgs, info: CreateInfo): Promise<Creat
   }
   // La familia toma el código que le dio el canal, si lo leyó.
   if (p.familyId) await fillFamilyCode(db, p.familyId).catch((e) => console.error('No se pudo guardar el código de la familia', e instanceof Error ? e.message : e));
+  // Con lo recién creado: si quedó en la misma familia del canal que las otras medidas.
+  let family: Created['family'] = null;
+  if (shape) {
+    const members: NonNullable<Created['family']>['members'] = [];
+    for (const { t, c } of done) {
+      const info = publisher.variantInfo ? await withAccessToken(db, p.store.id, (token) => publisher.variantInfo!(token, c.externalId)).catch(() => null) : null;
+      members.push({ label: t.label, externalId: c.externalId, channelProductId: info?.channelProductId ?? null, familyId: info?.familyId ?? null });
+    }
+    const wanted = mostCommon(shape.references.map((r) => r.familyId));
+    const joined = shape.references.length === 0 ? null : !wanted || members.some((m) => !m.familyId) ? null : members.every((m) => m.familyId === wanted);
+    family = { variantName: shape.variantName, familyName: shape.familyName, source: shape.source, joined, members };
+    const refs = shape.references.map((r) => `${r.externalId}${r.measure ? ` (${r.measure})` : ''}`).join(', ');
+    if (joined === false) {
+      warnings.push(`${names(members.filter((m) => m.familyId !== wanted).map((m) => `${m.label} (${m.externalId})`))} no quedó en la misma familia de ${info.channelName} que ${refs}: allá va a aparecer suelta, sin selector de medida. Se mandó «${shape.variantName}» con nombre de familia «${shape.familyName}».`);
+    } else if (joined === null && shape.references.length > 0) {
+      warnings.push(`No se pudo confirmar en ${info.channelName} si quedó en la misma familia que ${refs}: revisá que la página muestre el selector de medida.`);
+    }
+  }
   const first = done[0].c;
   return {
+    family,
     externalId: first.externalId,
     url: first.url,
     warnings: [...new Set(warnings)],

@@ -47,6 +47,16 @@ export type ChannelNewMember = VariantLike & {
   pictures: number[];
   // Los datos de catálogo que cambian con la medida, por ejemplo el diámetro: le ganan a los de la familia.
   attributes?: ChannelAttributeUpdate[];
+  // El valor de la medida como hay que escribirlo en el canal, igual que las que ya están publicadas. Sin decir, la medida.
+  variantValue?: string | null;
+};
+
+/** Cómo está una publicación en el canal: su producto allá, su familia y sus características, para saber cuál es la de la medida. */
+export type ChannelVariantInfo = {
+  familyName: string | null;
+  channelProductId: string | null;
+  familyId: string | null;
+  attributes: { id: string | null; name: string; value: string | null }[];
 };
 
 /**
@@ -80,6 +90,10 @@ export type ChannelNewListing = {
   warranty: Warranty | null;
   // Una sola, o una por medida, todas en la misma familia.
   members: ChannelNewMember[];
+  // Para sumar medidas a una familia que ya está en el canal: su nombre de familia y el nombre de su
+  // característica de variante, tal cual están allá. Sin decir, el título y «Medida».
+  familyName?: string | null;
+  variantName?: string | null;
 };
 
 /** Una publicación que se creó: su código, su link y el código de cada foto en el canal, si lo informa. */
@@ -159,6 +173,8 @@ export interface ChannelPublisher {
    * la primera; si ya se creó alguna, sigue con las demás y avisa cuál faltó.
    */
   create(accessToken: string, listing: ChannelNewListing): Promise<ChannelCreated>;
+  /** Cómo está una publicación en el canal: su producto, su familia y sus características. */
+  variantInfo?(accessToken: string, externalId: string): Promise<ChannelVariantInfo>;
   /**
    * Deja las fotos de la publicación en ese orden y, si tiene medidas, las de
    * cada una. Devuelve el código de cada foto, si lo informa.

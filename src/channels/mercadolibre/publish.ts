@@ -1,4 +1,5 @@
 import { MercadoLibreRequestError, mlGet, mlSend } from './http';
+import { readVariantInfo } from './family-repair';
 import { CAMPAIGN_TAG, CLASSIC, inFull, installmentsOf, INSTALLMENT_TAGS, listingsOfProducts, LOW_INTEREST_TAG, PREMIUM, tagsOf, variationsOf } from './listings';
 import { measureText, variantKey, type VariantLike } from '@/domain/media';
 import { formatPrice } from '@/domain/money';
@@ -469,7 +470,7 @@ async function createMembers(accessToken: string, l: ChannelNewListing, family: 
     let body: unknown;
     try {
       body = await send('POST', '/items', accessToken, {
-        ...(family ? { family_name: l.title } : { title: l.title }),
+        ...(family ? { family_name: l.familyName?.trim() || l.title } : { title: l.title }),
         category_id: l.categoryId,
         price: m.price,
         currency_id: l.currency,
@@ -482,8 +483,9 @@ async function createMembers(accessToken: string, l: ChannelNewListing, family: 
           ...l.attributes.filter((a) => !m.attributes?.some((x) => x.id === a.id)).map(attributeBody),
           ...(m.attributes ?? []).map(attributeBody),
           ...(m.sku ? [{ id: 'SELLER_SKU', value_name: m.sku }] : []),
-          // Las categorías de repuestos no traen un campo de medida: va con su nombre.
-          ...(m.measure ? [{ name: 'Medida', value_name: m.measure }] : []),
+          // Las categorías de repuestos no traen un campo de medida: va con su nombre. En una familia que ya
+          // está publicada, con el mismo nombre y el mismo formato que sus otras medidas: si no, queda suelta.
+          ...(m.measure ? [{ name: l.variantName?.trim() || 'Medida', value_name: m.variantValue?.trim() || m.measure }] : []),
         ],
         ...(l.warranty ? { sale_terms: warrantyTerms(l.warranty) } : {}),
       });
@@ -537,6 +539,11 @@ export const mercadolibrePublisher: ChannelPublisher = {
 
   async create(accessToken, l) {
     return createMembers(accessToken, l, await separateVariants(accessToken));
+  },
+
+  async variantInfo(accessToken, externalId) {
+    const info = await readVariantInfo(accessToken, externalId);
+    return { familyName: info.familyName, channelProductId: info.userProductId, familyId: info.familyId, attributes: info.attributes };
   },
 
   async updatePictures(accessToken, externalId, pictures, layout) {

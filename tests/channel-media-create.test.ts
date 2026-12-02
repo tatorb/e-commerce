@@ -167,6 +167,9 @@ type Item = {
   userProduct?: string;
   listing_type_id?: string;
   tags?: string[];
+  // Con familias: el nombre de familia con que se creó y la familia en que el canal la dejó.
+  familyName?: string;
+  familyId?: string;
 };
 
 describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
@@ -228,6 +231,12 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
         const measure = body.attributes.find((a: { name?: string }) => a.name === 'Medida')?.value_name;
         const title = body.title ?? `${body.family_name}${measure ? ` ${measure}` : ''}`;
         items[id] = { title, price: body.price, pictures, sold: 0, category_id: body.category_id, attributes: body.attributes, variations };
+        if (separate) {
+          // Como Mercado Libre: quedan en la misma familia las del mismo nombre de familia y la misma característica de variante.
+          const custom = body.attributes.find((a: { id?: string; name?: string }) => !a.id && a.name)?.name ?? '';
+          const same = Object.values(items).find((x) => x.familyName === body.family_name && (x.attributes as { id?: string; name?: string }[]).some((a) => !a.id && a.name === custom) && x.familyId);
+          Object.assign(items[id], { familyName: body.family_name, userProduct: `MLAU${id.slice(3)}`, familyId: same?.familyId ?? `FAM-${id}` });
+        }
         return json(201, {
           id,
           permalink: `https://articulo.mercadolibre.com.ar/${id.replace('MLA', 'MLA-')}`,
@@ -242,6 +251,16 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       }
       if (desc) return descriptions[desc[1]] ? json(200, { plain_text: descriptions[desc[1]] }) : json(404, {});
       const item = u.pathname.match(/^\/items\/(\w+)$/);
+      // Cómo quedó una publicación: su producto, su nombre de familia y sus características.
+      if (item && item[1] !== 'bulk' && req.method === 'GET' && u.searchParams.get('include_attributes') === 'all') {
+        const it = items[item[1]];
+        return it ? json(200, { id: item[1], status: it.status ?? 'active', family_name: it.familyName, user_product_id: it.userProduct, attributes: it.attributes }) : json(404, {});
+      }
+      const userProduct = u.pathname.match(/^\/user-products\/(\w+)$/);
+      if (userProduct && req.method === 'GET') {
+        const it = Object.values(items).find((x) => x.userProduct === userProduct[1]);
+        return it ? json(200, { id: userProduct[1], family_id: it.familyId }) : json(404, {});
+      }
       // Las cuotas: el tipo y las etiquetas de la publicación.
       if (item && req.method === 'GET' && u.searchParams.get('attributes') === 'listing_type_id,tags') {
         const it = items[item[1]];
@@ -1140,7 +1159,7 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
     await withPackage(pub.id);
 
     const created = await createInChannel(db, { accountId, publicationId: pub.id, price: 45000, quantity: 3, listingType: 'premium', userId: null });
-    expect(created).toEqual({ externalId: 'MLA900', url: 'https://articulo.mercadolibre.com.ar/MLA-900', warnings: [], confirmed: true, created: [] });
+    expect(created).toEqual({ externalId: 'MLA900', url: 'https://articulo.mercadolibre.com.ar/MLA-900', warnings: [], confirmed: true, created: [], family: null });
     const post = calls.find((c) => c.path === '/items')!.body as Record<string, unknown>;
     expect(post).toMatchObject({
       title: 'Kit Embrague Ford Ka 1.6',
@@ -1513,6 +1532,62 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       const again = await createInChannel(db, { accountId, publicationId: other.id, price: 80000, quantities: { 'sku:SP-414 medida:0.50': 5 }, listingType: 'clasica', userId: null });
       expect(again.created).toEqual([{ label: '0,50', externalId: 'MLA901' }]);
       expect(calls.filter((c) => c.path === '/items')).toHaveLength(1);
+    });
+
+    it('una medida nueva usa la característica, el nombre de familia y el formato de las que ya están en el canal', async () => {
+      await db.productVariant.updateMany({ where: { productId, measure: '0,50' }, data: { sku: 'RECHAZAR' } });
+      const pub = await db.publication.create({ data: { productId, storeId, title: 'Subconjunto Peugeot 1.6 SP-413', channelStatus: 'UNPUBLISHED' } });
+      await withPackage(pub.id);
+      await saveMedia(db, { accountId, publicationId: pub.id, refs: [{ kind: 'asset', url: 'https://otra/foto.jpg' }] });
+      const rejected = 'sku:RECHAZAR medida:0.50';
+      const first = await createInChannel(db, { accountId, publicationId: pub.id, price: 80000, quantities: { [std]: 2, [rejected]: 5 }, listingType: 'clasica', userId: null });
+      // Familia nueva: «Medida» y el título.
+      expect(first.family).toMatchObject({ variantName: 'Medida', familyName: 'Subconjunto Peugeot 1.6 SP-413', source: 'nueva' });
+      // En el canal la STD está con otro nombre de característica y otro nombre de familia.
+      items.MLA900.familyName = 'Subconjunto Motor Peugeot SP413';
+      items.MLA900.attributes = (items.MLA900.attributes as { name?: string }[]).map((a) => (a.name === 'Medida' ? { name: 'Medidas', value_name: 'STD' } : a));
+      const other = await db.publication.findFirstOrThrow({ where: { productId, variantKey: rejected } });
+      await db.productVariant.updateMany({ where: { productId, measure: '0,50' }, data: { sku: 'SP-414' } });
+      await db.publication.update({ where: { id: other.id }, data: { variantKey: 'sku:SP-414 medida:0.50' } });
+
+      const info = await createChecks(db, { accountId, publicationId: other.id });
+      expect(info.familyShape).toMatchObject({
+        source: 'canal',
+        variantName: 'Medidas',
+        familyName: 'Subconjunto Motor Peugeot SP413',
+        references: [expect.objectContaining({ externalId: 'MLA900', variantName: 'Medidas', value: 'STD' })],
+      });
+      calls.length = 0;
+      const again = await createInChannel(db, { accountId, publicationId: other.id, price: 80000, quantities: { 'sku:SP-414 medida:0.50': 5 }, listingType: 'clasica', userId: null });
+      const post = calls.find((c) => c.path === '/items')!.body as { family_name: string; attributes: object[] };
+      expect(post.family_name).toBe('Subconjunto Motor Peugeot SP413');
+      expect(post.attributes).toEqual(expect.arrayContaining([{ name: 'Medidas', value_name: '0,50' }]));
+      expect(post.attributes).not.toEqual(expect.arrayContaining([expect.objectContaining({ name: 'Medida' })]));
+      // Se volvió a leer el canal: quedó en la familia de la STD.
+      expect(again.family).toMatchObject({ joined: true, variantName: 'Medidas', members: [expect.objectContaining({ externalId: 'MLA901', familyId: 'FAM-MLA900' })] });
+      expect(again.warnings.join(' ')).toContain('se usa el del canal');
+      expect(again.warnings.join(' ')).not.toContain('no quedó en la misma familia');
+    });
+
+    it('si la medida nueva queda en otra familia del canal, lo dice en avisos', async () => {
+      await db.productVariant.updateMany({ where: { productId, measure: '0,50' }, data: { sku: 'RECHAZAR' } });
+      const pub = await db.publication.create({ data: { productId, storeId, title: 'Subconjunto Peugeot 1.6 SP-413', channelStatus: 'UNPUBLISHED' } });
+      await withPackage(pub.id);
+      await saveMedia(db, { accountId, publicationId: pub.id, refs: [{ kind: 'asset', url: 'https://otra/foto.jpg' }] });
+      const rejected = 'sku:RECHAZAR medida:0.50';
+      await createInChannel(db, { accountId, publicationId: pub.id, price: 80000, quantities: { [std]: 2, [rejected]: 5 }, listingType: 'clasica', userId: null });
+      // El canal no la junta: la STD quedó en una familia que no acepta más.
+      items.MLA900.familyName = 'Otra familia';
+      items.MLA900.attributes = (items.MLA900.attributes as { name?: string }[]).filter((a) => a.name !== 'Medida');
+      const other = await db.publication.findFirstOrThrow({ where: { productId, variantKey: rejected } });
+      await db.productVariant.updateMany({ where: { productId, measure: '0,50' }, data: { sku: 'SP-414' } });
+      await db.publication.update({ where: { id: other.id }, data: { variantKey: 'sku:SP-414 medida:0.50' } });
+      const info = await createChecks(db, { accountId, publicationId: other.id });
+      expect(info.familyShape).toMatchObject({ source: 'sin leer', variantName: 'Medida' });
+      expect(info.familyShape!.notes.join(' ')).toContain('puede quedar suelta');
+      const again = await createInChannel(db, { accountId, publicationId: other.id, price: 80000, quantities: { 'sku:SP-414 medida:0.50': 5 }, listingType: 'clasica', userId: null });
+      expect(again.family).toMatchObject({ joined: false });
+      expect(again.warnings.join(' ')).toContain('no quedó en la misma familia');
     });
 
     it('una sola medida se crea con nombre de familia y sin título', async () => {

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { loadOptionTable } from '@/lib/option-table';
 import { familyMemberIds } from '@/domain/family-members';
-import { createChecks, createInChannel, CreateError } from '@/lib/channel-create';
+import { createChecks, createInChannel, CreateError, type CreateInfo } from '@/lib/channel-create';
 import { syncStock } from '@/lib/stock';
 import { McpToolError, accountArg, defineTool, publicationArg, resolveAccount, resolvePublication } from './tool';
 
@@ -10,12 +10,45 @@ import { McpToolError, accountArg, defineTool, publicationArg, resolveAccount, r
 // con la misma revisión de lo que falta. Con varias medidas se crea una
 // publicación por medida, en la misma familia.
 
+/** Cómo va la medida al canal: el nombre de la característica, el nombre de familia y el valor de cada una. */
+const shapeOut = (info: CreateInfo) => {
+  const f = info.familyShape;
+  if (!f) return {};
+  return {
+    familia_en_el_canal: {
+      caracteristica_de_variante: f.variantName,
+      family_name: f.familyName,
+      valores: info.measures.map((m) => ({ medida: m.label, valor: f.values[m.key] ?? null })),
+      de_donde_sale:
+        f.source === 'canal'
+          ? 'Leído de las medidas ya publicadas: va igual que ellas.'
+          : f.source === 'nueva'
+            ? 'La familia no tiene medidas publicadas: va «Medida» y el título.'
+            : 'No se pudo leer del canal: revisalo antes de crear.',
+      ...(f.references.length > 0
+        ? {
+            medidas_publicadas: f.references.map((r) => ({
+              publicacion: r.externalId,
+              medida: r.measure,
+              caracteristica: r.variantName,
+              valor: r.value,
+              family_name: r.familyName,
+              producto_en_el_canal: r.channelProductId,
+              familia_en_el_canal: r.familyId,
+            })),
+          }
+        : {}),
+      ...(f.notes.length > 0 ? { avisos: f.notes } : {}),
+    },
+  };
+};
+
 const getCreateStep = defineTool({
   name: 'get_create_step',
   section: 'subir',
   title: 'Ver qué falta para crear en el canal',
   description:
-    'Muestra lo mismo que la tarjeta "Crear en el canal" del paso Publicación, para una publicación que todavía no está publicada en el canal: qué está listo y qué falta (título, categoría, datos obligatorios, fotos de cada medida, medidas, descripción, garantía), las medidas que se van a crear (con varias medidas, una publicación por medida, en la misma familia), el precio guardado en el paso Precio, el stock de cada medida y los tipos de publicación que acepta el canal. Alcanza con una foto en cada medida (sin medidas, en la publicación). La regla de fotos del Estándar solo suma al puntaje: no frena la creación. Usala antes de create_in_channel.',
+    'Muestra lo mismo que la tarjeta "Crear en el canal" del paso Publicación, para una publicación que todavía no está publicada en el canal: qué está listo y qué falta (título, categoría, datos obligatorios, fotos de cada medida, medidas, descripción, garantía), las medidas que se van a crear (con varias medidas, una publicación por medida, en la misma familia), el precio guardado en el paso Precio, el stock de cada medida y los tipos de publicación que acepta el canal. Con medidas, familia_en_el_canal dice con qué nombre de característica de variante, qué family_name y qué valor va cada medida: si la familia ya tiene medidas publicadas, se leen de Mercado Libre y van iguales («Medida» o «Medidas», «0.50» o «0,50»), porque con otro nombre queda suelta, sin selector de medida; «Medida» y el título solo en una familia nueva. Alcanza con una foto en cada medida (sin medidas, en la publicación). La regla de fotos del Estándar solo suma al puntaje: no frena la creación. Usala antes de create_in_channel.',
   input: z.object({ cuenta: accountArg, publicacion: publicationArg }),
   readOnly: true,
   run: async (ctx, args) => {
@@ -41,6 +74,7 @@ const getCreateStep = defineTool({
             ? { stock: info.stock.quantity }
             : {}),
         ...(info.published.length > 0 ? { ya_publicadas: info.published.map((x) => ({ medida: x.label, publicacion: x.externalId })) } : {}),
+        ...shapeOut(info),
         precio_guardado: info.price,
         tipos_de_publicacion: info.listingTypes.map((t) => ({ tipo: t.value, nombre: t.label })),
         cantidad: info.stock ? 'Arranca con el stock del producto; después la app la mantiene con cada venta.' : 'El producto no lleva stock en la app: pasá la cantidad.',
@@ -57,7 +91,7 @@ const createInChannelTool = defineTool({
   section: 'subir',
   title: 'Crear la publicación en el canal',
   description:
-    'Crea en el canal una publicación que todavía no está publicada, como el botón "Crear en el canal" del paso Publicación: con el título, la descripción, la categoría, los datos de catálogo y las fotos que tiene en la app. Si el producto tiene varias medidas, crea una publicación por medida, todas en la misma familia, cada una con su SKU, su cantidad y sus fotos; la que tiene precio propio va con el suyo. Alcanza con una foto en cada medida. Antes, mirá con get_create_step que no falte nada. El precio, sin mandarlo, es el guardado en el paso Precio. La cantidad, sin mandarla, es el stock del producto (de cada medida); si el producto no lleva stock en la app, pasala. Al crearla, la app carga el código del canal de cada medida y sube el stock. Devuelve el código y el link de cada una, o el motivo exacto si el canal no la aceptó. Crea la publicación de verdad en el canal: antes, mostrale a la persona el título, las medidas, el precio, la cantidad de cada medida y el tipo de publicación, y esperá que confirme. Con tipo premium, forma_de_cobro dice cuántas cuotas sin interés lleva: se ponen al crearla y el precio, sin mandarlo, es el de esas cuotas.',
+    'Crea en el canal una publicación que todavía no está publicada, como el botón "Crear en el canal" del paso Publicación: con el título, la descripción, la categoría, los datos de catálogo y las fotos que tiene en la app. Si el producto tiene varias medidas, crea una publicación por medida, todas en la misma familia, cada una con su SKU, su cantidad y sus fotos; la que tiene precio propio va con el suyo. Alcanza con una foto en cada medida. Antes, mirá con get_create_step que no falte nada. El precio, sin mandarlo, es el guardado en el paso Precio. La cantidad, sin mandarla, es el stock del producto (de cada medida); si el producto no lleva stock en la app, pasala. Al crearla, la app carga el código del canal de cada medida y sube el stock. En una familia que ya tiene medidas publicadas usa el mismo nombre de característica de variante, el mismo family_name y el mismo formato de valor que ellas (lo muestra get_create_step), y después de crear vuelve a leer el canal: familia_en_el_canal dice si quedó con las otras medidas, y si no, avisos lo dice. Devuelve el código y el link de cada una, o el motivo exacto si el canal no la aceptó. Crea la publicación de verdad en el canal: antes, mostrale a la persona el título, las medidas, el precio, la cantidad de cada medida y el tipo de publicación, y esperá que confirme. Con tipo premium, forma_de_cobro dice cuántas cuotas sin interés lleva: se ponen al crearla y el precio, sin mandarlo, es el de esas cuotas.',
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
@@ -150,6 +184,16 @@ const createInChannelTool = defineTool({
         publicaciones: items,
         ...(info.measures.length > 0 && notCreated.length > 0 ? { no_se_crearon: notCreated } : {}),
         confirmado_en_el_canal: created.confirmed,
+        ...(created.family
+          ? {
+              familia_en_el_canal: {
+                caracteristica_de_variante: created.family.variantName,
+                family_name: created.family.familyName,
+                quedo_con_las_otras_medidas: created.family.joined === null ? (created.family.source === 'nueva' ? 'Es una familia nueva.' : 'No se pudo confirmar.') : created.family.joined,
+                creadas: created.family.members.map((m) => ({ medida: m.label, publicacion: m.externalId, producto_en_el_canal: m.channelProductId, familia_en_el_canal: m.familyId })),
+              },
+            }
+          : {}),
         ...(created.warnings.length > 0 ? { avisos: created.warnings } : {}),
       };
     } catch (e) {
