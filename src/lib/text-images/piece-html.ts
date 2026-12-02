@@ -83,6 +83,12 @@ const CSS = `
   .version-b #sec-dudas{display:none}
   .version-b .seccion-compat{flex:1;display:flex;flex-direction:column;min-height:0}
   .version-b .columnas{flex:1;min-height:0}
+  /* Sin ítems no compatibles: no va ese recuadro y los compatibles ocupan todo el ancho, en dos columnas. */
+  .sin-no .columnas{grid-template-columns:1fr}
+  .sin-no .col.no{display:none}
+  .sin-no #lista-si{display:grid;grid-template-columns:1fr 1fr;column-gap:32px}
+  .sin-no #lista-si.uno{grid-template-columns:1fr}
+  .sin-no #lista-si .item:nth-last-child(2):nth-child(odd){border-bottom:0}
   .vacio{opacity:.35}
 `;
 
@@ -130,7 +136,7 @@ const SCRIPT = `
   }
   function dudaHTML(x){ return '<div class="duda"><b>' + esc(x.titulo) + '</b><p>' + esc(x.respuesta) + '</p></div>'; }
   function cabe(){
-    return pieza.scrollHeight <= 1200 && Array.prototype.every.call(document.querySelectorAll('.col'), function(c){ return c.scrollHeight <= c.clientHeight + 1; });
+    return pieza.scrollHeight <= 1200 && Array.prototype.every.call(document.querySelectorAll('.col'), function(c){ return c.offsetParent === null || c.scrollHeight <= c.clientHeight + 1; });
   }
   function ajustar(version, dudas){
     var lista = document.getElementById('lista-dudas');
@@ -164,13 +170,19 @@ const SCRIPT = `
     texto('motor', c.MOTOR, 'Motor', d.preview);
     texto('sello', c.SELLO, 'COMPATIBLE', d.preview);
     texto('titulo-dudas', c.TITULO_DUDAS, 'Lo que tenés que saber', d.preview);
-    var version = (c.compatible.length > 3 || c.no_compatible.length > 3) ? 'B' : 'A';
+    var si = c.compatible || [], no = c.no_compatible || [];
+    // Sin ítems no compatibles, ese recuadro no se dibuja y los compatibles van a todo el ancho, en dos columnas.
+    var sinNo = no.length === 0;
+    var porColumna = sinNo ? Math.ceil(si.length / 2) : Math.max(si.length, no.length);
+    var version = porColumna > 3 ? 'B' : 'A';
     pieza.classList.toggle('version-b', version === 'B');
+    pieza.classList.toggle('sin-no', sinNo);
+    document.getElementById('lista-si').classList.toggle('uno', si.length < 2);
     document.getElementById('foto').innerHTML = d.photoUrl
       ? '<img class="foto" src="' + esc(d.photoUrl) + '" alt="">'
       : (d.preview ? '<div class="foto-vacia">Sin foto: en el PNG queda vacío</div>' : '');
-    document.getElementById('lista-si').innerHTML = c.compatible.map(function(x){ return itemHTML(x, marcas); }).join('');
-    document.getElementById('lista-no').innerHTML = c.no_compatible.map(function(x){ return itemHTML(x, marcas); }).join('');
+    document.getElementById('lista-si').innerHTML = si.map(function(x){ return itemHTML(x, marcas); }).join('');
+    document.getElementById('lista-no').innerHTML = no.map(function(x){ return itemHTML(x, marcas); }).join('');
     // Si un logo no carga, va el nombre de la marca en chico.
     Array.prototype.forEach.call(document.querySelectorAll('.icono img'), function(img){
       img.onerror = function(){ var s = document.createElement('span'); s.className = 'sin-logo'; s.textContent = img.getAttribute('data-nombre'); img.replaceWith(s); };

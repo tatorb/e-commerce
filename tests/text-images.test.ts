@@ -71,6 +71,12 @@ describe('la pieza, sin la base', () => {
     expect(pieceVersion(VERSION_A)).toBe('A');
     expect(pieceVersion(VERSION_B)).toBe('B');
     expect(pieceVersion({ compatible: VERSION_A.compatible, no_compatible: [...VERSION_A.no_compatible, motor('Otro')] })).toBe('B');
+    // Sin ítems no compatibles, ese recuadro no se dibuja y los compatibles van a todo el ancho en dos columnas: hasta 6 sigue en A.
+    const six = [1, 2, 3, 4, 5, 6].map((n) => motor(`Motor ${n}`));
+    expect(pieceVersion({ compatible: six, no_compatible: [] })).toBe('A');
+    expect(pieceVersion({ compatible: [...six, motor('Motor 7')], no_compatible: [] })).toBe('B');
+    // Con uno solo no compatible, todo como siempre: más de 3 en una columna es B.
+    expect(pieceVersion({ compatible: six.slice(0, 4), no_compatible: [motor('Otro')] })).toBe('B');
   });
 
   it('los motores no llevan marca, y lo vacío se cae', () => {

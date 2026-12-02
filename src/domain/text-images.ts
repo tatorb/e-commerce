@@ -76,7 +76,17 @@ export function cleanPiece(c: PieceContent): PieceContent {
 
 /** La versión que corresponde, por la cantidad de ítems de cada columna. */
 export function pieceVersion(c: Pick<PieceContent, 'compatible' | 'no_compatible'>): PieceVersion {
-  return c.compatible.length > MAX_ITEMS_A || c.no_compatible.length > MAX_ITEMS_A ? 'B' : 'A';
+  return columnItems(c) > MAX_ITEMS_A ? 'B' : 'A';
+}
+
+/**
+ * Cuántos ítems tiene la columna más larga de la pieza. Sin ítems no
+ * compatibles, el recuadro «No compatible» no se dibuja y los compatibles
+ * ocupan todo el ancho, repartidos en dos columnas.
+ */
+export function columnItems(c: Pick<PieceContent, 'compatible' | 'no_compatible'>): number {
+  const no = c.no_compatible?.length ?? 0;
+  return no === 0 ? Math.ceil(c.compatible.length / 2) : Math.max(c.compatible.length, no);
 }
 
 /** Las claves de las marcas que usa la pieza, sin repetir. */

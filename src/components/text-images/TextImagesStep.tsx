@@ -287,14 +287,14 @@ export function TextImagesStep({
         <SectionCard
           title="Compatible con"
           count={content.compatible.length}
-          description={`Con más de ${MAX_ITEMS_A} ítems en alguna columna, la pieza pasa a la versión B: sin el bloque de dudas.`}
+          description={`Con más de ${MAX_ITEMS_A} ítems en alguna columna, la pieza pasa a la versión B: sin el bloque de dudas. Sin ítems no compatibles, van a todo el ancho en dos columnas y entran hasta ${MAX_ITEMS_A * 2}.`}
         >
           <SectionBody>
             <ItemsEditor items={content.compatible} brands={data.brands} onChange={(compatible) => set({ compatible })} label="compatible" />
           </SectionBody>
         </SectionCard>
 
-        <SectionCard title="No compatible con" count={content.no_compatible.length} description="Las confusiones reales: el mismo modelo con otro motor, turbo contra aspirado, otros años.">
+        <SectionCard title="No compatible con" count={content.no_compatible.length} description="Las confusiones reales: el mismo modelo con otro motor, turbo contra aspirado, otros años. Si queda vacío, el recuadro no se dibuja.">
           <SectionBody>
             <ItemsEditor items={content.no_compatible} brands={data.brands} onChange={(no_compatible) => set({ no_compatible })} label="no compatible" />
           </SectionBody>
