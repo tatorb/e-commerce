@@ -434,7 +434,8 @@ export async function takeOut(db: Db, args: { accountId: string; itemIds: string
 }
 
 // Lo que quedó como rechazo al cambiar un descuento propio por otro, cuando en realidad había que reintentar.
-const SWAP_ERROR = /no candidates found|todav[ií]a no deja poner el descuento nuevo|Cambi[oó] tambi[eé]n en/i;
+// Y los que el canal rechazó por ser de 5 % justo: ahora la app manda 5,01 %.
+const SWAP_ERROR = /no candidates found|todav[ií]a no deja poner el descuento nuevo|Cambi[oó] tambi[eé]n en|MINIMUM_DISCOUNT_PERCENT|more than 5 Percent/i;
 
 /** Los casilleros de descuento propio vigentes que quedaron en "no se pudo" por el cambio de un descuento por otro. */
 export async function failedDiscountSwaps(db: Db, args: { accountId: string; now?: Date }): Promise<{ id: string; productId: string; product: string; externalId: string | null }[]> {
