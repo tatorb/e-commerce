@@ -223,15 +223,72 @@ const getMediaTool = defineTool({
   },
 });
 
+/** Cómo se dice una foto en el resumen corto: el paso del protocolo, la imagen con texto o la tabla. */
+function shortName(m: MediaItem, known: Map<string, MediaItem>): string {
+  const step = (m.shot ?? known.get(m.key)?.shot)?.step;
+  if (step) return step.toLowerCase();
+  if (m.ref.kind === 'text') return /tabla/i.test(m.label) ? 'tabla técnica' : m.label.replace(/^Imagen con texto del Drive: /, '').toLowerCase();
+  if (m.ref.kind === 'channel') return 'foto del canal';
+  return m.label.toLowerCase();
+}
+
+/**
+ * Arma la galería como dice el protocolo y la guarda en el borrador: la foto del lugar 1, la imagen con texto 1,
+ * la tabla técnica y el resto del protocolo. En una familia, la medida sin fotos del protocolo conserva las suyas.
+ * Devuelve un resumen corto.
+ */
+async function arrangeByProtocol(ctx: McpContext, accountId: string, id: string) {
+  const familySources = await loadFamilyMedia(ctx.db, accountId, id);
+  const sources = familySources ?? (await loadMediaSources(ctx.db, accountId, id));
+  if (sources.measureIssue) throw new McpToolError(sources.measureIssue);
+  if (!sources.protocol) throw new McpToolError('Ninguna foto corregida de este producto salió de un protocolo de Registro de productos: no hay nada para armar.');
+  const refs = sources.protocol.map((m) => m.ref);
+  // Las medidas que tienen fotos del protocolo: las suyas o las de todas.
+  const shots = sources.protocol.filter((m) => m.ref.kind === 'edit');
+  const withPhotos = sources.measures.filter((x) => shots.some((m) => photoVariants(m.ref).length === 0 || photoVariants(m.ref).includes(x.key)));
+  const without = sources.measures.filter((x) => !withPhotos.includes(x));
+  if (shots.length === 0) throw new McpToolError('Las medidas que vende esta publicación no tienen fotos del protocolo: conserva las que tiene.');
+  const warnings: string[] = [];
+  if (familySources) {
+    await saveFamilyMedia(ctx.db, { accountId, publicationId: id, refs, userId: ctx.userId, ...(sources.measures.length >= 2 ? { only: withPhotos.map((x) => x.key) } : {}) });
+  } else {
+    await saveMedia(ctx.db, { accountId, publicationId: id, refs, userId: ctx.userId });
+    if (without.length > 0) warnings.push(`En esta publicación, ${without.map((x) => x.label).join(', ')} no ${without.length === 1 ? 'tiene' : 'tienen'} fotos del protocolo: ${without.length === 1 ? 'queda' : 'quedan'} solo con las imágenes con texto. Revisalo antes de subir.`);
+  }
+  const left = sources.protocolLeftOut;
+  if (left.loose.length > 0) warnings.push(`No entraron por no ser de un paso del protocolo: ${left.loose.map((m) => m.label).join(', ')}.`);
+  if (left.repeated.length > 0) warnings.push(`No entraron por ser la segunda foto de un mismo paso y medida: ${left.repeated.map((m) => `${m.label} (${m.shot?.step}${m.shot?.measureLabel ? `, ${m.shot.measureLabel}` : ''})`).join(', ')}.`);
+  if (!sources.protocolTexts.some((t) => t.place === 2)) warnings.push('No tiene la imagen con texto 1 generada: el lugar 2 lo ocupa la foto que sigue.');
+  const known = new Map([...sources.available.corrected, ...sources.available.text].map((m) => [m.key, m]));
+  // Cómo quedó cada medida: en una familia, la principal de cada una.
+  const family = familySources ? await familyOf(ctx.db, id) : null;
+  const members = family ? family.members.filter((m) => !m.mainOptionId) : [{ id, externalId: sources.publication.externalId, measure: sources.soleMeasure?.label ?? null, variantKey: null as string | null }];
+  const galleries = [];
+  for (const m of members) {
+    const keeps = family ? without.some((x) => x.key === m.variantKey) : false;
+    const current = (await loadMediaSources(ctx.db, accountId, m.id)).current;
+    galleries.push({
+      publicacion: m.externalId,
+      medida: m.measure ?? 'todas',
+      fotos: current.length,
+      ...(keeps ? { conserva_las_del_canal: true } : { orden: current.map((x) => shortName(x, known)).join(', ') }),
+    });
+  }
+  return { producto: sources.publication.externalId, galerias: galleries, ...(without.length > 0 && family ? { medidas_que_conservan_las_del_canal: without.map((x) => x.label) } : {}), ...(warnings.length > 0 ? { avisos: warnings } : {}) };
+}
+
 const setMediaTool = defineTool({
   name: 'set_publication_media',
   section: ['pipeline', 'publicaciones'],
   title: 'Elegir y ordenar las fotos y los videos de una publicación',
   description:
-    'Elige qué fotos lleva la publicación y en qué orden (la primera es la portada), en qué medidas va cada una, qué videos son clips y de qué medidas es cada video. Usá las claves de get_publication_media. Lo que no mandes queda como está; «fotos» reemplaza la lista entera. ordenar_como_el_protocolo pone las fotos corregidas en el orden del protocolo de Registro de productos, cada una en su medida (el orden_del_protocolo de get_publication_media). Sin medidas, o con «todas», la foto va en todas. Cada medida ve sus fotos y las de todas en el orden de la lista: una foto de todas puesta segunda queda segunda en cada medida. En una familia, como Organización de multimedia: se elige una vez para todas sus medidas, y cada publicación de la familia queda con las fotos de su medida; por_medida dice cómo quedó cada una. Si una foto pedida no queda en ninguna medida, da error y lo dice. usar_las_del_canal vuelve a las que tiene en el canal. Queda en el borrador: se sube al canal desde la app, con Subir. Mostrale a la persona cómo va a quedar y esperá que confirme.',
+    'Elige qué fotos lleva la publicación y en qué orden (la primera es la portada), en qué medidas va cada una, qué videos son clips y de qué medidas es cada video. Usá las claves de get_publication_media. Lo que no mandes queda como está; «fotos» reemplaza la lista entera. ordenar_como_el_protocolo arma la galería completa: primero la foto del protocolo con lugar 1, segunda la imagen con texto 1, tercera la tabla técnica del Drive si existe (salvo que tengan otro lugar fijo), y después el resto de las fotos del protocolo en su orden, cada una en su medida (el orden_del_protocolo de get_publication_media). Las corregidas que no salieron de un paso del protocolo no entran, y de dos fotos de un mismo paso y medida va la primera: avisos dice cuáles quedaron afuera. En una familia, la medida sin fotos del protocolo conserva las que tiene en el canal. Con publicaciones (hasta 50) lo hace en tanda y devuelve un resumen corto de cada una. Sin medidas, o con «todas», la foto va en todas. Cada medida ve sus fotos y las de todas en el orden de la lista: una foto de todas puesta segunda queda segunda en cada medida. En una familia, como Organización de multimedia: se elige una vez para todas sus medidas, y cada publicación de la familia queda con las fotos de su medida; por_medida dice cómo quedó cada una. Si una foto pedida no queda en ninguna medida, da error y lo dice. usar_las_del_canal vuelve a las que tiene en el canal. Queda en el borrador: se sube al canal desde la app, con Subir. Mostrale a la persona cómo va a quedar y esperá que confirme.',
   input: z.object({
     cuenta: accountArg,
-    publicacion: publicationArg,
+    publicacion: publicationArg.optional(),
+    publicaciones: z
+      .preprocess(oneOrMany, z.array(z.string().min(1)).max(50).optional())
+      .describe('Solo con ordenar_como_el_protocolo: varias publicaciones en tanda, hasta 50, una de cada producto o familia. Devuelve un resumen corto de cada una.'),
     fotos: z
       .array(
         z.object({
@@ -256,7 +313,35 @@ const setMediaTool = defineTool({
   readOnly: false,
   destructive: true,
   async run(ctx, args) {
-    const { account, id } = await target(ctx, args);
+    if (args.publicaciones?.length) {
+      if (!args.ordenar_como_el_protocolo || args.fotos || args.usar_las_del_canal || args.clips || args.medidas_de_los_videos) {
+        throw new McpToolError('Con varias publicaciones solo se puede ordenar_como_el_protocolo.');
+      }
+      const account = await resolveAccount(ctx, args.cuenta);
+      const done = new Set<string>();
+      const out = [];
+      for (const code of args.publicaciones) {
+        try {
+          const id = await resolvePublication(ctx, account.id, code);
+          // Las publicaciones de una misma familia se arman una sola vez.
+          const row = await ctx.db.publication.findUniqueOrThrow({ where: { id }, select: { familyId: true } });
+          const key = row.familyId ?? id;
+          if (done.has(key)) continue;
+          done.add(key);
+          out.push(await asToolError(() => arrangeByProtocol(ctx, account.id, id)));
+        } catch (e) {
+          if (!(e instanceof McpToolError)) throw e;
+          out.push({ producto: code, no_se_armo: e.message });
+        }
+      }
+      return { listo: true, nota: 'Quedó en el borrador de cada una: nada se subió al canal.', publicaciones: out };
+    }
+    if (!args.publicacion) throw new McpToolError('Falta la publicación.');
+    const { account, id } = await target(ctx, { cuenta: args.cuenta, publicacion: args.publicacion });
+    if (args.ordenar_como_el_protocolo && !args.fotos && !args.usar_las_del_canal && !args.clips && !args.medidas_de_los_videos) {
+      const r = await asToolError(() => arrangeByProtocol(ctx, account.id, id));
+      return { listo: true, nota: 'Quedó en el borrador: para que llegue al canal, se sube desde la app con Subir.', ...r, link_app: appLink(ctx, account, id) };
+    }
     if ([args.fotos, args.usar_las_del_canal, args.ordenar_como_el_protocolo].filter(Boolean).length > 1) {
       throw new McpToolError('Mandá una sola de estas: fotos, usar_las_del_canal u ordenar_como_el_protocolo.');
     }
@@ -464,7 +549,7 @@ const auditTool = defineTool({
   section: ['pipeline', 'publicaciones'],
   title: 'Revisar en tanda qué publicaciones tienen que cambiar fotos o clip',
   description:
-    'Revisa en tanda la multimedia de unos productos: una fila por producto y medida publicada (las finalizadas no cuentan), con sus publicaciones (la principal y sus formas de cobro) y su estado en el canal; fotos_del_protocolo: cuántas fotos corregidas del paso Fotos le tocan a esa medida, solo las que salieron de un paso del protocolo de Registro de productos (las sueltas no cuentan), y de qué pasos; en_el_canal: cuántas de esas ya están en la galería de esa medida en el canal; imagen_con_texto y tabla_tecnica: si existen y si están en la galería del canal; clip: en el canal, listo sin aprobar (con la clave de la edición, para review_video_edit), aprobado sin subir o sin video; y accion: subir fotos, aprobar clip, nada o revisar, con el motivo. Hay que dar al menos un filtro: marca, tipo_de_producto o publicaciones. No cambia nada.',
+    'Revisa en tanda la multimedia de unos productos: una fila por producto y medida publicada (las finalizadas no cuentan), con sus publicaciones (la principal y sus formas de cobro) y su estado en el canal; fotos_del_protocolo: cuántas fotos corregidas del paso Fotos le tocan a esa medida, solo las que salieron de un paso del protocolo de Registro de productos (las sueltas no cuentan), y de qué pasos; en_el_canal: cuántas de esas ya están en la galería de esa medida en el canal; imagen_con_texto y tabla_tecnica: si existen y si están en la galería del canal; fotos_viejas_que_quedarian: los códigos de las fotos que la medida tiene hoy en el canal y la app no reconoce como del protocolo, ni como imagen con texto ni tabla, para mirarlas antes de reemplazarlas; clip: en el canal, listo sin aprobar (con la clave de la edición, para review_video_edit), aprobado sin subir o sin video; y accion: subir fotos, aprobar clip, nada o revisar, con el motivo. Hay que dar al menos un filtro: marca, tipo_de_producto o publicaciones. No cambia nada.',
   input: z.object({
     cuenta: accountArg,
     marca: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Marca del producto, de la ficha. Sin importar mayúsculas.'),
@@ -517,6 +602,7 @@ const auditTool = defineTool({
         en_el_canal: r.inChannel,
         imagen_con_texto: where(r.textImage),
         tabla_tecnica: where(r.techTable),
+        fotos_viejas_que_quedarian: r.oldPhotos,
         clip: r.clip,
         ...(r.clipEdit ? { edicion: r.clipEdit } : {}),
         accion: r.action,

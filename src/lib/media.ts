@@ -440,6 +440,14 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
       : [],
   );
   const textFixed = textPlaces.map((t) => ({ item: text.find((m) => m.key === photoKey(t.ref))!, place: t.place }));
+  // Al armar como el protocolo: la imagen con texto 1 va segunda y la tabla técnica del Drive tercera, salvo
+  // que tengan otro lugar fijo elegido. Las demás imágenes con texto entran solo si tienen lugar fijo.
+  const protocolTexts = pieces.flatMap((ti) => {
+    if (!ti.pngRef || !ti.pngAt) return [];
+    const place = ti.mediaPlace ?? (!ti.fromDrive && ti.slot === 1 ? 2 : ti.fromDrive && /tabla/i.test(ti.fileName ?? '') ? 3 : null);
+    const item = text.find((m) => m.key === photoKey({ kind: 'text', id: ti.id }));
+    return place && item ? [{ item, place }] : [];
+  });
   const all = new Map([...channel, ...corrected, ...text, ...assets].map((m) => [m.key, m]));
   const saved = parseMedia(p.media);
   const media = saved && sole ? soleMeasurePhotos(saved, allMeasures, sole) : saved;
@@ -473,7 +481,10 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
     // Sin elegir: usa las del canal.
     following: media === null,
     // Las corregidas armadas en el orden del protocolo, cada una en su medida. Null si ninguna salió de un protocolo.
-    protocol: protocolMedia(corrected, sole ? [sole.key] : allMeasures.map((m) => m.key), allMeasures, textFixed),
+    protocol: protocolMedia(corrected, sole ? [sole.key] : allMeasures.map((m) => m.key), allMeasures, protocolTexts),
+    // Lo que entra al armar como el protocolo además de las fotos, y lo que queda afuera y por qué.
+    protocolTexts,
+    protocolLeftOut: protocolLeftOut(corrected, sole ? [sole.key] : allMeasures.map((m) => m.key), allMeasures),
     // Las imágenes con texto con lugar fijo, que le ganan al orden del protocolo.
     textPlaces: textFixed,
     // Las imágenes con texto que ya están entre las fotos del canal, por su código allá.
@@ -521,6 +532,42 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
 export type MediaSources = Awaited<ReturnType<typeof loadMediaSources>>;
 
 /**
+ * Qué fotos corregidas entran al armar como el protocolo y cuáles no. Entran las
+ * que salieron de un paso del protocolo; las sueltas, no. Si un paso tiene dos
+ * fotos de la misma medida, va la primera: para llevar dos, el protocolo tiene
+ * que tener dos pasos.
+ */
+function protocolItems(corrected: MediaItem[], sells: string[], measures: Measure[]) {
+  const known = measures.map((m) => m.key);
+  const kept: { item: MediaItem; use: string[] }[] = [];
+  const loose: MediaItem[] = [];
+  const repeated: MediaItem[] = [];
+  const seen = new Set<string>();
+  for (const m of corrected) {
+    if (!m.shot?.step) {
+      loose.push(m);
+      continue;
+    }
+    const use = m.blocked ? null : protocolUse(m.shot.measure ?? null, sells, known);
+    if (use === null) continue;
+    const step = `${m.shot.protocol ?? ''}|${m.shot.stepPlace ?? ''}|${m.shot.step}|${m.shot.measure ?? ''}`;
+    if (seen.has(step)) {
+      repeated.push(m);
+      continue;
+    }
+    seen.add(step);
+    kept.push({ item: m, use });
+  }
+  return { kept, loose, repeated };
+}
+
+/** Las corregidas que quedan afuera al armar como el protocolo: las sueltas y las repetidas de un mismo paso. */
+export function protocolLeftOut(corrected: MediaItem[], sells: string[], measures: Measure[]): { loose: MediaItem[]; repeated: MediaItem[] } {
+  const { loose, repeated } = protocolItems(corrected, sells, measures);
+  return { loose, repeated };
+}
+
+/**
  * Las fotos corregidas armadas como dice el protocolo: en su orden, cada una
  * en su medida, sin las de medidas que la publicación no vende ni las que el
  * canal no acepta. sells son las medidas que vende. Null si ninguna salió de un
@@ -534,11 +581,7 @@ export function protocolMedia(
   texts: { item: MediaItem; place: number }[] = [],
 ): MediaItem[] | null {
   if (!corrected.some((m) => m.shot?.step)) return null;
-  const known = measures.map((m) => m.key);
-  const items = corrected.flatMap((m) => {
-    const use = m.blocked ? null : protocolUse(m.shot?.measure ?? null, sells, known);
-    return use === null ? [] : [{ item: m, use }];
-  });
+  const items = protocolItems(corrected, sells, measures).kept;
   if (items.length === 0) return null;
   const windows = sells.length >= 2 ? sells : [];
   const refs = arrangedMedia(

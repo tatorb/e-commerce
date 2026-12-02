@@ -25,6 +25,8 @@ export type AuditRow = {
   inChannel: number;
   textImage: { exists: boolean; inChannel: boolean };
   techTable: { exists: boolean; inChannel: boolean };
+  // Las fotos que la medida tiene hoy en el canal y la app no reconoce como del protocolo, ni como imagen con texto ni tabla: su código allá.
+  oldPhotos: string[];
   clip: ClipState;
   // La clave de la edición que espera aprobación.
   clipEdit: string | null;
@@ -71,7 +73,7 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
     }),
   ]);
   const uploaded = new Set(clips.map((c) => c.publicationId));
-  const rows = new Map<string, AuditRow & { pubIds: Set<string>; photoIds: Set<string>; origins: Set<string>; known: string[] }>();
+  const rows = new Map<string, AuditRow & { pubIds: Set<string>; photoIds: Set<string>; origins: Set<string>; originOf: Map<string, string>; known: string[] }>();
   for (const p of pubs) {
     const measures = measuresOf(p.product.variants);
     const copy = p.channelCopy && !p.channelCopy.missingSince ? p.channelCopy : null;
@@ -92,6 +94,7 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
         inChannel: 0,
         textImage: { exists: false, inChannel: false },
         techTable: { exists: false, inChannel: false },
+        oldPhotos: [],
         clip: 'sin video',
         clipEdit: null,
         action: 'nada',
@@ -99,6 +102,7 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
         pubIds: new Set(),
         photoIds: new Set(),
         origins: new Set(),
+        originOf: new Map(),
         known: measures.map((m) => m.key),
       };
       rows.set(key, row);
@@ -108,7 +112,11 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
     const ids = strings(copy?.photoIds);
     ids.forEach((id) => row.photoIds.add(id));
     const origins = photoOriginsOf(copy?.photoOrigins);
-    for (const id of ids) if (origins[id]) row.origins.add(origins[id]);
+    for (const id of ids) {
+      if (!origins[id]) continue;
+      row.origins.add(origins[id]);
+      row.originOf.set(id, origins[id]);
+    }
   }
   for (const row of rows.values()) {
     // Le tocan las fotos de su medida y las de todas. Si la publicación lleva todas las medidas, todas.
@@ -122,6 +130,10 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
       slot.exists = true;
       if (t.channelPhotoId && row.photoIds.has(t.channelPhotoId)) slot.inChannel = true;
     }
+    // Lo que quedaría de antes: lo que hay en el canal que no salió de una foto del protocolo ni es imagen con texto o tabla.
+    const mineIds = new Set(mine.map((e) => e.id));
+    const textCodes = new Set(texts.filter((x) => row.pubIds.has(x.publicationId)).flatMap((x) => (x.channelPhotoId ? [x.channelPhotoId] : [])));
+    row.oldPhotos = [...row.photoIds].filter((id) => !textCodes.has(id) && !mineIds.has(row.originOf.get(id) ?? ''));
     // El clip: el subido a alguna publicación de la medida; si no, el editado para esta medida o para todas.
     const edited = videos.filter((v) => {
       const of = v.variantKey ?? v.editedBy?.video.variantKey ?? null;
@@ -154,6 +166,7 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
     inChannel: r.inChannel,
     textImage: r.textImage,
     techTable: r.techTable,
+    oldPhotos: r.oldPhotos,
     clip: r.clip,
     clipEdit: r.clipEdit,
     action: r.action,

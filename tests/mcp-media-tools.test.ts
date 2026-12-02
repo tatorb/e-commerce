@@ -1,6 +1,6 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PrismaClient } from '@/generated/prisma/client';
+import { Prisma, PrismaClient } from '@/generated/prisma/client';
 import type { McpContext } from '@/lib/mcp/tool';
 
 // Las fotos y los videos desde Claude. Datos inventados.
@@ -132,6 +132,39 @@ describe.skipIf(!url)('fotos y videos desde Claude', () => {
       ['STD', ['MLA1110001 (principal): Activa'], 0, 'sin video', 'nada'],
     ]);
     expect((await call('media_audit', {})).text).toContain('Decí qué revisar');
+
+    // Armar como el protocolo: la 0.50 tiene fotos nuevas y la STD no.
+    const account = await db.account.findFirstOrThrow();
+    const protocol = await db.shootProtocol.create({ data: { accountId: account.id, name: 'Aros' } });
+    const step = (title: string, at: number) => db.shootStep.create({ data: { protocolId: protocol.id, title, position: at, mediaPosition: at } });
+    const [combo, aros] = [await step('Combo completo', 1), await step('Aros', 2)];
+    let n = 0;
+    const photo = async (name: string, shootStepId: string | null, variantKey: string | null) => {
+      const e = await db.photoEdit.create({
+        data: { productId: product.id, source: 'UPLOAD', originalUrl: `drive:${name}`, originalName: `${name}.jpg`, originalType: 'image/jpeg', originalSize: 10, width: 2000, height: 2000, position: n++, shootStepId, variantKey, variantLabel: variantKey ? '0.50' : null },
+      });
+      await db.photoStepRun.create({ data: { editId: e.id, step: 0, status: 'APPROVED', settings: {}, jpgUrl: `drive:${name}-final` } });
+      return e.id;
+    };
+    const arosId = await photo('aros', aros.id, half.key);
+    const comboId = await photo('combo', combo.id, half.key);
+    await photo('aros-otra', aros.id, half.key);
+    await photo('suelta', null, null);
+    const text = await db.textImage.create({ data: { accountId: account.id, content: {}, slot: 1, pngRef: 'drive:texto', pngAt: new Date(), publications: { create: [{ publicationId: kitId }, { publicationId: otherId }] } } });
+    const table = await db.textImage.create({ data: { accountId: account.id, content: {}, slot: 9, fromDrive: true, fileName: 'Tabla técnica.jpg', pngRef: 'drive:tabla', pngAt: new Date(), publications: { create: [{ publicationId: kitId }, { publicationId: otherId }] } } });
+    await db.publication.updateMany({ where: { id: { in: [kitId, otherId] } }, data: { media: Prisma.DbNull } });
+    const arranged = (await call('set_publication_media', { publicaciones: ['MLA1110001', 'MLA1110002'], ordenar_como_el_protocolo: true })).data;
+    // Las dos son de la misma familia: se arma una vez.
+    expect(arranged.publicaciones).toHaveLength(1);
+    expect(arranged.publicaciones[0].galerias).toEqual([
+      { publicacion: 'MLA1110001', medida: 'STD', fotos: 2, conserva_las_del_canal: true },
+      { publicacion: 'MLA1110002', medida: '0.50', fotos: 4, orden: 'combo completo, imagen con texto 1, tabla técnica, aros' },
+    ]);
+    expect(arranged.publicaciones[0].medidas_que_conservan_las_del_canal).toEqual(['STD']);
+    expect(arranged.publicaciones[0].avisos.join(' ')).toMatch(/no ser de un paso del protocolo.*segunda foto de un mismo paso/);
+    // La STD sigue con las suyas del canal; la 0.50, con las nuevas.
+    expect((await db.publication.findUniqueOrThrow({ where: { id: kitId } })).media).toBeNull();
+    expect(((await db.publication.findUniqueOrThrow({ where: { id: otherId } })).media as { editId?: string; id?: string }[]).map((m) => m.editId ?? m.id)).toEqual([comboId, text.id, table.id, arosId]);
   });
 
   it('muestra lo que hay para elegir, con claves que sirven para elegir', async () => {

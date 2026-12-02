@@ -1,7 +1,7 @@
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import { cleanMedia, parseVideoVariants, photoKey, withMarks, type PhotoRef } from '@/domain/media';
 import { familyOf } from '@/lib/families';
-import { knownMarks, knownVariants, loadMediaSources, MediaError, measuresOf, protocolMedia, soleMeasurePhotos, type MediaItem, type MediaSources } from '@/lib/media';
+import { knownMarks, knownVariants, loadMediaSources, MediaError, measuresOf, protocolLeftOut, protocolMedia, soleMeasurePhotos, type MediaItem, type MediaSources } from '@/lib/media';
 import { setClips } from '@/lib/videos';
 
 // Organización de multimedia de una familia: las fotos de todas sus medidas
@@ -68,7 +68,8 @@ export async function loadFamilyMedia(db: Db, accountId: string, publicationId: 
     family: true,
     following: sources.every((s) => s.following),
     // Armadas para las medidas de la familia, no solo para la de la principal.
-    protocol: lost.length > 0 ? null : protocolMedia(lead.available.corrected, measures.map((m) => m.key), all, lead.textPlaces),
+    protocol: lost.length > 0 ? null : protocolMedia(lead.available.corrected, measures.map((m) => m.key), all, lead.protocolTexts),
+    protocolLeftOut: protocolLeftOut(lead.available.corrected, measures.map((m) => m.key), all),
     current,
     available: { ...lead.available, channel: [...channel.values()] },
     // En cada medida, cuál de sus fotos del canal es cada imagen con texto.
@@ -93,7 +94,8 @@ export async function loadFamilyMedia(db: Db, accountId: string, publicationId: 
  */
 export async function saveFamilyMedia(
   db: Db,
-  args: { accountId: string; publicationId: string; refs?: PhotoRef[] | null; videos?: Record<string, string[]>; clips?: string[]; userId?: string | null },
+  // only: las medidas que se guardan; las demás quedan con las fotos que tenían.
+  args: { accountId: string; publicationId: string; refs?: PhotoRef[] | null; videos?: Record<string, string[]>; clips?: string[]; userId?: string | null; only?: string[] },
 ): Promise<void> {
   const family = await familyOf(db, args.publicationId);
   if (!family) throw new MediaError('La publicación no es parte de una familia.');
@@ -120,6 +122,7 @@ export async function saveFamilyMedia(
     for (const m of members) {
       const measure = all.find((x) => x.key === m.variantKey);
       if (!measure) continue;
+      if (args.only && !args.only.includes(measure.key)) continue;
       // Las del canal se guardan con su link, para verlas aunque cambie la lectura.
       const own = soleMeasurePhotos(refs, all, measure).map((r) => {
         const known = allowed.get(photoKey(r))?.ref;
