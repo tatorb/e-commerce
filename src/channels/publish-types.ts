@@ -17,6 +17,8 @@ export type ChannelAttributeUpdate = { id: string; value: string; multiple: bool
 export class PublishError extends Error {}
 // Lo que dice el rechazo de una campaña cuando el canal pide más descuento: quien manda la oferta lo reconoce por este texto.
 export const LOW_DISCOUNT_TEXT = 'le parece poco descuento';
+// Lo que dice cuando el canal todavía no deja poner un descuento propio porque recién se sacó el anterior: no es un rechazo, se reintenta.
+export const DISCOUNT_NOT_READY_TEXT = 'todavía no deja poner el descuento nuevo';
 
 /** Una foto para la publicación: una que ya está en el canal, un link público o un archivo. */
 export type ChannelPicture =

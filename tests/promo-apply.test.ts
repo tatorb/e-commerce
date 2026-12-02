@@ -161,6 +161,39 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     sent.forEach((s, i) => expect(Number(s.value)).toBeGreaterThan(Number(before[i])));
   });
 
+  it('al cambiar un descuento por otro, si el canal todavía no acepta el nuevo no es un rechazo: se reintenta solo', async () => {
+    const { generatePlan } = await import('@/lib/promo/plan');
+    const { applyDue, failedDiscountSwaps, putBack } = await import('@/lib/promo/apply');
+    const { savePromoSettings } = await import('@/lib/promo/settings');
+    await generatePlan(db, { accountId, productId, now });
+    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    await savePromoSettings(db, { accountId, userId: null, rules: { recipes: { GROWING: { baseMarginPct: 21, baseSteps: [] } } } });
+    const later = new Date(now.getTime() + 3_600_000);
+    await generatePlan(db, { accountId, productId, now: later, restartBase: true });
+    sent.length = 0;
+    // El canal sacó el viejo y todavía no toma el nuevo.
+    reject = () => 'Mercado Libre no aceptó el descuento: No candidates found for item';
+    const first = await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: later });
+    expect(first.transient).toBe(2);
+    expect(await db.promotionSlotItem.count({ where: { state: 'FAILED' } })).toBe(0);
+    // El viejo no se apaga mientras el nuevo sigue por entrar.
+    expect(first.done.some((d) => d.action === 'OFF')).toBe(false);
+    // Pasado el rato, entra.
+    reject = null;
+    const again = await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: new Date(later.getTime() + 11 * 60_000) });
+    expect(again.done.map((d) => [d.externalId, d.action, d.ok])).toEqual([
+      ['MLA1', 'ON', true],
+      ['MLA2', 'ON', true],
+    ]);
+    // Los que habían quedado como rechazo antes del arreglo se encuentran y se vuelven a decidir.
+    const item = await db.promotionSlotItem.findFirstOrThrow({ where: { publicationId: flat, state: 'ON', slot: { finish: { gt: later } } } });
+    await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: 'FAILED', reason: 'REJECTED', reasonText: 'Cambió también en Mercado Libre: primero elegí cuál queda.', lastError: 'Cambió también en Mercado Libre: primero elegí cuál queda.', appliedAt: null } });
+    const failed = await failedDiscountSwaps(db, { accountId, now: later });
+    expect(failed.map((f) => f.externalId)).toEqual(['MLA1']);
+    expect(await putBack(db, { accountId, itemIds: failed.map((f) => f.id), now: later })).toBe(1);
+    expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: item.id } })).state).toBe('PLANNED');
+  });
+
   it('sin tramo siguiente, al terminar se saca el descuento', async () => {
     const { generatePlan } = await import('@/lib/promo/plan');
     const { applyDue } = await import('@/lib/promo/apply');

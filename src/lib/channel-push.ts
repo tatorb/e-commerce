@@ -311,7 +311,9 @@ export async function pushDrafts(
   // campaigns: si también van las campañas pedidas; sin decirlo, van cuando se sube todo.
   // sku: si también va el SKU de la medida que quedó para mandar; sin decirlo, va cuando se sube todo.
   // onlyCampaigns: de las campañas pedidas, solo esas (por su ref o su nombre); las demás quedan en Por subir.
-  args: { accountId: string; publicationId: string; fields?: FaceField[]; campaigns?: boolean; onlyCampaigns?: string[]; sku?: boolean; userId: string | null; now?: Date },
+  // force: esos datos se mandan como están en la app aunque el canal también haya cambiado o ya parezca igual. Es para lo
+  // que maneja la app sola, como el descuento propio del almanaque: no hay nada que elegir, manda la app.
+  args: { accountId: string; publicationId: string; fields?: FaceField[]; campaigns?: boolean; onlyCampaigns?: string[]; sku?: boolean; userId: string | null; now?: Date; force?: FaceField[] },
 ): Promise<PushResult> {
   const now = args.now ?? new Date();
   const p = await loadForPush(db, args.accountId, args.publicationId);
@@ -345,6 +347,10 @@ export async function pushDrafts(
   if (!summary.draft.includes('title') && !summary.choose.includes('title')) {
     const notPushed = (await titlesNotPushed(db, { accountId: args.accountId, publicationIds: [p.id] })).get(p.id);
     if (notPushed?.kind === 'sin_subir') summary.draft.push('title');
+  }
+  for (const f of args.force ?? []) {
+    summary.choose = summary.choose.filter((x) => x !== f);
+    if (!summary.draft.includes(f)) summary.draft.push(f);
   }
   const wanted = args.fields ?? [...summary.draft, ...summary.choose];
   const result: PushResult = { sent: [], rejected: [], confirmed: false, campaigns: [] };

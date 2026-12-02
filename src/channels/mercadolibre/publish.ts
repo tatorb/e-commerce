@@ -17,6 +17,7 @@ import {
   type ChannelPromotions,
   type ChannelPublisher,
   type ChannelStatusChange,
+  DISCOUNT_NOT_READY_TEXT,
   LOW_DISCOUNT_TEXT,
 } from '../publish-types';
 
@@ -191,6 +192,11 @@ async function sendPictures(method: 'PUT' | 'POST', path: string, token: string,
  * El rechazo de algo puntual, como las cuotas o el descuento: lo que no
  * aceptó y el detalle que manda Mercado Libre.
  */
+/** Mercado Libre todavía no toma la publicación como candidata a un descuento: pasa unos segundos después de sacarle otro. */
+function notReady(e: unknown): boolean {
+  return e instanceof MercadoLibreRequestError && /no candidates found/i.test(`${e.message} ${JSON.stringify(e.body ?? '')}`);
+}
+
 function rejectedAs(what: string, e: unknown, opts: { raw?: boolean } = {}): unknown {
   if (!(e instanceof MercadoLibreRequestError) || e.status === 401 || e.status === 429) return e;
   if (e.changeUnknown) return new PublishError(e.message);
@@ -703,17 +709,33 @@ export const mercadolibrePublisher: ChannelPublisher = {
     const id = encodeURIComponent(externalId);
     try {
       // Mercado Libre no deja dos a la vez: el que había se saca antes.
-      if (await hasDiscount(id, accessToken)) await removeDiscount(id, accessToken);
+      const replaced = await hasDiscount(id, accessToken);
+      if (replaced) await removeDiscount(id, accessToken);
       if (pct === 0) return { until: null };
       const dates = discountDates(externalId, now);
-      await mlSend('POST', `/seller-promotions/items/${id}?app_version=v2`, accessToken, {
-        promotion_type: 'PRICE_DISCOUNT',
-        deal_price: deal,
-        start_date: dates.start,
-        finish_date: dates.finish,
-      });
+      const post = () =>
+        mlSend('POST', `/seller-promotions/items/${id}?app_version=v2`, accessToken, {
+          promotion_type: 'PRICE_DISCOUNT',
+          deal_price: deal,
+          start_date: dates.start,
+          finish_date: dates.finish,
+        });
+      // Recién sacado el anterior, Mercado Libre tarda unos segundos en aceptar otro ("No candidates found"):
+      // se espera y se prueba de nuevo. Si sigue sin dejar, no es un rechazo: se reintenta en la próxima corrida.
+      const waits = replaced ? [0, 3_000, 6_000] : [0, 3_000];
+      for (let i = 0; i < waits.length; i++) {
+        if (waits[i] > 0) await new Promise((r) => setTimeout(r, waits[i]));
+        try {
+          await post();
+          return { until: dates.until };
+        } catch (e) {
+          if (!notReady(e)) throw e;
+          if (i === waits.length - 1) throw new PublishError(`Mercado Libre ${DISCOUNT_NOT_READY_TEXT}${replaced ? ': recién se sacó el anterior' : ''}. Se vuelve a intentar solo.`);
+        }
+      }
       return { until: dates.until };
     } catch (e) {
+      if (e instanceof PublishError) throw e;
       if (notCredible(e)) throw new PublishError(await notCredibleMessage(id, accessToken));
       throw rejectedAs('el descuento', e);
     }

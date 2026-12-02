@@ -29,7 +29,8 @@ const PAUSE_MS = 300;
 const MAX_PAUSE_MS = 5_000;
 // Una falla pasajera del canal (errores 5xx, demasiados pedidos, no respondió): se reintenta pasado este tiempo.
 const TRANSIENT_RETRY_MS = 10 * 60_000;
-const TRANSIENT = /\(código (5\d\d|429)\)|demasiados pedidos|no respondi|tard[oó] demasiado|fetch failed|timeout|la llave de la conexi[oó]n|volver a conectar|no est[aá] conectada/i;
+// También lo que pasa al cambiar un descuento propio por otro: el canal tarda en aceptar el nuevo después de sacar el viejo.
+const TRANSIENT = /no candidates found|todav[ií]a no deja poner el descuento nuevo|Cambi[oó] tambi[eé]n en|\(código (5\d\d|429)\)|demasiados pedidos|no respondi|tard[oó] demasiado|fetch failed|timeout|la llave de la conexi[oó]n|volver a conectar|no est[aá] conectada/i;
 // Una salida que el canal no acepta se vuelve a pedir recién al día siguiente.
 const LEAVE_RETRY_MS = 24 * HOUR;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -181,7 +182,8 @@ async function pushOwnDiscount(db: Db, args: { accountId: string; publicationId:
   await db.publication.update({ where: { id: args.publicationId }, data: { discount: args.pct } });
   const undo = () => db.publication.update({ where: { id: args.publicationId }, data: { discount: before.discount } });
   try {
-    const r = await pushDrafts(db, { accountId: args.accountId, publicationId: args.publicationId, fields: ['discount'], campaigns: false, sku: false, userId: args.userId, now: args.now });
+    // El descuento propio del almanaque lo maneja la app: va lo que decidió, aunque el canal muestre otro.
+    const r = await pushDrafts(db, { accountId: args.accountId, publicationId: args.publicationId, fields: ['discount'], force: ['discount'], campaigns: false, sku: false, userId: args.userId, now: args.now });
     const rejected = r.rejected.find((x) => x.field === 'discount');
     if (rejected) {
       // Lo que no entró no queda dando vueltas en Por subir.
@@ -429,6 +431,21 @@ export async function takeOut(db: Db, args: { accountId: string; itemIds: string
     out.push({ ...act, ok: true, message: null, state: 'OUT' });
   }
   return out;
+}
+
+// Lo que quedó como rechazo al cambiar un descuento propio por otro, cuando en realidad había que reintentar.
+const SWAP_ERROR = /no candidates found|todav[ií]a no deja poner el descuento nuevo|Cambi[oó] tambi[eé]n en/i;
+
+/** Los casilleros de descuento propio vigentes que quedaron en "no se pudo" por el cambio de un descuento por otro. */
+export async function failedDiscountSwaps(db: Db, args: { accountId: string; now?: Date }): Promise<{ id: string; productId: string; product: string; externalId: string | null }[]> {
+  const now = args.now ?? new Date();
+  const items = await db.promotionSlotItem.findMany({
+    where: { slot: { accountId: args.accountId, kind: 'OWN_DISCOUNT', cancelled: false, finish: { gt: now } }, OR: [{ state: 'FAILED' }, { state: 'OUT', reason: 'REJECTED' }] },
+    select: { id: true, lastError: true, reasonText: true, publication: { select: { externalId: true } }, slot: { select: { productId: true, product: { select: { name: true } } } } },
+  });
+  return items
+    .filter((i) => SWAP_ERROR.test(`${i.lastError ?? ''} ${i.reasonText ?? ''}`))
+    .map((i) => ({ id: i.id, productId: i.slot.productId, product: i.slot.product.name, externalId: i.publication.externalId }));
 }
 
 /** Deshace lo sacado a mano o lo que no se pudo: vuelve a decidirse con las reglas. */
