@@ -636,7 +636,8 @@ async function create(db: Db, args: CreateArgs, info: CreateInfo): Promise<Creat
       };
       await tx.publication.update({
         where: { id: t.id! },
-        data: { externalId: c.externalId, url: c.url, channelStatus: 'ACTIVE', price: priceOf(t), media: Prisma.DbNull },
+        // Sin pedir forma de cobro, la que tenía guardada la app no vale para el precio con que se creó: sigue a la del canal.
+        data: { externalId: c.externalId, url: c.url, channelStatus: 'ACTIVE', price: priceOf(t), media: Prisma.DbNull, ...(args.plan === undefined ? { installments: null } : {}) },
       });
       const copy = {
         readAt: now,

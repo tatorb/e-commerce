@@ -19,7 +19,7 @@ export type OptionEconomics = {
   listPrice: number | null;
 };
 
-export const OUT_REASONS = ['NOT_INVITED', 'BELOW_FLOOR', 'FORBIDDEN', 'UNDER_REVIEW', 'LOW_STOCK', 'NO_COST', 'CHANNEL_ONLY', 'REJECTED', 'MANUAL', 'NOT_PUBLISHED'] as const;
+export const OUT_REASONS = ['NOT_INVITED', 'BELOW_FLOOR', 'FORBIDDEN', 'UNDER_REVIEW', 'LOW_STOCK', 'NO_COST', 'CHANNEL_ONLY', 'REJECTED', 'MANUAL', 'NOT_PUBLISHED', 'TOO_SMALL'] as const;
 export type OutReason = (typeof OUT_REASONS)[number];
 export const OUT_REASON_LABEL: Record<OutReason, string> = {
   NOT_INVITED: 'No invitada',
@@ -32,6 +32,7 @@ export const OUT_REASON_LABEL: Record<OutReason, string> = {
   REJECTED: 'La rechazó el canal',
   MANUAL: 'Sacada a mano',
   NOT_PUBLISHED: 'Sin publicar',
+  TOO_SMALL: 'Descuento menor al mínimo',
 };
 
 export type Decision =
@@ -140,7 +141,7 @@ export const OWN_DISCOUNT_SMALLEST = 5.01;
 /**
  * El descuento propio de la capa base: el % sobre el precio publicado que
  * deja la rentabilidad buscada. Si para eso hace falta menos del mínimo que
- * acepta el canal, va el mínimo mientras deje el piso o más.
+ * acepta el canal, no se manda: queda afuera con ese motivo.
  */
 export function decideOwnDiscount(args: { eco: OptionEconomics; targetMarginPct: number; floorMarginPct: number }): Decision {
   const { eco } = args;
@@ -151,24 +152,25 @@ export function decideOwnDiscount(args: { eco: OptionEconomics; targetMarginPct:
   const wanted = priceForMargin(eco, args.targetMarginPct, null, list)!;
   // El descuento más grande que no baja de ese precio: el redondeo queda a favor de la tienda.
   let pct = pctUpToPrice(list, wanted) ?? 0;
-  // El precio publicado ya deja menos que lo buscado, o casi: va el descuento más chico que acepta el canal.
-  const smallest = pct < OWN_DISCOUNT_SMALLEST;
-  if (smallest) pct = OWN_DISCOUNT_SMALLEST;
+  // La receta pide menos que el mínimo del canal: no se manda. Queda afuera con ese motivo.
+  if (pct < OWN_DISCOUNT_RANGE.min || effectivePct(list, dealPrice(list, pct)) < OWN_DISCOUNT_RANGE.min) {
+    const text =
+      pct > 0
+        ? `Para dejar ${pctText(args.targetMarginPct)} hace falta un descuento de ${pctText(pct)}, menos que el ${pctText(OWN_DISCOUNT_RANGE.min)} que acepta el canal: no se manda.`
+        : `El precio publicado ya deja ${pctText(args.targetMarginPct)} o menos: no hay lugar para un descuento de ${pctText(OWN_DISCOUNT_RANGE.min)}, el mínimo que acepta el canal. No se manda.`;
+    return { in: false, reason: 'TOO_SMALL', text, price: pct > 0 ? dealPrice(list, pct) : null, marginPct: pct > 0 ? round2(marginAt(eco, dealPrice(list, pct), null, list)!) : null };
+  }
   if (pct > OWN_DISCOUNT_RANGE.max) pct = OWN_DISCOUNT_RANGE.max;
   const price = dealPrice(list, pct);
   const margin = marginAt(eco, price, null, list)!;
   if (margin < args.floorMarginPct) {
-    return {
-      in: false,
-      reason: 'BELOW_FLOOR',
-      text: `Con el descuento más chico que acepta el canal, ${pctText(pct)}, deja ${pctText(margin)}: menos que el piso de ${pctText(args.floorMarginPct)}.`,
-      price,
-      marginPct: round2(margin),
-    };
+    return { in: false, reason: 'BELOW_FLOOR', text: `Con ${pctText(pct)} de descuento deja ${pctText(margin)}: menos que el piso de ${pctText(args.floorMarginPct)}.`, price, marginPct: round2(margin) };
   }
-  // No es un tope del canal: es el descuento mínimo. Entra, y lo dice.
-  return { in: true, capped: false, price, discountPct: pct, marginPct: round2(margin), note: smallest ? `Va el descuento más chico que acepta el canal, ${pctText(pct)}: deja ${pctText(margin)}.` : null };
+  return { in: true, capped: false, price, discountPct: pct, marginPct: round2(margin), note: null };
 }
+
+/** El descuento que resulta de verdad, con el precio con descuento ya redondeado a pesos. */
+export const effectivePct = (listPrice: number, deal: number) => (listPrice > 0 ? (1 - deal / listPrice) * 100 : 0);
 
 /**
  * Un descuento por cantidad: lo que deja cada unidad cuando el comprador

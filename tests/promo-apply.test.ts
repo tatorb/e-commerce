@@ -35,7 +35,8 @@ vi.mock('@/lib/channel-campaigns', () => ({
 const url = process.env.TEST_DATABASE_URL;
 const COST = 100_000;
 const eco = (plan: 0 | 12, listPrice: number | null = null) => ({ cost: COST, params: PRICING_DEFAULTS, plan, listPrice });
-const listOf = (plan: 0 | 12) => priceForMargin(eco(plan), 30)!;
+// Publicado con margen de sobra: el descuento que deja la rentabilidad de la base pasa el 5 % que acepta el canal.
+const listOf = (plan: 0 | 12) => priceForMargin(eco(plan), 45)!;
 
 describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () => {
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: url! }), transactionOptions: TRANSACTION_OPTIONS });

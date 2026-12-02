@@ -751,7 +751,14 @@ const getPublication = defineTool({
       precio: (() => {
         const copy = pub.channelCopy && !pub.channelCopy.missingSince ? pub.channelCopy : null;
         const d = pub.priceDecisions[0] ?? null;
+        const appPlan = pub.installments;
+        const channelPlan = copy?.installments ?? null;
+        const stale = d && channelPlan !== null && d.installments !== channelPlan;
         return {
+          ...(appPlan !== null && channelPlan !== null && appPlan !== channelPlan
+            ? { aviso_de_cuotas: `La app tiene guardado ${planLabel(appPlan).toLowerCase()} y en el canal está con ${planLabel(channelPlan).toLowerCase()}. Si se sube el precio, cambia la forma de cobro en el canal. Si no es lo que querés, guardá el precio de nuevo con la forma de cobro del canal (save_price).` }
+            : {}),
+          ...(stale ? { aviso_del_ultimo_guardado: `El último precio guardado es de ${planLabel(d.installments).toLowerCase()} y esta publicación está en el canal con ${planLabel(channelPlan!).toLowerCase()}: se guardó para la pestaña cuando su principal tenía esa forma de cobro. No es el precio de esta publicación.` } : {}),
           en_la_app: { precio_publicado: num(pub.price), descuento_pct: num(pub.discount), cuotas: pub.installments === null ? null : planLabel(pub.installments) },
           en_el_canal: copy ? { precio_publicado: num(copy.price), descuento_pct: num(copy.discount), cuotas: copy.installments === null ? null : planLabel(copy.installments) } : null,
           ultimo_guardado: d
