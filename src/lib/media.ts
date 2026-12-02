@@ -440,11 +440,12 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
       : [],
   );
   const textFixed = textPlaces.map((t) => ({ item: text.find((m) => m.key === photoKey(t.ref))!, place: t.place }));
-  // Al armar como el protocolo: la imagen con texto 1 va segunda y la tabla técnica del Drive tercera, salvo
-  // que tengan otro lugar fijo elegido. Las demás imágenes con texto entran solo si tienen lugar fijo.
+  // Al armar como el protocolo: la imagen con texto 1 va segunda y la tabla técnica del Drive tercera.
+  // Las demás imágenes con texto entran solo si tienen lugar fijo.
   const protocolTexts = pieces.flatMap((ti) => {
     if (!ti.pngRef || !ti.pngAt) return [];
-    const place = ti.mediaPlace ?? (!ti.fromDrive && ti.slot === 1 ? 2 : ti.fromDrive && /tabla/i.test(ti.fileName ?? '') ? 3 : null);
+    // La regla manda: la imagen con texto 1 va segunda y la tabla tercera, tengan el lugar fijo que tengan.
+    const place = !ti.fromDrive && ti.slot === 1 ? 2 : ti.fromDrive && /tabla/i.test(ti.fileName ?? '') ? 3 : ti.mediaPlace;
     const item = text.find((m) => m.key === photoKey({ kind: 'text', id: ti.id }));
     return place && item ? [{ item, place }] : [];
   });
