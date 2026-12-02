@@ -249,6 +249,7 @@ model Account {
   branches            Branch[]
   insurSettings       InsurSettings?
   promotionSettings   PromotionSettings?
+  promotionBrandParams PromotionBrandParams[]
   promotionEvents     PromotionEvent[]
   promotionSlots      PromotionSlot[]
   promotionLogs       PromotionLog[]
@@ -3107,10 +3108,28 @@ model PromotionSettings {
   sweptAt          DateTime?
   // Cuándo se reclasificó y se rearmó el almanaque por última vez.
   classifiedAt     DateTime?
+  // Los parámetros de promoción de la cuenta que heredan las marcas y los productos: el tope de descuento y el precio lleno.
+  params           Json      @default("{}")
   updatedById      String?
   updatedAt        DateTime  @updatedAt
 
   @@map("promotion_settings")
+}
+
+// Los parámetros de promoción de una marca: los usan sus productos que no tienen los suyos.
+model PromotionBrandParams {
+  id          String   @id @default(cuid())
+  accountId   String
+  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  // La marca sin mayúsculas, acentos ni espacios de más, para compararla, y como se escribe.
+  brandKey    String
+  brand       String
+  params      Json     @default("{}")
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+
+  @@unique([accountId, brandKey])
+  @@map("promotion_brand_params")
 }
 
 // Las etiquetas de promociones de un producto, que valen para todas sus
@@ -3136,6 +3155,8 @@ model ProductPromotion {
   why          Json      @default("{}")
   // Cuándo se armó su almanaque por última vez.
   plannedAt    DateTime?
+  // Los parámetros de promoción propios del producto: lo que no tiene lo hereda de su marca y de la cuenta.
+  params       Json      @default("{}")
   updatedById  String?
   updatedAt    DateTime  @updatedAt
 
@@ -3289,6 +3310,9 @@ model PromotionSlotItem {
   // Cuándo toca medir el resultado, y cuándo se midió.
   measureAt     DateTime?
   measuredAt    DateTime?
+  // Un descuento grande: no se manda hasta que una persona lo confirme. confirmedPrice: el precio que confirmó.
+  confirmNeeded  Boolean       @default(false)
+  confirmedPrice Decimal?      @db.Decimal(14, 2)
 
   @@unique([slotId, publicationId])
   @@index([publicationId])

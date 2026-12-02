@@ -7,6 +7,7 @@ import type { Calc } from '@/domain/promo/quote';
 import { calcOf } from './enroll';
 import { decideItem, ITEM_STATE_LABEL, type ItemState } from './plan';
 import { loadProductPromo, type ProductPromo } from './product';
+import { settingsFor } from './params';
 import { loadPromoSettings, type PromoSettings } from './settings';
 
 // La vista de promociones de un producto: la grilla de medidas por formas de
@@ -30,6 +31,8 @@ export type GridCell = {
   marginPct: number | null;
   lastError: string | null;
   itemId: string | null;
+  // Un descuento grande que espera la confirmación de una persona.
+  confirm?: boolean;
 };
 
 export type GridColumn = {
@@ -91,6 +94,9 @@ export type ProductGrid = {
   plannedAt: Date | null;
   competitor: ProductPromo['competitor'];
   thresholds: PromoSettings['thresholds'];
+  // Los parámetros de promoción que valen para el producto, de dónde sale cada uno, y lo guardado en cada nivel.
+  params: ProductPromo['params'];
+  paramLevels: ProductPromo['paramLevels'];
   // Quién arma su almanaque, y si la cuenta tiene puesto el freno de emergencia.
   mode: Mode;
   paused: boolean;
@@ -126,7 +132,7 @@ function counts(cells: GridCell[]): GridColumn['counts'] {
 export async function loadProductGrid(db: Db, accountId: string, productId: string, now = new Date()): Promise<ProductGrid | null> {
   const promo = await loadProductPromo(db, accountId, productId);
   if (!promo) return null;
-  const settings = await loadPromoSettings(db, accountId);
+  const settings = settingsFor(await loadPromoSettings(db, accountId), promo.params);
   const live = promo.options.filter((o) => o.status !== 'CLOSED' && o.status !== 'DELETED');
   const measures: GridMeasure[] = [];
   for (const o of live) {
@@ -155,7 +161,7 @@ export async function loadProductGrid(db: Db, accountId: string, productId: stri
       if (!i) return [];
       const state = i.state as ItemState;
       const reason = i.reason as OutReason | null;
-      return [{ publicationId: o.publicationId, state, label: cellLabel(state, i.capped, reason), capped: i.capped, reason, text: i.reasonText, price: num(i.price), discountPct: num(i.discountPct), marginPct: num(i.marginPct), lastError: i.lastError, itemId: i.id }];
+      return [{ publicationId: o.publicationId, state, label: cellLabel(state, i.capped, reason), capped: i.capped, reason, text: i.reasonText, price: num(i.price), discountPct: num(i.discountPct), marginPct: num(i.marginPct), lastError: i.lastError, itemId: i.id, confirm: i.confirmNeeded && state === 'PLANNED' }];
     });
     return {
       slotId: s.id,
@@ -230,6 +236,8 @@ export async function loadProductGrid(db: Db, accountId: string, productId: stri
     plannedAt: promo.plannedAt,
     competitor: promo.competitor,
     thresholds: settings.thresholds,
+    params: promo.params,
+    paramLevels: promo.paramLevels,
     mode: promo.mode,
     paused: settings.paused,
     invitationsAt: seenAt.length > 0 ? new Date(Math.min(...seenAt)) : settings.sweptAt,

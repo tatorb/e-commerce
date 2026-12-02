@@ -142,6 +142,8 @@ export async function dueActions(
     if (i.state === 'PLANNED') {
       if (s.cancelled || s.finish <= now) continue;
       if (i.nextTryAt && i.nextTryAt > now && !args.force) continue;
+      // Un descuento grande espera que una persona lo confirme: no se manda solo ni pidiéndolo.
+      if (i.confirmNeeded) continue;
       // Una reserva espera la invitación del canal: todavía no hay a qué entrar.
       if (s.kind !== 'OWN_DISCOUNT' && !s.group) continue;
       let from = s.start;
@@ -463,4 +465,39 @@ export async function putBack(db: Db, args: { accountId: string; itemIds: string
     await evaluateProduct(db, { promo, settings, now });
   }
   return back.length;
+}
+
+/** Los descuentos grandes que esperan confirmación: los de esos productos, o todos los de la cuenta. */
+export async function pendingConfirmations(db: Db, args: { accountId: string; productIds?: string[]; now?: Date }) {
+  const now = args.now ?? new Date();
+  const items = await db.promotionSlotItem.findMany({
+    where: { confirmNeeded: true, state: 'PLANNED', slot: { accountId: args.accountId, cancelled: false, finish: { gt: now }, ...(args.productIds ? { productId: { in: args.productIds } } : {}) } },
+    orderBy: [{ slot: { start: 'asc' } }],
+    select: { id: true, price: true, discountPct: true, marginPct: true, publication: { select: { externalId: true, price: true, channelCopy: { select: { price: true } } } }, slot: { select: { id: true, name: true, start: true, finish: true, productId: true, product: { select: { name: true } } } } },
+  });
+  return items.map((i) => {
+    const list = Number(i.publication.channelCopy?.price ?? i.publication.price ?? 0);
+    const price = i.price === null ? null : Number(i.price);
+    return {
+      itemId: i.id,
+      productId: i.slot.productId,
+      product: i.slot.product.name,
+      slotId: i.slot.id,
+      slot: i.slot.name,
+      start: i.slot.start,
+      finish: i.slot.finish,
+      externalId: i.publication.externalId,
+      listPrice: list > 0 ? list : null,
+      price,
+      discountPct: price !== null && list > 0 ? Math.round((1 - price / list) * 10_000) / 100 : null,
+      marginPct: i.marginPct === null ? null : Number(i.marginPct),
+    };
+  });
+}
+
+/** Confirma esos descuentos grandes: quedan para que la app los mande en su fecha. */
+export async function confirmBigDiscounts(db: Db, args: { accountId: string; itemIds: string[]; now?: Date }): Promise<number> {
+  const pending = (await pendingConfirmations(db, { accountId: args.accountId, now: args.now })).filter((p) => args.itemIds.includes(p.itemId));
+  for (const p of pending) await db.promotionSlotItem.update({ where: { id: p.itemId }, data: { confirmNeeded: false, confirmedPrice: p.price } });
+  return pending.length;
 }

@@ -2,6 +2,7 @@ import type { PrismaClient } from '@/generated/prisma/client';
 import { formatPrice } from '@/domain/money';
 import { shares } from '@/domain/pricing';
 import { OWN_DISCOUNT_RANGE } from '@/domain/promo/entry';
+import { capPrice } from '@/domain/promo/params';
 import { hasNoEnd, layerOfType, NO_END, type Layer, type SlotKind } from '@/domain/promo/plan';
 import { quote, type Calc, type PriceBy } from '@/domain/promo/quote';
 import { pctUpToPrice } from '@/domain/promotions';
@@ -60,7 +61,7 @@ export function calcOf(o: PromoOption): Calc {
 
 const pctText = (n: number) => `${(Math.round(n * 100) / 100).toLocaleString('es-AR')} %`;
 
-function quoteRow(args: { kind: EnrollKind; option: PromoOption; row: EnrollRow; invite: StoredCampaign | null; floor: number; channelName: string }): QuotedRow {
+function quoteRow(args: { kind: EnrollKind; option: PromoOption; row: EnrollRow; invite: StoredCampaign | null; floor: number; cap?: number | null; channelName: string }): QuotedRow {
   const { option: o, row, invite, kind } = args;
   const base: QuotedRow = { publicationId: o.publicationId, externalId: o.externalId, problem: null, warning: null, price: null, discountPct: null, marginPct: null, stock: null, ref: invite?.ref ?? null };
   const no = (problem: string): QuotedRow => ({ ...base, problem });
@@ -110,13 +111,13 @@ function quoteRow(args: { kind: EnrollKind; option: PromoOption; row: EnrollRow;
     }
   }
   const marginPct = quote(c, 'PRICE', price, channelPct, listPrice).marginPct;
-  const warning =
-    marginPct === null
-      ? 'No tiene el costo cargado: no se sabe cuánto deja.'
-      : marginPct < args.floor
-        ? `Deja ${pctText(marginPct)}, menos que el piso de ${pctText(args.floor)}.`
-        : null;
-  return { ...base, price, discountPct, marginPct, stock, warning };
+  // A mano decide la persona: lo que pasa el tope de descuento o queda bajo el piso se avisa, no se frena.
+  const lowest = capPrice(listPrice, args.cap ?? null);
+  const warnings = [
+    marginPct === null ? 'No tiene el costo cargado: no se sabe cuánto deja.' : marginPct < args.floor ? `Deja ${pctText(marginPct)}, menos que el piso de ${pctText(args.floor)}.` : null,
+    lowest !== null && price < lowest ? `Supera el tope de descuento de ${pctText(args.cap!)}: con el tope no bajaría de ${formatPrice(lowest)}.` : null,
+  ].filter(Boolean);
+  return { ...base, price, discountPct, marginPct, stock, warning: warnings.length > 0 ? warnings.join(' ') : null };
 }
 
 /** Las promociones de esas publicaciones que se pisan con ese período. */
@@ -148,7 +149,6 @@ export async function quoteEnroll(db: Db, args: { accountId: string; input: Enro
   if (!promo) throw new PromoError('El producto no es de esta cuenta.');
   if (promo.mode !== 'MANUAL') throw new PromoError('En Automático el almanaque lo arman las reglas: para armarlo a mano, primero pasalo a Manual.');
   if (input.rows.length === 0) throw new PromoError('Elegí al menos una publicación.');
-  const settings = await loadPromoSettings(db, args.accountId);
   let name = 'Descuento propio';
   let layer: Layer = 'BASE';
   let slotKind: SlotKind = 'OWN_DISCOUNT';
@@ -188,7 +188,7 @@ export async function quoteEnroll(db: Db, args: { accountId: string; input: Enro
     const option = promo.options.find((o) => o.publicationId === row.publicationId);
     if (!option) return { publicationId: row.publicationId, externalId: null, problem: 'No es una publicación de este producto.', warning: null, price: null, discountPct: null, marginPct: null, stock: null, ref: null };
     const invite = input.kind === 'CAMPAIGN' ? (invites.find((c) => c.publicationId === row.publicationId) ?? null) : null;
-    return quoteRow({ kind: input.kind, option, row, invite, floor: settings.thresholds.floorMarginPct, channelName: promo.channelName });
+    return quoteRow({ kind: input.kind, option, row, invite, floor: promo.params.floorMarginPct.value, cap: promo.params.maxDiscountPct.value, channelName: promo.channelName });
   });
   const ok = rows.filter((r) => r.problem === null).map((r) => r.publicationId);
   const overlaps = ok.length > 0 ? await overlapsOf(db, promo.productId, ok, start, hasNoEnd(finish) ? NO_END : finish) : [];
@@ -280,7 +280,6 @@ export async function bindReservations(db: Db, args: { accountId: string; promo:
   const waiting = await db.promotionSlot.findMany({ where: { productId: promo.productId, kind: 'CAMPAIGN', group: null, eventId: { not: null }, cancelled: false, finish: { gt: now } }, include: { items: true, event: true } });
   if (waiting.length === 0) return 0;
   const { eventOf } = await import('@/domain/promo/plan');
-  const settings = await loadPromoSettings(db, args.accountId);
   let bound = 0;
   const groups = [...new Set(promo.campaigns.map((c) => c.group))];
   for (const slot of waiting) {
@@ -307,7 +306,7 @@ export async function bindReservations(db: Db, args: { accountId: string; promo:
         await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: invite.status === 'active' ? 'ON' : 'SCHEDULED', ref: invite.ref, price: invite.price, appliedAt: now } });
         continue;
       }
-      const r = quoteRow({ kind: 'CAMPAIGN', option, row: { publicationId: item.publicationId, by: (item.priceBy as PriceBy | null) ?? 'MARGIN', value: item.priceValue === null ? settings.thresholds.healthyMarginPct : Number(item.priceValue), stock: item.stock }, invite, floor: settings.thresholds.floorMarginPct, channelName: promo.channelName });
+      const r = quoteRow({ kind: 'CAMPAIGN', option, row: { publicationId: item.publicationId, by: (item.priceBy as PriceBy | null) ?? 'MARGIN', value: item.priceValue === null ? promo.params.healthyMarginPct.value : Number(item.priceValue), stock: item.stock }, invite, floor: promo.params.floorMarginPct.value, cap: promo.params.maxDiscountPct.value, channelName: promo.channelName });
       await db.promotionSlotItem.update({
         where: { id: item.id },
         data: r.problem === null ? { state: 'PLANNED', price: r.price, discountPct: r.discountPct, marginPct: r.marginPct, ref: r.ref, stock: r.stock, reasonText: r.warning } : { state: 'OUT', reason: invite ? 'REJECTED' : 'NOT_INVITED', reasonText: r.problem },
@@ -328,11 +327,10 @@ export async function repriceManual(db: Db, args: { accountId: string; itemId: s
   if (promo.mode !== 'MANUAL') throw new PromoError('En Automático el precio lo ponen las reglas: para cambiarlo a mano, primero pasalo a Manual.');
   const option = promo.options.find((o) => o.publicationId === item.publicationId);
   if (!option) throw new PromoError('La publicación ya no es de este producto.');
-  const settings = await loadPromoSettings(db, args.accountId);
   const reserve = item.slot.kind === 'CAMPAIGN' && item.slot.group === null;
   const kind: EnrollKind = item.slot.kind === 'OWN_DISCOUNT' ? 'OWN_DISCOUNT' : reserve ? 'RESERVE' : 'CAMPAIGN';
   const invite = item.slot.group ? (promo.campaigns.find((c) => c.group === item.slot.group && c.publicationId === item.publicationId) ?? null) : null;
-  const r = quoteRow({ kind, option, row: { publicationId: item.publicationId, by: args.by, value: args.value, stock: args.stock ?? item.stock }, invite, floor: settings.thresholds.floorMarginPct, channelName: promo.channelName });
+  const r = quoteRow({ kind, option, row: { publicationId: item.publicationId, by: args.by, value: args.value, stock: args.stock ?? item.stock }, invite, floor: promo.params.floorMarginPct.value, cap: promo.params.maxDiscountPct.value, channelName: promo.channelName });
   if (r.problem !== null) throw new PromoError(r.problem);
   await db.promotionSlotItem.update({
     where: { id: item.id },

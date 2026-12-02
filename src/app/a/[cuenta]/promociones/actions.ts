@@ -7,7 +7,7 @@ import { act } from '@/lib/auth/guard';
 import type { EventTier } from '@/domain/promo/plan';
 import type { RulesPatch } from '@/domain/promo/rules';
 import type { Competition, Lifecycle, Mode, Priority, TagGroup } from '@/domain/promo/tags';
-import { applyDue, dueActions, putBack, takeOut } from '@/lib/promo/apply';
+import { applyDue, confirmBigDiscounts, dueActions, putBack, takeOut } from '@/lib/promo/apply';
 import { classifyAccount } from '@/lib/promo/classify';
 import { cancelSlot, deleteEvent, saveEvent, saveManualSlot } from '@/lib/promo/manual';
 import { overviewProductIds, type OverviewFilter } from '@/lib/promo/overview';
@@ -16,6 +16,8 @@ import type { PriceBy } from '@/domain/promo/quote';
 import { enrollManual, repriceManual, type EnrollKind } from '@/lib/promo/enroll';
 import { clearManualPlan, modeConflicts, setMode } from '@/lib/promo/mode';
 import { loadPromoSettings, PromoError, savePromoSettings } from '@/lib/promo/settings';
+import type { ParamsPatch } from '@/domain/promo/params';
+import { saveBrandParams, saveProductParams } from '@/lib/promo/params';
 import { refreshPublications, sweepInvitations } from '@/lib/promo/sweep';
 import { setOptionsExcluded, setPromoTags } from '@/lib/promo/tags';
 import { fromZonedInput } from '@/lib/zoned-input';
@@ -403,6 +405,38 @@ export async function deleteEventAction(accountSlug: string, id: string) {
       await deleteEvent(prisma, account.id, String(id));
       refresh(account.slug);
       return {};
+    }),
+  );
+}
+
+/**
+ * Cambia los parámetros de promoción del producto, o los de su marca: un valor
+ * lo pone y null vuelve a heredar. Rearma el almanaque del producto si está en
+ * Automático; los demás de la marca se rearman en su próximo armado.
+ */
+export async function saveParamsAction(accountSlug: string, productId: string, level: 'producto' | 'marca', patch: ParamsPatch) {
+  return act(accountSlug, { section: 'promociones', does: level === 'marca' ? 'Cambió los parámetros de promoción de una marca' : 'Cambió los parámetros de promoción de un producto', productId }, async ({ account, user }) =>
+    guarded(async () => {
+      const product = await prisma.product.findFirst({ where: { id: productId, accountId: account.id }, select: { id: true, brand: true, promotion: { select: { mode: true, lifecycle: true } } } });
+      if (!product) throw new PromoError('El producto no es de esta cuenta.');
+      if (level === 'marca') {
+        if (!product.brand?.trim()) throw new PromoError('El producto no tiene marca en la ficha.');
+        await saveBrandParams(prisma, { accountId: account.id, brand: product.brand, patch, userId: user.id });
+      } else await saveProductParams(prisma, { accountId: account.id, productId: product.id, patch, userId: user.id });
+      if (product.promotion?.mode === 'AUTO' && product.promotion.lifecycle) await generatePlan(prisma, { accountId: account.id, productId: product.id });
+      refresh(account.slug);
+      return {};
+    }),
+  );
+}
+
+/** Confirma los descuentos grandes de esos casilleros: quedan para que la app los mande en su fecha. */
+export async function confirmBigDiscountsAction(accountSlug: string, productId: string, itemIds: string[]) {
+  return act(accountSlug, { section: 'promociones', does: 'Confirmó descuentos grandes de promociones', productId }, async ({ account }) =>
+    guarded(async () => {
+      const confirmed = await confirmBigDiscounts(prisma, { accountId: account.id, itemIds: itemIds.map(String) });
+      refresh(account.slug);
+      return { confirmed };
     }),
   );
 }

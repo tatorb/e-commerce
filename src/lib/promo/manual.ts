@@ -67,8 +67,8 @@ export async function saveManualSlot(db: Db, args: { accountId: string; input: M
   const promo = await loadProductPromo(db, args.accountId, input.productId);
   if (!promo) throw new PromoError('El producto no es de esta cuenta.');
   const settings = await loadPromoSettings(db, args.accountId);
-  if (input.targetMarginPct !== undefined && !(input.targetMarginPct >= settings.thresholds.floorMarginPct)) {
-    throw new PromoError(`La rentabilidad de la franja no puede ser menor que el piso de ${settings.thresholds.floorMarginPct} %.`);
+  if (input.targetMarginPct !== undefined && !(input.targetMarginPct >= promo.params.floorMarginPct.value)) {
+    throw new PromoError(`La rentabilidad de la franja no puede ser menor que el piso de ${promo.params.floorMarginPct.value} %.`);
   }
   let id = input.slotId ?? null;
   if (id) {
@@ -112,7 +112,7 @@ export async function saveManualSlot(db: Db, args: { accountId: string; input: M
         name: (input.name?.trim() || campaign?.name || 'Descuento propio').slice(0, 120),
         start,
         finish,
-        targetMarginPct: input.targetMarginPct ?? settings.thresholds.healthyMarginPct,
+        targetMarginPct: input.targetMarginPct ?? promo.params.healthyMarginPct.value,
         source: 'MANUAL',
         note: input.note?.trim().slice(0, 300) || null,
       },

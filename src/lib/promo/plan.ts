@@ -5,6 +5,8 @@ import { competitorOverPct, type ClassifyRules } from '@/domain/promo/rules';
 import { unitsLast90 } from '@/lib/sales/units';
 import { loadProductPromo, type ProductPromo, type PromoOption, type StoredCampaign } from './product';
 import { loadPromoSettings, PromoError, type PromoSettings } from './settings';
+import { BIG_DISCOUNT_PCT, discountOf } from '@/domain/promo/params';
+import { settingsFor } from './params';
 
 // El almanaque de un producto en la base: arma las franjas de hoy en adelante
 // con sus etiquetas, el calendario y las invitaciones del canal, y decide para
@@ -100,6 +102,8 @@ export type ItemDecision = {
   marginPct: number | null;
   ref: string | null;
   stock: number | null;
+  // Un descuento grande en un producto sin tope: no se manda sin que una persona lo confirme.
+  big?: boolean;
 };
 
 const out = (o: PromoOption, reason: OutReason, text: string): ItemDecision => ({ publicationId: o.publicationId, state: 'OUT', capped: false, reason, reasonText: text, price: null, discountPct: null, marginPct: null, ref: null, stock: null });
@@ -116,14 +120,21 @@ export function decideItem(args: {
 }): ItemDecision {
   const { slot, option: o, promo, settings } = args;
   const invite = slot.group ? (promo.campaigns.find((c) => c.group === slot.group && c.publicationId === o.publicationId) ?? null) : null;
-  const floor = settings.thresholds.floorMarginPct;
+  // El piso y el tope que valen para el producto: los suyos, los de su marca o los de la cuenta.
+  const floor = promo.params.floorMarginPct.value;
+  const cap = promo.params.maxDiscountPct.value;
+  const big = (d: Decision, state: ItemState) => {
+    if (!d.in || cap !== null || state !== 'PLANNED') return false;
+    const pct = discountOf(o.eco.listPrice, d.price);
+    return pct !== null && pct > BIG_DISCOUNT_PCT;
+  };
   const done = (d: Decision, extra: { ref?: string | null; stock?: number | null; state?: ItemState } = {}): ItemDecision =>
     d.in
-      ? { publicationId: o.publicationId, state: extra.state ?? 'PLANNED', capped: d.capped, reason: null, reasonText: d.note, price: d.price, discountPct: d.discountPct, marginPct: d.marginPct, ref: extra.ref ?? null, stock: extra.stock ?? null }
+      ? { publicationId: o.publicationId, state: extra.state ?? 'PLANNED', capped: d.capped, reason: null, reasonText: d.note, price: d.price, discountPct: d.discountPct, marginPct: d.marginPct, ref: extra.ref ?? null, stock: extra.stock ?? null, big: big(d, extra.state ?? 'PLANNED') }
       : { publicationId: o.publicationId, state: 'OUT', capped: false, reason: d.reason, reasonText: d.text, price: d.price, discountPct: null, marginPct: d.marginPct, ref: extra.ref ?? null, stock: null };
   // Lo que ya está en el canal sigue como está, lo haya hecho quien lo haya hecho.
   if (invite && invite.status !== 'invited') {
-    const d = decideCampaign({ eco: o.eco, invite, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor });
+    const d = decideCampaign({ eco: o.eco, invite, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor, maxDiscountPct: cap });
     return done(d, { ref: invite.ref, state: invite.status === 'active' ? 'ON' : 'SCHEDULED' });
   }
   if (o.excluded) return out(o, 'FORBIDDEN', o.excludedWhy ? `Decidido a mano que no entra: ${o.excludedWhy}` : 'Decidido a mano que no entra a ninguna oferta.');
@@ -135,16 +146,19 @@ export function decideItem(args: {
   if (promo.tags.stockControl && o.stock !== null && o.stock <= stockMin) {
     return out(o, 'LOW_STOCK', `Tiene control de stock y quedan ${o.stock}: con ${stockMin} o menos no se abren ofertas nuevas.`);
   }
-  if (slot.kind === 'OWN_DISCOUNT') return done(decideOwnDiscount({ eco: o.eco, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor }));
+  if (slot.kind === 'OWN_DISCOUNT') {
+    if (promo.params.fullPrice.value) return out(o, 'FULL_PRICE', 'Precio lleno: el producto no lleva descuento propio. Sigue en los eventos que no pasen el tope.');
+    return done(decideOwnDiscount({ eco: o.eco, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor, maxDiscountPct: cap }));
+  }
   if (slot.kind === 'VOLUME') {
     if (!invite) return out(o, 'NOT_INVITED', 'El canal no la tiene como candidata en esta campaña por cantidad.');
     if (invite.sellerPct === null && invite.channelPct === null) return out(o, 'CHANNEL_ONLY', 'El canal no informa cuánto descuento lleva cada unidad en esta campaña.');
-    return done(decideVolume({ eco: o.eco, effectivePct: (invite.sellerPct ?? 0) + (invite.channelPct ?? 0), channelPct: invite.channelPct, floorMarginPct: floor, targetMarginPct: slot.targetMarginPct }), { ref: invite.ref });
+    return done(decideVolume({ eco: o.eco, effectivePct: (invite.sellerPct ?? 0) + (invite.channelPct ?? 0), channelPct: invite.channelPct, floorMarginPct: floor, targetMarginPct: slot.targetMarginPct, maxDiscountPct: cap }), { ref: invite.ref });
   }
   // Un pico (relámpago, oferta del día) tiene que mejorar lo que el comprador paga hoy con el descuento propio que ya tiene.
   const peak = invite?.type === 'LIGHTNING' || invite?.type === 'DOD';
   const today = peak ? o.buyerNow : null;
-  const d = decideCampaign({ eco: o.eco, invite, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor, below: today });
+  const d = decideCampaign({ eco: o.eco, invite, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor, below: today, maxDiscountPct: cap });
   if (d.in && invite?.type === 'LIGHTNING') {
     // La relámpago reserva unidades: va lo mínimo que pide el canal, y solo si están.
     const reserve = invite.stockMin ?? 1;
@@ -204,6 +218,8 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
       marginPct: d.marginPct,
       ref: d.ref,
       stock: d.stock,
+      // Un descuento grande espera la confirmación de una persona, salvo que ya haya confirmado ese precio o uno más bajo.
+      confirmNeeded: Boolean(d.big) && !(prev?.confirmedPrice != null && d.price !== null && d.price >= Number(prev.confirmedPrice)),
       // Al rearmar, lo rechazado arranca de cero.
       ...(rejected ? { attempts: 0, lastError: null, nextTryAt: null } : {}),
       // Si ya estaba en el canal sin que la app lo mandara, cuenta desde que se vio.
@@ -221,6 +237,7 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
         prev.reasonText === data.reasonText &&
         prev.ref === data.ref &&
         prev.stock === data.stock &&
+        prev.confirmNeeded === data.confirmNeeded &&
         sameNumber(prev.price, data.price) &&
         sameNumber(prev.discountPct, data.discountPct) &&
         sameNumber(prev.marginPct, data.marginPct);
@@ -256,7 +273,8 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   if (!account) throw new PromoError('La cuenta no existe.');
   const promo = await loadProductPromo(db, args.accountId, args.productId);
   if (!promo) throw new PromoError('El producto no es de esta cuenta.');
-  const settings = await loadPromoSettings(db, args.accountId);
+  // La rentabilidad saludable y el piso que valen para este producto.
+  const settings = settingsFor(await loadPromoSettings(db, args.accountId), promo.params);
   const today = startOfDay(now, account.timezone);
   const result: PlanResult = { productId: promo.productId, name: promo.name, skipped: null, created: 0, updated: 0, repriced: 0, removed: 0, slots: 0, restarted: false };
   const rows = await db.promotionSlot.findMany({ where: { productId: promo.productId, finish: { gt: now } }, include: { items: true } });

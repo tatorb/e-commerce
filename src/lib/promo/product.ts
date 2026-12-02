@@ -6,6 +6,8 @@ import { readMode, readTags, TAG_GROUPS, type Mode, type PromoTags, type TagGrou
 import { brandKey, countedBrands } from '@/domain/promo/rules';
 import { competitorOwner, loadCompetitors } from '@/lib/competitors';
 import { loadPromoSettings } from './settings';
+import { resolveParams, type ResolvedParams } from '@/domain/promo/params';
+import { loadParamLevels, type ParamLevels } from './params';
 import { loadOptionTable } from '@/lib/option-table';
 
 // Lo que hace falta de un producto para sus promociones: sus etiquetas, cada
@@ -78,7 +80,9 @@ export type ProductPromo = {
   options: PromoOption[];
   campaigns: StoredCampaign[];
   // El precio para el comprador del competidor más barato, y de quién es.
-  competitor: { price: number; seller: string | null; surveyedAt: Date | null } | null;
+  competitor: { price: number; seller: string | null; surveyedAt: Date | null } | null;  // Los parámetros de promoción que valen para el producto, con el nivel de donde sale cada uno, y lo guardado en cada nivel.
+  params: ResolvedParams;
+  paramLevels: ParamLevels;
 };
 
 const num = (v: { toString(): string } | null | undefined) => (v === null || v === undefined ? null : Number(v.toString()));
@@ -230,6 +234,7 @@ export async function loadProductPromo(db: Db, accountId: string, productId: str
       if (price > 0 && (!competitor || price < competitor.price)) competitor = { price, seller: c.sellerName?.trim() || c.title, surveyedAt: c.surveyedAt };
     }
   }
+  const paramLevels = await loadParamLevels(db, accountId, product);
   const why = product.promotion?.why && typeof product.promotion.why === 'object' && !Array.isArray(product.promotion.why) ? (product.promotion.why as Partial<Record<TagGroup, string>>) : {};
   return {
     accountId,
@@ -246,6 +251,8 @@ export async function loadProductPromo(db: Db, accountId: string, productId: str
     options,
     campaigns: rows.map(campaignOfRow),
     competitor,
+    params: resolveParams(paramLevels),
+    paramLevels,
   };
 }
 

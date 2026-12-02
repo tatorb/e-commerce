@@ -8,6 +8,7 @@ import { takeOut, type AppliedAction } from './apply';
 import { classifyAccount } from './classify';
 import { campaignInfos, competitorMargins, evaluateProduct, generatePlan, loadEvents, startOfDay } from './plan';
 import { loadProductPromo, type ProductPromo } from './product';
+import { settingsFor } from './params';
 import { loadPromoSettings, PromoError } from './settings';
 
 // El modo de un producto: quién arma su almanaque. En Manual lo arma una
@@ -121,7 +122,7 @@ async function manualSlots(db: Db, productId: string, now: Date) {
 /** Los grupos de campaña y si lleva base, según el plan que armarían las reglas con las etiquetas de ahora. */
 async function plannedBy(db: Db, accountId: string, promo: ProductPromo, now: Date): Promise<{ groups: Set<string>; base: boolean }> {
   const account = await db.account.findUniqueOrThrow({ where: { id: accountId }, select: { timezone: true } });
-  const settings = await loadPromoSettings(db, accountId);
+  const settings = settingsFor(await loadPromoSettings(db, accountId), promo.params);
   const today = startOfDay(now, account.timezone);
   const sold = await unitsLast90(db, promo.options.map((o) => o.publicationId), now);
   const planned = planSlots({

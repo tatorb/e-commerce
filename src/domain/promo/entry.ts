@@ -1,6 +1,7 @@
 import { campaignPrice, campaignRevenue, dealPrice, pctUpToPrice } from '@/domain/promotions';
 import { finalPriceFor, installmentCostPct, marginOf, wholeUp, type InstallmentPlan, type PricingParams } from '@/domain/pricing';
 import { formatPrice } from '@/domain/money';
+import { capPrice } from './params';
 
 // Si una forma de cobro entra a una oferta, a qué precio y con qué
 // rentabilidad. El descuento se mide por la rentabilidad que deja, no por el
@@ -19,7 +20,7 @@ export type OptionEconomics = {
   listPrice: number | null;
 };
 
-export const OUT_REASONS = ['NOT_INVITED', 'BELOW_FLOOR', 'FORBIDDEN', 'UNDER_REVIEW', 'LOW_STOCK', 'NO_COST', 'CHANNEL_ONLY', 'REJECTED', 'MANUAL', 'NOT_PUBLISHED', 'TOO_SMALL'] as const;
+export const OUT_REASONS = ['NOT_INVITED', 'BELOW_FLOOR', 'FORBIDDEN', 'UNDER_REVIEW', 'LOW_STOCK', 'NO_COST', 'CHANNEL_ONLY', 'REJECTED', 'MANUAL', 'NOT_PUBLISHED', 'TOO_SMALL', 'OVER_CAP', 'FULL_PRICE'] as const;
 export type OutReason = (typeof OUT_REASONS)[number];
 export const OUT_REASON_LABEL: Record<OutReason, string> = {
   NOT_INVITED: 'No invitada',
@@ -33,6 +34,8 @@ export const OUT_REASON_LABEL: Record<OutReason, string> = {
   MANUAL: 'Sacada a mano',
   NOT_PUBLISHED: 'Sin publicar',
   TOO_SMALL: 'Descuento menor al mínimo',
+  OVER_CAP: 'Supera el tope de descuento',
+  FULL_PRICE: 'Precio lleno',
 };
 
 export type Decision =
@@ -82,20 +85,35 @@ export type Invite = {
  * Una campaña del canal. target: la rentabilidad que busca la franja; floor:
  * el piso. La que ya está adentro o anotada sigue adentro, con lo que deja.
  */
-export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | null; targetMarginPct: number; floorMarginPct: number; below?: number | null }): Decision {
+export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | null; targetMarginPct: number; floorMarginPct: number; below?: number | null; maxDiscountPct?: number | null }): Decision {
   const { eco, invite } = args;
   if (!invite) return { in: false, reason: 'NOT_INVITED', text: 'El canal no la invita a esta campaña.', price: null, marginPct: null };
   const listPrice = invite.listPrice ?? eco.listPrice;
   const at = (price: number) => marginAt(eco, price, invite.channelPct, listPrice);
+  // El tope de descuento: el precio más bajo que puede pagar el comprador.
+  const cap = args.maxDiscountPct ?? null;
+  const lowest = capPrice(listPrice, cap);
+  const overCap = (price: number): Decision => ({
+    in: false,
+    reason: 'OVER_CAP',
+    text: `Supera el tope de descuento: el comprador pagaría ${formatPrice(price)} y con el tope de ${pctText(cap!)} no puede bajar de ${formatPrice(lowest!)}.`,
+    price,
+    marginPct: at(price) === null ? null : round2(at(price)!),
+  });
   if (invite.status !== 'invited') {
     const margin = invite.price !== null ? at(invite.price) : null;
+    // Lo que ya está en el canal no se saca solo: se avisa.
+    const notes = [
+      margin !== null && margin < args.floorMarginPct ? `Ya está adentro y deja ${pctText(margin)}, menos que el piso de ${pctText(args.floorMarginPct)}.` : null,
+      lowest !== null && invite.price !== null && invite.price < lowest ? `Ya está adentro y supera el tope de descuento de ${pctText(cap!)}: el comprador paga ${formatPrice(invite.price)} y el tope no deja bajar de ${formatPrice(lowest)}.` : null,
+    ].filter(Boolean);
     return {
       in: true,
       capped: false,
       price: invite.price ?? 0,
       discountPct: null,
       marginPct: margin ?? 0,
-      note: margin !== null && margin < args.floorMarginPct ? `Ya está adentro y deja ${pctText(margin)}, menos que el piso de ${pctText(args.floorMarginPct)}.` : null,
+      note: notes.length > 0 ? notes.join(' ') : null,
     };
   }
   const missing = noCost(eco);
@@ -103,6 +121,7 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
   if (invite.join === null) return { in: false, reason: 'CHANNEL_ONLY', text: 'A esta campaña solo se suma desde el canal.', price: invite.price, marginPct: invite.price !== null ? at(invite.price) : null };
   if (invite.join === 'accept') {
     if (invite.price === null) return { in: false, reason: 'CHANNEL_ONLY', text: 'El canal todavía no informa el precio de esta campaña.', price: null, marginPct: null };
+    if (lowest !== null && invite.price < lowest) return overCap(invite.price);
     const margin = at(invite.price)!;
     if (margin < args.floorMarginPct) {
       return { in: false, reason: 'BELOW_FLOOR', text: `Al precio del canal, ${formatPrice(invite.price)}, deja ${pctText(margin)}: menos que el piso de ${pctText(args.floorMarginPct)}.`, price: invite.price, marginPct: round2(margin) };
@@ -112,12 +131,15 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
   // Sin la ventana de precios del canal no se puede saber de antemano si lo acepta: no se manda a ciegas.
   if (invite.minPrice === null && invite.maxPrice === null) return { in: false, reason: 'CHANNEL_ONLY', text: 'El canal no informa entre qué precios acepta: no se manda sin saberlo.', price: null, marginPct: null };
   // Eligiendo el precio: el que deja la rentabilidad buscada, dentro de lo que acepta el canal.
-  const wanted = priceForMargin(eco, args.targetMarginPct, invite.channelPct, listPrice)!;
+  // Con tope de descuento, nunca menos que el precio del tope.
+  const wanted = Math.max(priceForMargin(eco, args.targetMarginPct, invite.channelPct, listPrice)!, lowest ?? 0);
   // Lo más alto que acepta: su tope, o un peso menos que el precio publicado.
   // below: en una relámpago o una oferta del día el canal además pide quedar por debajo de lo que el comprador paga hoy.
   // Para que el canal lo tome como una oferta, tiene que mejorar ese precio por lo menos en el descuento mínimo que acepta.
   const under = args.below !== null && args.below !== undefined && args.below > 1 ? Math.floor(args.below * (1 - OWN_DISCOUNT_RANGE.min / 100)) : Infinity;
   const top = Math.min(invite.maxPrice ?? Infinity, listPrice !== null ? listPrice - 1 : Infinity, under);
+  // La campaña pide bajar más de lo que deja el tope: queda afuera.
+  if (lowest !== null && Number.isFinite(top) && campaignPrice(top) < lowest) return overCap(campaignPrice(top));
   if (wanted <= top) {
     const price = Math.max(wanted, invite.minPrice !== null ? Math.ceil(invite.minPrice) : 0);
     return { in: true, capped: false, price, discountPct: null, marginPct: round2(at(price)!), note: null };
@@ -143,7 +165,7 @@ export const OWN_DISCOUNT_SMALLEST = 5.01;
  * deja la rentabilidad buscada. Si para eso hace falta menos del mínimo que
  * acepta el canal, no se manda: queda afuera con ese motivo.
  */
-export function decideOwnDiscount(args: { eco: OptionEconomics; targetMarginPct: number; floorMarginPct: number }): Decision {
+export function decideOwnDiscount(args: { eco: OptionEconomics; targetMarginPct: number; floorMarginPct: number; maxDiscountPct?: number | null }): Decision {
   const { eco } = args;
   const missing = noCost(eco);
   if (missing) return missing;
@@ -161,12 +183,23 @@ export function decideOwnDiscount(args: { eco: OptionEconomics; targetMarginPct:
     return { in: false, reason: 'TOO_SMALL', text, price: pct > 0 ? dealPrice(list, pct) : null, marginPct: pct > 0 ? round2(marginAt(eco, dealPrice(list, pct), null, list)!) : null };
   }
   if (pct > OWN_DISCOUNT_RANGE.max) pct = OWN_DISCOUNT_RANGE.max;
+  // El tope de descuento: si la receta pide más, entra al tope.
+  const cap = args.maxDiscountPct ?? null;
+  let atCap = false;
+  if (cap !== null && (pct > cap || dealPrice(list, pct) < capPrice(list, cap)!)) {
+    const wantedPct = pct;
+    pct = pctUpToPrice(list, capPrice(list, cap)!) ?? 0;
+    if (pct < OWN_DISCOUNT_RANGE.min || effectivePct(list, dealPrice(list, pct)) < OWN_DISCOUNT_RANGE.min) {
+      return { in: false, reason: 'OVER_CAP', text: `La receta pide ${pctText(wantedPct)} y el tope de descuento es de ${pctText(cap)}, menos que el ${pctText(OWN_DISCOUNT_RANGE.min)} que acepta el canal: sin descuento propio.`, price: null, marginPct: null };
+    }
+    atCap = true;
+  }
   const price = dealPrice(list, pct);
   const margin = marginAt(eco, price, null, list)!;
   if (margin < args.floorMarginPct) {
     return { in: false, reason: 'BELOW_FLOOR', text: `Con ${pctText(pct)} de descuento deja ${pctText(margin)}: menos que el piso de ${pctText(args.floorMarginPct)}.`, price, marginPct: round2(margin) };
   }
-  return { in: true, capped: false, price, discountPct: pct, marginPct: round2(margin), note: null };
+  return { in: true, capped: false, price, discountPct: pct, marginPct: round2(margin), note: atCap ? `Va al tope de descuento, ${pctText(cap!)}: deja ${pctText(margin)}, más que lo buscado.` : null };
 }
 
 /** El descuento que resulta de verdad, con el precio con descuento ya redondeado a pesos. */
@@ -177,13 +210,16 @@ export const effectivePct = (listPrice: number, deal: number) => (listPrice > 0 
  * lleva la cantidad de la campaña. effectivePct: el descuento por unidad que
  * resulta ("llevá 3 y pagá 2" es 33,33 %).
  */
-export function decideVolume(args: { eco: OptionEconomics; effectivePct: number; channelPct: number | null; floorMarginPct: number; targetMarginPct: number }): Decision {
+export function decideVolume(args: { eco: OptionEconomics; effectivePct: number; channelPct: number | null; floorMarginPct: number; targetMarginPct: number; maxDiscountPct?: number | null }): Decision {
   const { eco } = args;
   const missing = noCost(eco);
   if (missing) return missing;
   const list = eco.listPrice;
   if (list === null || !(list > 0)) return { in: false, reason: 'NOT_PUBLISHED', text: 'No tiene precio publicado en el canal.', price: null, marginPct: null };
   const price = Math.round(list * (1 - args.effectivePct / 100));
+  if (args.maxDiscountPct != null && args.effectivePct > args.maxDiscountPct) {
+    return { in: false, reason: 'OVER_CAP', text: `Supera el tope de descuento: llevando la cantidad, cada unidad baja ${pctText(args.effectivePct)} y el tope es de ${pctText(args.maxDiscountPct)}.`, price, marginPct: marginAt(eco, price, args.channelPct, list) === null ? null : round2(marginAt(eco, price, args.channelPct, list)!) };
+  }
   const margin = marginAt(eco, price, args.channelPct, list)!;
   if (margin < args.floorMarginPct) {
     return { in: false, reason: 'BELOW_FLOOR', text: `Llevando la cantidad, cada unidad deja ${pctText(margin)}: menos que el piso de ${pctText(args.floorMarginPct)}.`, price, marginPct: round2(margin) };

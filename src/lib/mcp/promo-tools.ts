@@ -2,7 +2,12 @@ import { z } from 'zod';
 import { planLabel } from '@/domain/pricing';
 import { EVENT_TIERS, EVENT_TIER_LABEL, hasNoEnd, LAYER_LABEL } from '@/domain/promo/plan';
 import { COMPETITION_LABEL, LIFECYCLE_LABEL, OBJECTIVE_LABEL, PRIORITY_LABEL, tagsText, type Competition, type Lifecycle, type Priority, type PromoTags, type TagGroup } from '@/domain/promo/tags';
-import { applyDue, dueActions, failedDiscountSwaps, putBack, takeOut, type AppliedAction, type DueAction } from '@/lib/promo/apply';
+import { applyDue, confirmBigDiscounts, dueActions, failedDiscountSwaps, pendingConfirmations, putBack, takeOut, type AppliedAction, type DueAction } from '@/lib/promo/apply';
+import { BIG_DISCOUNT_PCT, readParams, type ParamsPatch, type PromoParams, type ResolvedParams } from '@/domain/promo/params';
+import { listBrandParams, saveAccountParams, saveBrandParams, saveProductParams } from '@/lib/promo/params';
+import { previewPlan, type PlanPreview } from '@/lib/promo/preview';
+import { ITEM_STATE_LABEL } from '@/lib/promo/plan';
+import { OUT_REASON_LABEL } from '@/domain/promo/entry';
 import { classifiedText, classifyAccount, classifySummary } from '@/lib/promo/classify';
 import { cancelSlot, deleteEvent, listEvents, saveEvent, saveManualSlot } from '@/lib/promo/manual';
 import { loadLog, measureDue } from '@/lib/promo/measure';
@@ -127,6 +132,8 @@ function columnOut(grid: ProductGrid, c: GridColumn, account: AccountRef, detail
               estado: cell.label,
               ...(cell.price !== null ? { precio_para_el_comprador: cell.price } : {}),
               ...(cell.discountPct !== null ? { descuento_pct: cell.discountPct } : {}),
+              ...(cell.price !== null && o?.listPrice ? { descuento_sobre_el_publicado_pct: Math.round((1 - cell.price / o.listPrice) * 10_000) / 100 } : {}),
+              ...(cell.confirm ? { espera_confirmacion: true } : {}),
               ...(cell.marginPct !== null ? { rentabilidad_pct: cell.marginPct } : {}),
               ...(cell.text ? { motivo: cell.text } : {}),
               ...(cell.lastError ? { ultimo_error: cell.lastError } : {}),
@@ -137,12 +144,65 @@ function columnOut(grid: ProductGrid, c: GridColumn, account: AccountRef, detail
   };
 }
 
+
+/** Los parámetros que valen para un producto, con el nivel de donde sale cada uno. */
+const paramsOut = (p: ResolvedParams) => ({
+  tope_de_descuento_pct: p.maxDiscountPct.value === null ? { valor: null, sale_de: null, nota: `Sin tope: una oferta con más de ${BIG_DISCOUNT_PCT} % de descuento espera confirmación.` } : { valor: p.maxDiscountPct.value, sale_de: p.maxDiscountPct.from },
+  rentabilidad_saludable_pct: { valor: p.healthyMarginPct.value, sale_de: p.healthyMarginPct.from },
+  piso_pct: { valor: p.floorMarginPct.value, sale_de: p.floorMarginPct.from },
+  precio_lleno: { valor: p.fullPrice.value, sale_de: p.fullPrice.from },
+});
+
+/** Lo guardado en un nivel, con los nombres de la herramienta. */
+const levelOut = (p: PromoParams | null) =>
+  p && Object.keys(p).length > 0
+    ? {
+        ...(p.maxDiscountPct !== undefined ? { tope_de_descuento_pct: p.maxDiscountPct } : {}),
+        ...(p.healthyMarginPct !== undefined ? { rentabilidad_saludable_pct: p.healthyMarginPct } : {}),
+        ...(p.floorMarginPct !== undefined ? { piso_pct: p.floorMarginPct } : {}),
+        ...(p.fullPrice !== undefined ? { precio_lleno: p.fullPrice } : {}),
+      }
+    : null;
+
+/** La vista previa del almanaque: cada franja con el precio para el comprador de cada forma de cobro y su descuento sobre el publicado. */
+function previewOut(v: PlanPreview, account: AccountRef) {
+  if (v.skipped) return { producto: v.name, no_se_armo: v.skipped, parametros: paramsOut(v.params) };
+  const lowest = v.slots.flatMap((s) => s.items).filter((i) => i.price !== null && i.plan === 0);
+  return {
+    producto: v.name,
+    parametros: paramsOut(v.params),
+    franjas_que_se_irian: v.removed,
+    ...(v.toConfirm > 0 ? { por_confirmar: v.toConfirm, aviso_de_descuento_grande: `${v.toConfirm} forma${v.toConfirm === 1 ? '' : 's'} de cobro ${v.toConfirm === 1 ? 'queda' : 'quedan'} con más de ${BIG_DISCOUNT_PCT} % de descuento y el producto no tiene tope: no se manda${v.toConfirm === 1 ? '' : 'n'} sin confirmación (apply_promotion_changes con confirmar_descuentos_grandes).` } : {}),
+    ...(lowest.length > 0 ? { precio_mas_bajo_sin_cuotas: Math.min(...lowest.map((i) => i.price!)) } : {}),
+    almanaque: v.slots.map((s) => ({
+      oferta: s.name,
+      capa: LAYER_LABEL[s.layer],
+      tipo: s.kind === 'OWN_DISCOUNT' ? 'Descuento propio' : s.kind === 'VOLUME' ? 'Descuento por cantidad' : 'Campaña del canal',
+      desde: when(s.start, account),
+      hasta: hasNoEnd(s.finish) ? 'sin fin' : when(s.finish, account),
+      rentabilidad_buscada_pct: s.targetMarginPct,
+      que_pasaria: s.change === 'nueva' ? 'se crea' : s.change === 'cambia' ? 'cambia' : 'sigue como está',
+      formas_de_cobro: s.items.map((i) => ({
+        publicacion: i.externalId ?? i.publicationId,
+        ...(i.measure ? { medida: i.measure } : {}),
+        forma_de_cobro: i.plan === null ? 'sin leer' : planLabel(i.plan),
+        precio_publicado: i.listPrice,
+        estado: i.state === 'OUT' ? `Afuera${i.reason ? `: ${OUT_REASON_LABEL[i.reason].toLowerCase()}` : ''}` : ITEM_STATE_LABEL[i.state],
+        ...(i.price !== null ? { precio_para_el_comprador: i.price, descuento_sobre_el_publicado_pct: i.discountPct } : {}),
+        ...(i.marginPct !== null ? { rentabilidad_pct: i.marginPct } : {}),
+        ...(i.big ? { espera_confirmacion: true } : {}),
+        ...(i.text ? { motivo: i.text } : {}),
+      })),
+    })),
+  };
+}
+
 const getPromotions = defineTool({
   name: 'get_promotions',
   section: 'promociones',
   title: 'Ver las promociones',
   description:
-    'Promociones de la cuenta, como la sección Promociones. Sin publicacion: la lista de productos con publicaciones en el canal, cada uno con sus etiquetas (ciclo de vida, competencia, control de stock, prioridad), su objetivo y cuántas formas de cobro tiene adentro, por entrar, afuera y con error, con filtros. Con publicacion: el producto de esa publicación, con la grilla de medidas por formas de cobro (cada forma de cobro es una publicación con su código, su precio de hoy y lo que deja hoy) y, por cada franja del almanaque y cada campaña del canal, qué pasa en cada casillero: adentro, por entrar, al tope o afuera y por qué (no invitada, bajo el piso, prohibida, en revisión, poco stock, sin costo), con el precio para el comprador y la rentabilidad que deja; y la bitácora. La rentabilidad es sobre el costo, por forma de cobro, con el costo de sus cuotas. Las invitaciones salen de la copia que la app lee del canal: invitaciones_leidas dice de cuándo es; para leerlas de nuevo, review_invitations.',
+    'Promociones de la cuenta, como la sección Promociones. Sin publicacion: la lista de productos con publicaciones en el canal, cada uno con sus etiquetas (ciclo de vida, competencia, control de stock, prioridad), su objetivo y cuántas formas de cobro tiene adentro, por entrar, afuera y con error, con filtros. Con publicacion: el producto de esa publicación, con la grilla de medidas por formas de cobro (cada forma de cobro es una publicación con su código, su precio de hoy y lo que deja hoy) y, por cada franja del almanaque y cada campaña del canal, qué pasa en cada casillero: adentro, por entrar, al tope o afuera y por qué (no invitada, bajo el piso, prohibida, en revisión, poco stock, sin costo), con el precio para el comprador y la rentabilidad que deja; y la bitácora. parametros: los parámetros de promoción que valen para el producto (tope de descuento sobre el precio publicado, rentabilidad saludable, piso y precio lleno) y de qué nivel sale cada uno (producto, marca o cuenta); parametros_guardados: lo cargado en cada nivel. Se cambian con set_promotion_params. Un casillero con espera_confirmacion es un descuento grande que no se manda hasta confirmarlo. La rentabilidad es sobre el costo, por forma de cobro, con el costo de sus cuotas. Las invitaciones salen de la copia que la app lee del canal: invitaciones_leidas dice de cuándo es; para leerlas de nuevo, review_invitations.',
   input: z.object({
     cuenta: accountArg,
     publicacion: z.string().min(1).optional().describe('Una publicación del producto: su id en la app, su código en el canal o su link.'),
@@ -196,6 +256,8 @@ const getPromotions = defineTool({
         por_que: grid.why,
         objetivo: grid.objective ? OBJECTIVE_LABEL[grid.objective] : 'Sin ciclo de vida: todavía no tiene almanaque.',
         rentabilidad: { saludable_pct: grid.thresholds.healthyMarginPct, piso_pct: grid.thresholds.floorMarginPct },
+        parametros: paramsOut(grid.params),
+        parametros_guardados: { del_producto: levelOut(grid.paramLevels.product), de_la_marca: levelOut(grid.paramLevels.brand), de_la_cuenta: levelOut(grid.paramLevels.account) },
         modo: grid.mode === 'AUTO' ? 'automatico' : 'manual',
         freno_de_emergencia: grid.paused,
         almanaque_armado: when(grid.plannedAt, account),
@@ -240,6 +302,8 @@ const getSettings = defineTool({
         cuenta: account.slug,
         rentabilidad: { saludable_pct: s.thresholds.healthyMarginPct, piso_pct: s.thresholds.floorMarginPct },
         freno_de_emergencia: s.paused,
+        parametros_de_la_cuenta: levelOut(readParams((await ctx.db.promotionSettings.findUnique({ where: { accountId: account.id }, select: { params: true } }))?.params)) ?? 'Sin tope de descuento ni precio lleno.',
+        marcas_con_parametros: (await listBrandParams(ctx.db, account.id)).map((b) => ({ marca: b.brand, ...levelOut(b.params) })),
         reglas: s.rules,
         como_leer_las_reglas:
           'recipes: la receta de cada ciclo de vida (NEW nueva, GROWING en crecimiento, MATURE madurada, CLEARANCE a liquidar): base (descuento propio), baseMarginPct, baseSteps (a tantos días o menos del próximo evento, esa rentabilidad), events (always, with_sales, never), eventMarginPct, peaks (relámpago y oferta del día), peakMarginPct, volume (por cantidad). Una rentabilidad en null es la saludable. classify: los números de la regla que propone etiquetas (newDays, matureUnits90, matureGrowthPct, growingMinUnits90: con menos ventas que esas en 90 días queda sin ciclo de vida; clearanceAuto: si la regla propone a liquidar; clearanceDays, priceFightPct, competitorDays; competitorBrands: por marca del producto, la de la ficha, las marcas de la competencia que cuentan, por ejemplo {"RIK": ["Mahle", "Perfect Circle", "NPR", "Centrinel"]}: con lista, la regla de competencia y el precio a igualar de Pelea por precio miran solo los competidores cargados con esas marcas; si ninguno es de esas marcas, propone Sin competencia; una marca sin lista usa todos. Al cambiarlo se manda el objeto entero, con todas las marcas; competitorOverPct: el margen sobre el competidor, en %: con Pelea por precio, la franja base deja la forma sin cuotas a ese % por encima del competidor más barato, sin bajar del piso de rentabilidad (por defecto 10; 0 es igualarlo), y las otras formas de cobro salen de la misma rentabilidad; competitorOverByBrand: ese margen para algunas marcas del producto, por ejemplo {\"Valeo\": 5}, las demás usan el general; se manda el objeto entero). timing: horizonDays, baseDays, pushStepPct, baseOverEventPct, stockMin, joinLeadDays, measureDays, reclassifyDays.',
@@ -394,7 +458,7 @@ const setModeTool = defineTool({
     cuenta: accountArg,
     ...productsArg,
     modo: z.enum(['manual', 'automatico']),
-    solo_mostrar: z.boolean().optional().describe('Al pasar a automatico: true = no cambia nada y devuelve lo que está en el canal y las reglas no incluirían, para preguntarle a la persona.'),
+    solo_mostrar: z.boolean().optional().describe('Al pasar a automatico: true = no cambia nada y devuelve lo que está en el canal y las reglas no incluirían, para preguntarle a la persona, y el almanaque que armarían las reglas: cada franja con sus fechas y, por forma de cobro, el precio para el comprador y el descuento sobre el precio publicado.'),
     sacar_del_canal: z.array(z.string().min(1)).max(50).optional().describe('Al pasar a automatico, con un solo producto: las franja de hay_que_decidir que se sacan del canal ahora.'),
     borrar_lo_planeado: z.boolean().optional().describe('Al pasar a manual: true = borra las franjas que todavía no empezaron.'),
   }),
@@ -442,6 +506,7 @@ const setModeTool = defineTool({
           }
           const conflicts = mode === 'AUTO' ? await modeConflicts(ctx.db, { accountId: account.id, productId }) : [];
           out.push({
+            ...(mode === 'AUTO' ? previewOut(await previewPlan(ctx.db, { accountId: account.id, productId, asAuto: true }), account) : {}),
             producto: names.get(productId),
             hay_que_decidir: conflicts.map((c) => ({ franja: c.slotId, oferta: c.name, hasta: c.finish ? when(c.finish, account) : 'sin fin', publicaciones: c.publications.map((x) => x.externalId) })),
           });
@@ -631,11 +696,19 @@ const classify = defineTool({
     }),
 });
 
+
+/** Los descuentos grandes que esperan confirmación. */
+const confirmOut = (rows: Awaited<ReturnType<typeof pendingConfirmations>>, account: AccountRef) => ({
+  que_son: `Ofertas con más de ${BIG_DISCOUNT_PCT} % de descuento en productos sin tope: la app no las manda hasta que una persona las confirme (apply_promotion_changes, accion confirmar_descuentos_grandes, con estos casilleros). Para que no vuelva a pasar, ponele un tope al producto con set_promotion_params.`,
+  casilleros: rows.slice(0, 200).map((r) => ({ casillero: r.itemId, producto: r.product, publicacion: r.externalId, oferta: r.slot, desde: when(r.start, account), precio_publicado: r.listPrice, precio_para_el_comprador: r.price, descuento_sobre_el_publicado_pct: r.discountPct, rentabilidad_pct: r.marginPct })),
+  ...(rows.length > 200 ? { hay_mas: rows.length - 200 } : {}),
+});
+
 const generate = defineTool({
   name: 'generate_promotion_plan',
   section: 'promociones',
   title: 'Armar el almanaque de promociones',
-  description: `Arma o rearma el almanaque de unos productos, de hoy en adelante: las franjas que les tocan por sus etiquetas (la receta de su ciclo de vida), el calendario de eventos y las campañas a las que el canal los invita, y decide para cada forma de cobro de cada medida si entra, a qué precio y con qué rentabilidad, o por qué queda afuera. Las seis formas de cobro siguen el mismo almanaque; la que no puede entrar a una campaña queda afuera de esa, con el motivo. Lo que ya empezó, lo que ya se mandó al canal y lo decidido a mano no se toca. Solo para productos en Automático (set_promotion_mode): en Manual el almanaque lo arma una persona y esto no lo toca. No sube nada al canal en el momento: la app lo ejecuta sola en cada fecha, salvo con el freno de emergencia puesto, y con apply_promotion_changes se manda ahora. Con solo_mostrar, cuenta lo que cambiaría sin guardar; cambian_de_rentabilidad son las franjas que mueven el precio. Un producto sin ciclo de vida no lleva almanaque.`,
+  description: `Arma o rearma el almanaque de unos productos, de hoy en adelante: las franjas que les tocan por sus etiquetas (la receta de su ciclo de vida), el calendario de eventos y las campañas a las que el canal los invita, y decide para cada forma de cobro de cada medida si entra, a qué precio y con qué rentabilidad, o por qué queda afuera. Las seis formas de cobro siguen el mismo almanaque; la que no puede entrar a una campaña queda afuera de esa, con el motivo. Lo que ya empezó, lo que ya se mandó al canal y lo decidido a mano no se toca. Solo para productos en Automático (set_promotion_mode): en Manual el almanaque lo arma una persona y esto no lo toca. No sube nada al canal en el momento: la app lo ejecuta sola en cada fecha, salvo con el freno de emergencia puesto, y con apply_promotion_changes se manda ahora. Con solo_mostrar, cuenta lo que cambiaría sin guardar y devuelve en vista_previa el almanaque que armaría: cada franja con sus fechas y, por forma de cobro, el precio para el comprador y el descuento en % sobre el precio publicado; cambian_de_rentabilidad son las franjas que mueven el precio. Respeta los parámetros de promoción del producto (set_promotion_params): ninguna oferta baja del tope de descuento, y con precio lleno no lleva descuento propio. Si el producto no tiene tope y una forma de cobro queda con más de 20 % de descuento, no se manda sin confirmación: vuelve en por_confirmar y se confirma con apply_promotion_changes, accion confirmar_descuentos_grandes. Un producto sin ciclo de vida no lleva almanaque.`,
   input: z.object({
     cuenta: accountArg,
     ...productsArg,
@@ -653,6 +726,7 @@ const generate = defineTool({
       const productIds = (await resolveProducts(ctx, account, args)).slice(args.desde ?? 0);
       const started = Date.now();
       const done = [];
+      const previews = new Map<string, ReturnType<typeof previewOut>>();
       const left: string[] = [];
       for (const productId of productIds) {
         if (Date.now() - started > BUDGET_MS) {
@@ -660,10 +734,13 @@ const generate = defineTool({
           continue;
         }
         done.push(await generatePlan(ctx.db, { accountId: account.id, productId, preview: args.solo_mostrar === true, restartBase: args.reiniciar_base === true }));
+        if (args.solo_mostrar === true) previews.set(productId, previewOut(await previewPlan(ctx.db, { accountId: account.id, productId }), account));
       }
+      const waiting = args.solo_mostrar === true ? [] : await pendingConfirmations(ctx.db, { accountId: account.id, productIds: done.map((d) => d.productId) });
       return {
         guardado: args.solo_mostrar !== true,
-        productos: done.map((r) => ({ producto: r.name, ...(r.skipped ? { no_se_armo: r.skipped } : { franjas: r.slots, nuevas: r.created, cambiadas: r.updated, cambian_de_rentabilidad: r.repriced, sacadas: r.removed, ...(r.restarted ? { base_en_curso: args.solo_mostrar === true ? 'se cortaría y arrancaría otra desde ahora' : 'cortada: arranca otra desde ahora' } : {}) }) })),
+        ...(waiting.length > 0 ? { por_confirmar: confirmOut(waiting, account) } : {}),
+        productos: done.map((r) => ({ producto: r.name, ...(previews.has(r.productId) && !r.skipped ? { vista_previa: previews.get(r.productId) } : {}), ...(r.skipped ? { no_se_armo: r.skipped } : { franjas: r.slots, nuevas: r.created, cambiadas: r.updated, cambian_de_rentabilidad: r.repriced, sacadas: r.removed, ...(r.restarted ? { base_en_curso: args.solo_mostrar === true ? 'se cortaría y arrancaría otra desde ahora' : 'cortada: arranca otra desde ahora' } : {}) }) })),
         ...(left.length > 0 ? { quedan: left.length, seguir_desde: (args.desde ?? 0) + done.length, aviso: 'No entraron todos en esta vuelta: volvé a llamar con el mismo pedido y desde = seguir_desde.' } : {}),
       };
     }),
@@ -730,10 +807,10 @@ const applyChanges = defineTool({
   name: 'apply_promotion_changes',
   section: ['promociones', 'subir'],
   title: 'Prender y apagar ofertas',
-  description: `Prende y apaga ofertas en el canal, por forma de cobro, cada una con su código. Sin confirmar no hace nada: devuelve la vista previa, con cada cambio, el precio para el comprador y la rentabilidad que deja. accion reintentar_cambio_de_descuento: los descuentos propios vigentes que quedaron en «no se pudo» al cambiar un descuento por otro (el canal no acepta el nuevo hasta unos segundos después de sacar el viejo), o porque eran de 5 % justo y el canal pide más de 5 %; sin confirmar dice cuántos son y de qué productos, con confirmar los vuelve a decidir y la app los manda sola, sin pasar casilleros. accion lo_que_toca: lo que el almanaque marca para hoy (las bases que empiezan o terminan, las campañas a las que ya toca entrar); con productos se limita a esos. prender: los casilleros elegidos que están por entrar, aunque todavía no sea su fecha. sacar: saca los casilleros elegidos de su oferta (si están en el canal, los saca de ahí) y quedan como sacados a mano: el almanaque no los vuelve a meter. volver_a_decidir: deshace lo sacado a mano o lo que no se pudo, y se decide de nuevo con las reglas. Los casilleros son los casillero de get_promotions. Antes de prender, la app vuelve a sacar la rentabilidad con el costo del momento: si ya no deja el piso, no entra y lo dice. Una oferta del día o una relámpago que ya empezó no se puede sacar: solo pausando la publicación. Lo que el canal rechaza queda como no se pudo, con el motivo, y no se vuelve a mandar en ninguna corrida ni con lo_que_toca: solo se reintentan solas las fallas pasajeras del canal (errores 500, demasiados pedidos, cortes de conexión). Un rechazo se vuelve a evaluar cuando cambia el precio o se rearma el almanaque del producto (generate_promotion_plan), o a mano con volver_a_decidir; antes de anotar en una campaña relee del canal su ventana de precios: si el precio de las reglas no entra en ella, o el canal no informa la ventana, no se manda y queda afuera con el motivo; y si aun así el canal pide más descuento, queda afuera sin reintentos. Trabaja varios productos a la vez; si no entran todos en una llamada, con lo_que_toca la app sigue sola hasta terminar. Manda solo lo de esta llamada: lo que haya en Por subir no se toca. ${CONFIRM}`,
+  description: `Prende y apaga ofertas en el canal, por forma de cobro, cada una con su código. Sin confirmar no hace nada: devuelve la vista previa, con cada cambio, el precio para el comprador y la rentabilidad que deja. accion confirmar_descuentos_grandes: las ofertas con más de 20 % de descuento en productos sin tope de descuento, que la app no manda sola; sin confirmar las lista con su precio y su descuento (con publicaciones, solo las de esos productos), y con confirmar y los casilleros que la persona aceptó quedan por entrar. accion reintentar_cambio_de_descuento: los descuentos propios vigentes que quedaron en «no se pudo» al cambiar un descuento por otro (el canal no acepta el nuevo hasta unos segundos después de sacar el viejo), o porque eran de 5 % justo y el canal pide más de 5 %; sin confirmar dice cuántos son y de qué productos, con confirmar los vuelve a decidir y la app los manda sola, sin pasar casilleros. accion lo_que_toca: lo que el almanaque marca para hoy (las bases que empiezan o terminan, las campañas a las que ya toca entrar); con productos se limita a esos. prender: los casilleros elegidos que están por entrar, aunque todavía no sea su fecha. sacar: saca los casilleros elegidos de su oferta (si están en el canal, los saca de ahí) y quedan como sacados a mano: el almanaque no los vuelve a meter. volver_a_decidir: deshace lo sacado a mano o lo que no se pudo, y se decide de nuevo con las reglas. Los casilleros son los casillero de get_promotions. Antes de prender, la app vuelve a sacar la rentabilidad con el costo del momento: si ya no deja el piso, no entra y lo dice. Una oferta del día o una relámpago que ya empezó no se puede sacar: solo pausando la publicación. Lo que el canal rechaza queda como no se pudo, con el motivo, y no se vuelve a mandar en ninguna corrida ni con lo_que_toca: solo se reintentan solas las fallas pasajeras del canal (errores 500, demasiados pedidos, cortes de conexión). Un rechazo se vuelve a evaluar cuando cambia el precio o se rearma el almanaque del producto (generate_promotion_plan), o a mano con volver_a_decidir; antes de anotar en una campaña relee del canal su ventana de precios: si el precio de las reglas no entra en ella, o el canal no informa la ventana, no se manda y queda afuera con el motivo; y si aun así el canal pide más descuento, queda afuera sin reintentos. Trabaja varios productos a la vez; si no entran todos en una llamada, con lo_que_toca la app sigue sola hasta terminar. Manda solo lo de esta llamada: lo que haya en Por subir no se toca. ${CONFIRM}`,
   input: z.object({
     cuenta: accountArg,
-    accion: z.enum(['lo_que_toca', 'prender', 'sacar', 'volver_a_decidir', 'reintentar_cambio_de_descuento']),
+    accion: z.enum(['lo_que_toca', 'prender', 'sacar', 'volver_a_decidir', 'reintentar_cambio_de_descuento', 'confirmar_descuentos_grandes']),
     casilleros: z.array(z.string().min(1)).min(1).max(200).optional().describe('Para prender, sacar y volver_a_decidir: los casillero de get_promotions.'),
     publicaciones: z.array(z.string().min(1)).min(1).max(100).optional().describe('Para lo_que_toca: una publicación de cada producto, para limitar a esos.'),
     motivo: z.string().max(200).optional().describe('Para sacar: por qué, queda en la grilla y en la bitácora.'),
@@ -757,6 +834,14 @@ const applyChanges = defineTool({
         for (let i = 0; i < failed.length; i += 200) back += await putBack(ctx.db, { accountId: account.id, itemIds: failed.slice(i, i + 200).map((f) => f.id) });
         const alone = back > 0 && !settings.paused && (await kickPromotions({ trigger: 'se reintentan cambios de descuento' }));
         return { vueltos_a_decidir: back, productos: products.length, aviso: alone ? 'La app los manda sola en la corrida que acaba de arrancar.' : 'La app los manda en su próxima corrida.' };
+      }
+      if (args.accion === 'confirmar_descuentos_grandes') {
+        const productIds = args.publicaciones ? await resolveProducts(ctx, account, { publicaciones: args.publicaciones }) : undefined;
+        const waiting = (await pendingConfirmations(ctx.db, { accountId: account.id, productIds })).filter((w) => !args.casilleros || args.casilleros.includes(w.itemId));
+        if (!args.confirmar) return { vista_previa: true, por_confirmar: confirmOut(waiting, account), como_sigue: waiting.length > 0 ? 'Mostrale a la persona cada precio y su descuento. Con su confirmación, volvé a llamar con confirmar: true y los casilleros que aceptó.' : 'No hay descuentos grandes esperando confirmación.' };
+        if (!args.casilleros) throw new McpToolError('Para confirmar, pasá los casilleros que la persona aceptó.');
+        const done = await confirmBigDiscounts(ctx.db, { accountId: account.id, itemIds: args.casilleros });
+        return { confirmados: done, aviso: 'Quedaron por entrar: la app los manda sola en su fecha, o ahora con accion lo_que_toca.' };
       }
       const needItems = args.accion !== 'lo_que_toca';
       if (needItems && !args.casilleros) throw new McpToolError('Pasá los casilleros: son los casillero de get_promotions.');
@@ -982,4 +1067,84 @@ const refreshCompetitors = defineTool({
     }),
 });
 
-export const PROMO_TOOLS = [getPromotions, getSettings, updateSettings, setModeTool, enrollTool, setTags, exclude, classify, generate, review, applyChanges, setSlot, measure, calendar, refreshCompetitors];
+
+const pctArg = (what: string) => z.number().min(0).max(500).nullable().optional().describe(what);
+
+const setParams = defineTool({
+  name: 'set_promotion_params',
+  section: 'promociones',
+  title: 'Cambiar los parámetros de promoción de un producto, una marca o la cuenta',
+  description: `Cambia los parámetros de promoción, que van en tres niveles: la cuenta, la marca y el producto. Cada producto usa lo suyo si lo tiene; si no, lo de su marca; si no, lo de la cuenta. Cada parámetro se hereda por separado, y vale para todas las medidas y formas de cobro del producto. tope_de_descuento_pct: el tope de descuento sobre el precio publicado: ninguna oferta del almanaque deja al comprador un precio menor que el publicado menos ese %. Si la receta del descuento propio pide más, entra al tope; si una campaña del canal exige bajar más, esa forma de cobro queda afuera con el motivo «supera el tope de descuento»; lo que la persona ya inscribió a mano en el canal no se saca, se avisa. rentabilidad_saludable_pct y piso_pct: reemplazan los de la cuenta para ese producto o esa marca (en la cuenta se cambian con update_promotion_settings). precio_lleno: true = el producto sigue en los eventos que no pasen el tope, pero no lleva descuento propio. Un valor lo pone, null lo saca y vuelve a heredar, y lo que no se manda queda como está. A quién: con publicaciones, a los productos de esas publicaciones; con marca, a esa marca (como está en la ficha, sin importar mayúsculas); con de_la_cuenta, a la cuenta (solo tope y precio lleno). Con solo_mostrar no guarda: con publicaciones devuelve la vista previa del almanaque de cada producto con esos parámetros, cada franja con el precio para el comprador y el descuento sobre el publicado. Al guardar, rearma el almanaque de los productos en Automático que toca (los que entren en el tiempo; si quedan, lo dice). No sube nada al canal en el momento. ${CONFIRM}`,
+  input: z.object({
+    cuenta: accountArg,
+    publicaciones: z.array(z.string().min(1)).min(1).max(100).optional().describe('Una publicación de cada producto: su id, su código en el canal o su link.'),
+    marca: z.string().min(1).max(80).optional().describe('La marca, como está en la ficha del producto.'),
+    de_la_cuenta: z.boolean().optional().describe('true = los parámetros de la cuenta, que heredan todas las marcas y productos.'),
+    tope_de_descuento_pct: z.number().gt(0).lt(100).nullable().optional().describe('El tope de descuento sobre el precio publicado, en %. null = sin tope en este nivel.'),
+    rentabilidad_saludable_pct: pctArg('La rentabilidad saludable propia, sobre el costo, en %. null = vuelve a heredar.'),
+    piso_pct: pctArg('El piso de rentabilidad propio, sobre el costo, en %. null = vuelve a heredar.'),
+    precio_lleno: z.boolean().nullable().optional().describe('true = sin descuento propio. null = vuelve a heredar.'),
+    solo_mostrar: z.boolean().optional().describe('true = no guarda nada. Con publicaciones, devuelve la vista previa del almanaque con esos parámetros.'),
+  }),
+  readOnly: false,
+  destructive: false,
+  run: (ctx, args) =>
+    run(async () => {
+      const account = await resolveAccount(ctx, args.cuenta);
+      const targets = [args.publicaciones, args.marca, args.de_la_cuenta].filter(Boolean).length;
+      if (targets !== 1) throw new McpToolError('Decí a quién: publicaciones, marca o de_la_cuenta, una sola.');
+      const patch: ParamsPatch = {
+        ...(args.tope_de_descuento_pct !== undefined ? { maxDiscountPct: args.tope_de_descuento_pct } : {}),
+        ...(args.rentabilidad_saludable_pct !== undefined ? { healthyMarginPct: args.rentabilidad_saludable_pct } : {}),
+        ...(args.piso_pct !== undefined ? { floorMarginPct: args.piso_pct } : {}),
+        ...(args.precio_lleno !== undefined ? { fullPrice: args.precio_lleno } : {}),
+      };
+      if (Object.keys(patch).length === 0) throw new McpToolError('Decí qué parámetro cambiar: tope_de_descuento_pct, rentabilidad_saludable_pct, piso_pct o precio_lleno.');
+      if (args.de_la_cuenta && (args.rentabilidad_saludable_pct !== undefined || args.piso_pct !== undefined)) throw new McpToolError('La rentabilidad saludable y el piso de la cuenta se cambian con update_promotion_settings.');
+      const productIds = args.publicaciones ? await resolveProducts(ctx, account, { publicaciones: args.publicaciones }) : [];
+      if (args.solo_mostrar) {
+        if (!args.publicaciones) return { vista_previa: true, guardado: false, cambiaria: args.marca ? { marca: args.marca } : { cuenta: account.slug }, parametros: levelOut(readParams(Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== null)))), nota: 'Para ver el almanaque con estos parámetros, pasá publicaciones con solo_mostrar.' };
+        const started = Date.now();
+        const out = [];
+        let left = 0;
+        for (const productId of productIds) {
+          if (Date.now() - started > BUDGET_MS) left++;
+          else out.push(previewOut(await previewPlan(ctx.db, { accountId: account.id, productId, asAuto: true, params: patch }), account));
+        }
+        return { vista_previa: true, guardado: false, productos: out, ...(left > 0 ? { quedan: left, aviso: 'No entraron todos: pasá menos publicaciones.' } : {}) };
+      }
+      let affected: string[] = productIds;
+      let saved: unknown;
+      if (args.publicaciones) {
+        const rows = [];
+        for (const productId of productIds) rows.push(levelOut(await saveProductParams(ctx.db, { accountId: account.id, productId, patch, userId: ctx.userId })));
+        saved = { productos: productIds.length, parametros_propios: rows[0] ?? null };
+      } else if (args.marca) {
+        saved = { marca: args.marca, parametros_de_la_marca: levelOut(await saveBrandParams(ctx.db, { accountId: account.id, brand: args.marca, patch, userId: ctx.userId })) };
+        affected = (await ctx.db.product.findMany({ where: { accountId: account.id, brand: { equals: args.marca.trim(), mode: 'insensitive' } }, select: { id: true } })).map((p) => p.id);
+      } else {
+        saved = { cuenta: account.slug, parametros_de_la_cuenta: levelOut(await saveAccountParams(ctx.db, { accountId: account.id, patch, userId: ctx.userId })) };
+        affected = (await ctx.db.product.findMany({ where: { accountId: account.id }, select: { id: true } })).map((p) => p.id);
+      }
+      // El almanaque de los que están en Automático se rearma con los parámetros nuevos.
+      const auto = (await ctx.db.productPromotion.findMany({ where: { productId: { in: affected }, mode: 'AUTO', lifecycle: { not: null } }, select: { productId: true } })).map((r) => r.productId);
+      const started = Date.now();
+      let replanned = 0;
+      for (const productId of auto) {
+        if (Date.now() - started > BUDGET_MS) break;
+        await generatePlan(ctx.db, { accountId: account.id, productId });
+        replanned++;
+      }
+      const waiting = await pendingConfirmations(ctx.db, { accountId: account.id, productIds: auto.slice(0, replanned) });
+      return {
+        guardado: true,
+        ...(saved as object),
+        almanaques_rearmados: replanned,
+        ...(auto.length > replanned ? { quedan_por_rearmar: auto.length - replanned, aviso: 'No entraron todos: rearmá el resto con generate_promotion_plan.' } : {}),
+        ...(waiting.length > 0 ? { por_confirmar: confirmOut(waiting, account) } : {}),
+        como_se_ve: 'get_promotions con una publicación del producto muestra los parámetros que le valen y de qué nivel sale cada uno.',
+      };
+    }),
+});
+
+export const PROMO_TOOLS = [getPromotions, getSettings, updateSettings, setModeTool, enrollTool, setTags, exclude, classify, generate, review, applyChanges, setSlot, measure, calendar, refreshCompetitors, setParams];

@@ -2,7 +2,8 @@
 
 import { useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
-import { CalendarDays, Grid3x3, History, RefreshCw, Tags, Wand2 } from 'lucide-react';
+import { CalendarDays, Grid3x3, History, RefreshCw, SlidersHorizontal, Tags, Wand2 } from 'lucide-react';
+import { BIG_DISCOUNT_PCT, type ParamKey, type ParamsPatch } from '@/domain/promo/params';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -19,12 +20,14 @@ import {
   applyAction,
   classifyProductAction,
   clearPlanAction,
+  confirmBigDiscountsAction,
   modeConflictsAction,
   generatePlansAction,
   previewApplyAction,
   putBackAction,
   refreshProductAction,
   repriceAction,
+  saveParamsAction,
   saveSlotAction,
   setModeAction,
   setTagsAction,
@@ -247,6 +250,47 @@ export function ProductPromoPanel({ accountSlug, timeZone, grid, log, compact = 
 
       {/* Las etiquetas son del modo Automático. Con la clave, al cambiarlas la tarjeta toma las nuevas. */}
       {manual ? null : <TagsCard key={JSON.stringify([grid.tags, grid.manual])} accountSlug={accountSlug} grid={grid} busy={busy} run={run} runWith={runWith} />}
+
+      {(() => {
+        // Los descuentos grandes de un producto sin tope: la app no los manda hasta que alguien los confirme.
+        const waiting = grid.columns.flatMap((c) => c.cells.filter((cell) => cell.confirm && cell.itemId).map((cell) => ({ cell, column: c })));
+        if (waiting.length === 0) return null;
+        const option = new Map(grid.measures.flatMap((m) => m.options.map((o) => [o.publicationId, o] as const)));
+        return (
+          <SectionCard
+            title="Descuentos grandes por confirmar"
+            icon={<Tags />}
+            count={waiting.length}
+            description={`El producto no tiene tope de descuento y estas ofertas bajan más de ${BIG_DISCOUNT_PCT} % el precio publicado. La app no las manda hasta que las confirmes. Para que no vuelva a pasar, ponele un tope en Parámetros de promoción.`}
+            action={
+              <Button access="promociones" size="sm" disabled={busy} onClick={() => run(() => confirmBigDiscountsAction(accountSlug, grid.productId, waiting.map((w) => w.cell.itemId!)), 'Confirmados: la app los manda en su fecha.')}>
+                Confirmar todos
+              </Button>
+            }
+          >
+            <ul className="divide-y text-sm">
+              {waiting.map(({ cell, column }) => {
+                const o = option.get(cell.publicationId);
+                const off = cell.price !== null && o?.listPrice ? Math.round((1 - cell.price / o.listPrice) * 1000) / 10 : null;
+                return (
+                  <li key={cell.itemId} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 px-4 py-2">
+                    <span className="w-28 shrink-0 font-mono text-xs">{o?.externalId ?? ''}</span>
+                    <span className="min-w-0 flex-1">
+                      {column.name}, {o?.planLabel}
+                    </span>
+                    <span>
+                      {o?.listPrice ? formatPrice(o.listPrice) : ''} a {cell.price !== null ? formatPrice(cell.price) : ''}
+                    </span>
+                    <span className="font-medium">{off !== null ? `${pct(off)} de descuento` : ''}</span>
+                  </li>
+                );
+              })}
+            </ul>
+          </SectionCard>
+        );
+      })()}
+
+      <ParamsCard key={JSON.stringify(grid.paramLevels)} accountSlug={accountSlug} grid={grid} busy={busy} run={run} compact={compact} />
 
       <SectionCard
         title="Almanaque"
@@ -648,6 +692,123 @@ function TagsCard({ accountSlug, grid, busy, run, runWith }: { accountSlug: stri
             <span className="block text-xs text-muted-foreground">Solo a mano. La medida que tiene poco stock no entra a ofertas nuevas. No sale de las que ya está.</span>
           </span>
         </label>
+      </div>
+    </SectionCard>
+  );
+}
+
+const LEVEL_TEXT = { producto: 'del producto', marca: 'de la marca', cuenta: 'de la cuenta' } as const;
+
+/**
+ * Los parámetros de promoción que valen para el producto y de dónde sale cada
+ * uno: lo suyo, lo de su marca o lo de la cuenta. Se cambian para el producto
+ * o para toda su marca, y se vuelve a heredar.
+ */
+function ParamsCard({
+  accountSlug,
+  grid,
+  busy,
+  run,
+  compact,
+}: {
+  accountSlug: string;
+  grid: ProductGrid;
+  busy: boolean;
+  run: (work: () => Promise<{ ok: true } | { ok: false; error: string }>, done: string) => void;
+  compact: boolean;
+}) {
+  const [level, setLevel] = useState<'producto' | 'marca'>('producto');
+  const stored = (level === 'producto' ? grid.paramLevels.product : grid.paramLevels.brand) ?? {};
+  const text = (v: number | undefined) => (v === undefined ? '' : String(v).replace('.', ','));
+  const [cap, setCap] = useState(text(stored.maxDiscountPct));
+  const [healthy, setHealthy] = useState(text(stored.healthyMarginPct));
+  const [floor, setFloor] = useState(text(stored.floorMarginPct));
+  const [full, setFull] = useState<'' | 'si' | 'no'>(stored.fullPrice === undefined ? '' : stored.fullPrice ? 'si' : 'no');
+  const pick = (to: 'producto' | 'marca') => {
+    const s = (to === 'producto' ? grid.paramLevels.product : grid.paramLevels.brand) ?? {};
+    setLevel(to);
+    setCap(text(s.maxDiscountPct));
+    setHealthy(text(s.healthyMarginPct));
+    setFloor(text(s.floorMarginPct));
+    setFull(s.fullPrice === undefined ? '' : s.fullPrice ? 'si' : 'no');
+  };
+  const p = grid.params;
+  const number = (raw: string): number | null | undefined => {
+    if (!raw.trim()) return null;
+    const n = Number(raw.trim().replace(',', '.'));
+    return Number.isFinite(n) ? n : undefined;
+  };
+  const save = () => {
+    const values = { maxDiscountPct: number(cap), healthyMarginPct: number(healthy), floorMarginPct: number(floor) };
+    if (Object.values(values).some((v) => v === undefined)) return run(async () => ({ ok: false, error: 'Revisá los números.' }), '');
+    const patch: ParamsPatch = { ...(values as { [K in Exclude<ParamKey, 'fullPrice'>]: number | null }), fullPrice: full === '' ? null : full === 'si' };
+    run(() => saveParamsAction(accountSlug, grid.productId, level, patch), level === 'marca' ? `Guardado para la marca ${grid.brand}.` : 'Guardado para el producto.');
+  };
+  const inherit = () => run(() => saveParamsAction(accountSlug, grid.productId, level, { maxDiscountPct: null, healthyMarginPct: null, floorMarginPct: null, fullPrice: null }), level === 'marca' ? 'La marca vuelve a heredar de la cuenta.' : 'El producto vuelve a heredar.');
+  const from = (l: 'producto' | 'marca' | 'cuenta' | null) => (l ? LEVEL_TEXT[l] : 'sin cargar');
+  const rows: { label: string; value: string; from: string }[] = [
+    { label: 'Tope de descuento sobre el precio publicado', value: p.maxDiscountPct.value === null ? `Sin tope. Más de ${BIG_DISCOUNT_PCT} % espera confirmación` : pct(p.maxDiscountPct.value), from: from(p.maxDiscountPct.from) },
+    { label: 'Rentabilidad saludable', value: pct(p.healthyMarginPct.value), from: from(p.healthyMarginPct.from) },
+    { label: 'Piso de rentabilidad', value: pct(p.floorMarginPct.value), from: from(p.floorMarginPct.from) },
+    { label: 'Precio lleno, sin descuento propio', value: p.fullPrice.value ? 'Sí' : 'No', from: from(p.fullPrice.from) },
+  ];
+  const hasOwn = Object.keys(stored).length > 0;
+  return (
+    <SectionCard
+      title="Parámetros de promoción"
+      icon={<SlidersHorizontal />}
+      collapsible
+      defaultOpen={!compact}
+      description="Valen para todas las medidas y formas de cobro del producto. Usa lo suyo si lo tiene; si no, lo de su marca; si no, lo de la cuenta."
+    >
+      <ul className="divide-y text-sm">
+        {rows.map((r) => (
+          <li key={r.label} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 px-4 py-2">
+            <span className="min-w-0 flex-1">{r.label}</span>
+            <span className="font-medium">{r.value}</span>
+            <span className="w-28 text-right text-xs text-muted-foreground">{r.from}</span>
+          </li>
+        ))}
+      </ul>
+      <div className="space-y-3 border-t px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="text-muted-foreground">Cambiar los</span>
+          <select className={SELECT} value={level} onChange={(e) => pick(e.target.value as 'producto' | 'marca')} aria-label="Nivel">
+            <option value="producto">de este producto</option>
+            {grid.brand ? <option value="marca">de toda la marca {grid.brand}</option> : null}
+          </select>
+          <span className="text-xs text-muted-foreground">Un casillero vacío hereda del nivel de arriba.</span>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <label className="space-y-1 text-xs text-muted-foreground">
+            Tope de descuento, %
+            <Input value={cap} onChange={(e) => setCap(e.target.value)} inputMode="decimal" placeholder="hereda" />
+          </label>
+          <label className="space-y-1 text-xs text-muted-foreground">
+            Rentabilidad saludable, %
+            <Input value={healthy} onChange={(e) => setHealthy(e.target.value)} inputMode="decimal" placeholder="hereda" />
+          </label>
+          <label className="space-y-1 text-xs text-muted-foreground">
+            Piso, %
+            <Input value={floor} onChange={(e) => setFloor(e.target.value)} inputMode="decimal" placeholder="hereda" />
+          </label>
+          <label className="space-y-1 text-xs text-muted-foreground">
+            Precio lleno
+            <select className={cn(SELECT, 'w-full')} value={full} onChange={(e) => setFull(e.target.value as '' | 'si' | 'no')}>
+              <option value="">hereda</option>
+              <option value="si">Sí, sin descuento propio</option>
+              <option value="no">No</option>
+            </select>
+          </label>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button access="promociones" size="sm" disabled={busy} onClick={save}>
+            Guardar
+          </Button>
+          <Button access="promociones" size="sm" variant="outline" disabled={busy || !hasOwn} onClick={inherit}>
+            Volver a heredar
+          </Button>
+        </div>
       </div>
     </SectionCard>
   );
