@@ -125,6 +125,13 @@ describe.skipIf(!url)('fotos y videos desde Claude', () => {
       ['canal:F2', ['STD']],
       ['canal:G1', ['0.50']],
     ]);
+    // La revisión en tanda: una fila por medida publicada, con sus publicaciones.
+    const audit = (await call('media_audit', { publicaciones: ['MLA1110001'] })).data;
+    expect(audit.medidas.map((m: { medida: string; publicaciones: string[]; fotos_del_protocolo: number; clip: string; accion: string }) => [m.medida, m.publicaciones, m.fotos_del_protocolo, m.clip, m.accion])).toEqual([
+      ['0.50', ['MLA1110002 (principal): Activa'], 0, 'sin video', 'nada'],
+      ['STD', ['MLA1110001 (principal): Activa'], 0, 'sin video', 'nada'],
+    ]);
+    expect((await call('media_audit', {})).text).toContain('Decí qué revisar');
   });
 
   it('muestra lo que hay para elegir, con claves que sirven para elegir', async () => {

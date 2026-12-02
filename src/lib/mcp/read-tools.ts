@@ -241,7 +241,7 @@ const searchCatalog = defineTool({
   section: ['publicaciones', 'pipeline'],
   title: 'Buscar en Publicaciones',
   description:
-    'Busca en la lista de Publicaciones de una cuenta, con los mismos filtros de la pantalla. Devuelve título, código, si es individual o combo, familia (familia_id y es_principal), producto (producto_id, nombre, número de pieza y si está optimizado), marca, medida, stock del producto (lo que alcanza para vender: con unidades por venta, stock / unidades), cantidad en el canal, puntaje, visitas y ventas de 90 días, si el título está bloqueado, el estado en el pipeline, y fotos_nuevas y video_nuevo: si las fotos corregidas en el paso Fotos están en el canal y si el producto tiene un clip subido o un video editado sin subir. Los filtros con varios valores aceptan cualquiera de ellos.',
+    'Busca en la lista de Publicaciones de una cuenta, con los mismos filtros de la pantalla. Devuelve título, código, si es individual o combo, familia (familia_id y es_principal), producto (producto_id, nombre, número de pieza y si está optimizado), marca, medida, stock del producto (lo que alcanza para vender: con unidades por venta, stock / unidades), cantidad en el canal, puntaje, visitas y ventas de 90 días, si el título está bloqueado, el estado en el pipeline, y fotos_nuevas y video_nuevo: si las fotos del protocolo corregidas en el paso Fotos están en el canal en sus medidas publicadas (en el canal, en parte, sin subir, no) y si el producto tiene un clip subido o un video editado sin subir. Los filtros con varios valores aceptan cualquiera de ellos.',
   input: z.object({
     cuenta: accountArg,
     texto: z.string().optional().describe('Busca en el título, el código del canal y los SKU.'),
@@ -315,7 +315,7 @@ const searchCatalog = defineTool({
       .describe('true = solo las que tienen el último título aprobado en el paso Título distinto del que está en el canal: sin subir o rechazado por el canal. titulo_sin_subir dice cuál y por qué.'),
     fotos_nuevas: z
       .preprocess(oneOrMany, z.array(asEnum(NEW_PHOTOS_OPTIONS.map((o) => o.value))).optional())
-      .describe('Fotos corregidas en el paso Fotos: en el canal = alguna está entre las fotos de la publicación en el canal; sin subir = el producto tiene fotos corregidas y ninguna está en el canal; no = el producto no tiene fotos corregidas.'),
+      .describe('Fotos nuevas del producto: las corregidas en el paso Fotos que salieron de un paso del protocolo (las sueltas no cuentan), mirando cada medida publicada. en el canal = todas las medidas publicadas que tienen fotos las tienen en el canal; en parte = unas medidas sí y otras no; sin subir = ninguna; no = no hay fotos del protocolo para ninguna medida publicada. El detalle por medida, con media_audit.'),
     video_nuevo: z
       .preprocess(oneOrMany, z.array(asEnum(NEW_VIDEO_OPTIONS.map((o) => o.value))).optional())
       .describe('Video del producto: clip en el canal = tiene un clip subido al canal; editado sin subir = tiene un video editado por el editor y ninguno subido como clip; no = ninguno.'),

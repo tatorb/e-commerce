@@ -37,6 +37,7 @@ describe('lista de herramientas', () => {
       'get_flex_config',
       'list_volume_campaigns',
       'get_publication_media',
+      'media_audit',
       'get_description_step',
       'get_create_step',
       'get_price_step',

@@ -1,17 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import { newPhotosOf, newVideoOf } from '@/domain/new-media';
+import { newVideoOf } from '@/domain/new-media';
+import { auditAction, newPhotosOfProduct } from '@/domain/media-audit';
 import { filterPublications, parsePublicationSearch, type Filterable } from '@/lib/queries/catalog-filters';
 
 describe('fotos nuevas y video nuevo', () => {
-  it('las fotos están en el canal si alguna de las de allá salió de una corregida', () => {
-    expect(newPhotosOf({ corrected: true, photoIds: ['a', 'b'], photoOrigins: { b: 'foto1' } })).toBe('en el canal');
+  it('las fotos nuevas del producto, mirando cada medida publicada', () => {
+    expect(newPhotosOfProduct([])).toBe('no');
+    // Fotos de una medida que no se publica no llegan acá: la publicada no tiene ninguna.
+    expect(newPhotosOfProduct([{ protocolPhotos: 0, inChannel: 0 }])).toBe('no');
+    expect(newPhotosOfProduct([{ protocolPhotos: 4, inChannel: 0 }])).toBe('sin subir');
+    expect(newPhotosOfProduct([{ protocolPhotos: 4, inChannel: 4 }, { protocolPhotos: 0, inChannel: 0 }])).toBe('en el canal');
+    expect(newPhotosOfProduct([{ protocolPhotos: 4, inChannel: 4 }, { protocolPhotos: 3, inChannel: 0 }])).toBe('en parte');
+    expect(newPhotosOfProduct([{ protocolPhotos: 4, inChannel: 2 }])).toBe('en parte');
   });
-  it('una corregida que ya no está entre las fotos del canal no cuenta', () => {
-    expect(newPhotosOf({ corrected: true, photoIds: ['a'], photoOrigins: { viejo: 'foto1' } })).toBe('sin subir');
-  });
-  it('sin fotos corregidas, no', () => {
-    expect(newPhotosOf({ corrected: false, photoIds: ['a'], photoOrigins: {} })).toBe('no');
-    expect(newPhotosOf({ corrected: false, photoIds: undefined, photoOrigins: undefined })).toBe('no');
+  it('la acción de cada medida', () => {
+    expect(auditAction({ protocolPhotos: 0, inChannel: 0, clip: 'sin video' }).action).toBe('nada');
+    expect(auditAction({ protocolPhotos: 4, inChannel: 1, clip: 'listo sin aprobar' })).toMatchObject({ action: 'subir fotos', why: 'Faltan 3 de las 4 del protocolo en el canal.' });
+    expect(auditAction({ protocolPhotos: 4, inChannel: 4, clip: 'listo sin aprobar' }).action).toBe('aprobar clip');
+    expect(auditAction({ protocolPhotos: 4, inChannel: 4, clip: 'en el canal' }).action).toBe('nada');
+    expect(auditAction({ protocolPhotos: 4, inChannel: 4, clip: 'aprobado sin subir' }).action).toBe('revisar');
+    expect(auditAction({ protocolPhotos: 4, inChannel: 0, clip: 'sin video', issue: 'Algo' })).toEqual({ action: 'revisar', why: 'Algo' });
   });
   it('el video: primero el clip subido, después el editado', () => {
     expect(newVideoOf({ uploaded: true, edited: true })).toBe('clip en el canal');

@@ -2,6 +2,8 @@ import { syncDriveTextImagesFor } from '@/lib/text-images/drive-files';
 import { z } from 'zod';
 import { loadFamilyMedia, saveFamilyMedia } from '@/lib/family-media';
 import { familyOf } from '@/lib/families';
+import { mediaAudit } from '@/lib/media-audit';
+import { CHANNEL_STATUS_LABEL } from '@/domain/channel-status';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { getChannelAdapter } from '@/channels';
 import { arrangedMedia, photoKey, photoVariants, withMarks, withVariants, type PhotoRef } from '@/domain/media';
@@ -18,6 +20,19 @@ import { appLink, McpToolError, accountArg, defineTool, publicationArg, resolveA
 // ordenar las fotos y sus medidas, elegir los clips, sumar al paso Fotos
 // las fotos del canal y decidir si una foto se usa tal cual. Lo que se elige
 // queda en el borrador hasta que se sube al canal.
+
+// Un valor suelto, o varios separados por coma, valen como lista: hay clientes que mandan texto donde va una lista.
+const oneOrMany = (v: unknown) => {
+  if (typeof v !== 'string') return v;
+  if (v.trim().startsWith('[')) {
+    try {
+      return JSON.parse(v);
+    } catch {
+      // No era una lista escrita: sigue como texto.
+    }
+  }
+  return v.split(',').map((x) => x.trim()).filter(Boolean);
+};
 
 async function target(ctx: McpContext, args: { cuenta?: string; publicacion: string }) {
   const account = await resolveAccount(ctx, args.cuenta);
@@ -444,4 +459,72 @@ export async function copyMedia(
   return out;
 }
 
-export const MEDIA_TOOLS = [getMediaTool, setMediaTool, addChannelPhotosTool, setAsIsTool, redoWithoutAiTool];
+const auditTool = defineTool({
+  name: 'media_audit',
+  section: ['pipeline', 'publicaciones'],
+  title: 'Revisar en tanda qué publicaciones tienen que cambiar fotos o clip',
+  description:
+    'Revisa en tanda la multimedia de unos productos: una fila por producto y medida publicada (las finalizadas no cuentan), con sus publicaciones (la principal y sus formas de cobro) y su estado en el canal; fotos_del_protocolo: cuántas fotos corregidas del paso Fotos le tocan a esa medida, solo las que salieron de un paso del protocolo de Registro de productos (las sueltas no cuentan), y de qué pasos; en_el_canal: cuántas de esas ya están en la galería de esa medida en el canal; imagen_con_texto y tabla_tecnica: si existen y si están en la galería del canal; clip: en el canal, listo sin aprobar (con la clave de la edición, para review_video_edit), aprobado sin subir o sin video; y accion: subir fotos, aprobar clip, nada o revisar, con el motivo. Hay que dar al menos un filtro: marca, tipo_de_producto o publicaciones. No cambia nada.',
+  input: z.object({
+    cuenta: accountArg,
+    marca: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Marca del producto, de la ficha. Sin importar mayúsculas.'),
+    tipo_de_producto: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Tipo de producto, entero o una parte, por ejemplo "Subconjunto".'),
+    publicaciones: z.preprocess(oneOrMany, z.array(z.string().min(1)).max(100).optional()).describe('Una publicación de cada producto: su id, su código en el canal o su link.'),
+    accion: z.preprocess(oneOrMany, z.array(z.enum(['subir fotos', 'aprobar clip', 'nada', 'revisar'])).optional()).describe('Solo las filas con esa acción.'),
+    desde: z.coerce.number().int().min(0).optional().describe('Cuántas filas saltear, para seguir.'),
+    limite: z.coerce.number().int().min(1).max(300).optional().describe('Cuántas filas traer. Sin decir, 150.'),
+  }),
+  readOnly: true,
+  async run(ctx, args) {
+    const account = await resolveAccount(ctx, args.cuenta);
+    const brands = (args.marca ?? []).map((b) => b.trim()).filter(Boolean);
+    const types = (args.tipo_de_producto ?? []).map((t) => t.trim()).filter(Boolean);
+    const codes = args.publicaciones ?? [];
+    if (brands.length === 0 && types.length === 0 && codes.length === 0) throw new McpToolError('Decí qué revisar: marca, tipo_de_producto o publicaciones.');
+    const fromCodes: string[] = [];
+    for (const code of codes) {
+      const id = await resolvePublication(ctx, account.id, code);
+      fromCodes.push((await ctx.db.publication.findUniqueOrThrow({ where: { id }, select: { productId: true } })).productId);
+    }
+    const products = await ctx.db.product.findMany({
+      where: {
+        accountId: account.id,
+        ...(codes.length > 0 ? { id: { in: fromCodes } } : {}),
+        ...(brands.length > 0 ? { OR: brands.map((b) => ({ brand: { equals: b, mode: 'insensitive' as const } })) } : {}),
+        ...(types.length > 0 ? { AND: [{ OR: types.map((t) => ({ productType: { contains: t, mode: 'insensitive' as const } })) }] } : {}),
+      },
+      select: { id: true },
+    });
+    const all = products.length > 0 ? await mediaAudit(ctx.db, { accountId: account.id, productIds: products.map((p) => p.id) }) : [];
+    const rows = all
+      .filter((r) => !args.accion?.length || args.accion.includes(r.action))
+      .sort((a, b) => (a.partNumber ?? a.product).localeCompare(b.partNumber ?? b.product, 'es', { numeric: true }) || (a.measure ?? '').localeCompare(b.measure ?? '', 'es', { numeric: true }));
+    const from = args.desde ?? 0;
+    const page = rows.slice(from, from + (args.limite ?? 150));
+    const count = (a: string) => rows.filter((r) => r.action === a).length;
+    const where = (x: { exists: boolean; inChannel: boolean }) => (!x.exists ? 'no hay' : x.inChannel ? 'en el canal' : 'sin subir');
+    return {
+      cuenta: account.slug,
+      filas: rows.length,
+      resumen: { subir_fotos: count('subir fotos'), aprobar_clip: count('aprobar clip'), revisar: count('revisar'), nada: count('nada') },
+      medidas: page.map((r) => ({
+        producto: r.product,
+        numero_de_pieza: r.partNumber,
+        medida: r.measure ?? 'todas',
+        publicaciones: r.publications.map((p) => `${p.externalId}${p.main ? ' (principal)' : ''}: ${CHANNEL_STATUS_LABEL[p.status]}`),
+        fotos_del_protocolo: r.protocolPhotos,
+        ...(r.steps.length > 0 ? { pasos: r.steps } : {}),
+        en_el_canal: r.inChannel,
+        imagen_con_texto: where(r.textImage),
+        tabla_tecnica: where(r.techTable),
+        clip: r.clip,
+        ...(r.clipEdit ? { edicion: r.clipEdit } : {}),
+        accion: r.action,
+        motivo: r.why,
+      })),
+      ...(rows.length > from + page.length ? { quedan: rows.length - from - page.length, seguir_desde: from + page.length } : {}),
+    };
+  },
+});
+
+export const MEDIA_TOOLS = [getMediaTool, setMediaTool, addChannelPhotosTool, setAsIsTool, redoWithoutAiTool, auditTool];

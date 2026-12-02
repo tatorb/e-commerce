@@ -13,8 +13,9 @@ import { FAMILY_LOCK_SELECT, OPTIONS_LOCK_SELECT, titleLockFromData } from '@/li
 import { measuresOf } from '@/lib/media';
 import { scorePublication, type RuleConfig, type ScoreResult } from '@/domain/standard';
 import { toScoreInput } from './score-input';
-import { newPhotosOf, newVideoOf } from '@/domain/new-media';
-import { LAST_PHOTO_STEP } from '@/domain/photo-steps';
+import { newVideoOf } from '@/domain/new-media';
+import { newPhotosOfProduct } from '@/domain/media-audit';
+import { mediaAudit } from '@/lib/media-audit';
 
 export { toScoreInput } from './score-input';
 
@@ -97,8 +98,6 @@ export async function listScoredPublications(
             variations: true,
             stockInChannel: true,
             flex: true,
-            photoIds: true,
-            photoOrigins: true,
           },
         },
         product: {
@@ -129,16 +128,8 @@ export async function listScoredPublications(
     packed.length > 0 ? (await db.publication.findMany({ where: { id: { in: packed } }, select: PLAN_SELECT })).map((r) => [r.id, productStockUnits(r)] as const) : [],
   );
   // Fotos nuevas y video nuevo: lo corregido en el paso Fotos y lo editado en Videos, por producto.
-  const [corrected, uploadedClips, editedVideos] = await Promise.all([
-    db.photoEdit.findMany({
-      where: {
-        product: { accountId },
-        archivedAt: null,
-        OR: [{ asIs: true }, { runs: { some: { step: LAST_PHOTO_STEP, status: 'APPROVED', jpgUrl: { not: null } } } }],
-      },
-      select: { productId: true },
-      distinct: ['productId'],
-    }),
+  const [audit, uploadedClips, editedVideos] = await Promise.all([
+    mediaAudit(db, { accountId }),
     db.publicationClip.findMany({ where: { uploadedAt: { not: null }, publication: { product: { accountId } } }, select: { publication: { select: { productId: true } } } }),
     db.productVideo.findMany({
       where: { product: { accountId }, goneAt: null, editedBy: { status: { in: ['REVIEW', 'APPROVED'] } } },
@@ -146,7 +137,9 @@ export async function listScoredPublications(
       distinct: ['productId'],
     }),
   ]);
-  const withCorrected = new Set(corrected.map((e) => e.productId));
+  // Las fotos nuevas, por producto: mirando cada medida publicada.
+  const byProduct = new Map<string, { protocolPhotos: number; inChannel: number }[]>();
+  for (const r of audit) byProduct.set(r.productId, [...(byProduct.get(r.productId) ?? []), r]);
   const withUploadedClip = new Set(uploadedClips.map((c) => c.publication.productId));
   const withEdited = new Set(editedVideos.map((v) => v.productId));
   return publications.map((p) => {
@@ -211,7 +204,7 @@ export async function listScoredPublications(
       // Si ofrece Envíos Flex. Null: el canal no lo dice.
       flex: copy?.flex ?? null,
       // Si lo corregido en Fotos y lo editado en Videos ya está en el canal.
-      newPhotos: newPhotosOf({ corrected: withCorrected.has(p.product.id), photoIds: copy?.photoIds, photoOrigins: copy?.photoOrigins }),
+      newPhotos: newPhotosOfProduct(byProduct.get(p.product.id) ?? []),
       newVideo: newVideoOf({ uploaded: withUploadedClip.has(p.product.id), edited: withEdited.has(p.product.id) }),
       // La cantidad: la del canal, la que falta subir y en cuántas medidas.
       quantity: {

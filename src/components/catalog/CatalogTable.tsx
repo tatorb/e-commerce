@@ -86,9 +86,15 @@ function NewMediaChips({ photos, video }: { photos?: NewPhotos; video?: NewVideo
         <Badge
           variant="outline"
           className={photos === 'en el canal' ? on : waiting}
-          title={photos === 'en el canal' ? 'Tiene en el canal fotos corregidas en el paso Fotos' : 'El producto tiene fotos corregidas en el paso Fotos y ninguna está en el canal'}
+          title={
+            photos === 'en el canal'
+              ? 'Las fotos del protocolo de sus medidas publicadas ya están en el canal'
+              : photos === 'en parte'
+                ? 'Unas medidas tienen sus fotos del protocolo en el canal y otras no'
+                : 'Tiene fotos del protocolo corregidas y ninguna está en el canal'
+          }
         >
-          {photos === 'en el canal' ? 'Fotos nuevas' : 'Fotos sin subir'}
+          {photos === 'en el canal' ? 'Fotos nuevas' : photos === 'en parte' ? 'Fotos en parte' : 'Fotos sin subir'}
         </Badge>
       ) : null}
       {video && video !== 'no' ? (

@@ -1,0 +1,162 @@
+import type { PrismaClient } from '@/generated/prisma/client';
+import type { ChannelStatus } from '@/generated/prisma/enums';
+import { auditAction, type AuditAction, type ClipState } from '@/domain/media-audit';
+import { LAST_PHOTO_STEP } from '@/domain/photo-steps';
+import { measuresOf, photoOriginsOf, soleMeasureOf } from '@/lib/media';
+
+// La revisión de multimedia en tanda (src/domain/media-audit.ts): arma, por
+// producto y medida publicada, lo que hay del protocolo, del clip y de las
+// imágenes con texto, y si ya está en la galería de esa medida en el canal.
+
+type Db = PrismaClient;
+
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+export type AuditRow = {
+  productId: string;
+  product: string;
+  partNumber: string | null;
+  // La medida: su clave y su nombre. Null: la publicación lleva todas las medidas, o el producto tiene una sola.
+  measureKey: string | null;
+  measure: string | null;
+  publications: { id: string; externalId: string | null; status: ChannelStatus; main: boolean }[];
+  protocolPhotos: number;
+  steps: string[];
+  inChannel: number;
+  textImage: { exists: boolean; inChannel: boolean };
+  techTable: { exists: boolean; inChannel: boolean };
+  clip: ClipState;
+  // La clave de la edición que espera aprobación.
+  clipEdit: string | null;
+  action: AuditAction;
+  why: string;
+};
+
+/** La revisión de multimedia de la cuenta, o de esos productos: una fila por producto y medida publicada. */
+export async function mediaAudit(db: Db, args: { accountId: string; productIds?: string[] }): Promise<AuditRow[]> {
+  const product = { accountId: args.accountId, ...(args.productIds ? { id: { in: args.productIds } } : {}) };
+  const [pubs, edits, texts, clips, videos] = await Promise.all([
+    db.publication.findMany({
+      where: { product, channelStatus: { notIn: ['CLOSED', 'DELETED'] }, externalId: { not: null } },
+      orderBy: { createdAt: 'asc' },
+      select: {
+        id: true,
+        externalId: true,
+        channelStatus: true,
+        variantKey: true,
+        mainOptionId: true,
+        productId: true,
+        product: { select: { name: true, partNumber: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } },
+        channelCopy: { select: { photoIds: true, photoOrigins: true, variations: true, details: true, missingSince: true } },
+      },
+    }),
+    // Las corregidas listas para usar que salieron de un paso del protocolo. Las sueltas no cuentan.
+    db.photoEdit.findMany({
+      where: {
+        product,
+        archivedAt: null,
+        shootStepId: { not: null },
+        OR: [{ asIs: true }, { runs: { some: { step: LAST_PHOTO_STEP, status: 'APPROVED', jpgUrl: { not: null } } } }],
+      },
+      select: { id: true, productId: true, variantKey: true, shootStep: { select: { title: true } } },
+    }),
+    db.publicationTextImage.findMany({
+      where: { publication: { product }, textImage: { pngRef: { not: null } } },
+      select: { publicationId: true, channelPhotoId: true, textImage: { select: { fromDrive: true, fileName: true } } },
+    }),
+    db.publicationClip.findMany({ where: { uploadedAt: { not: null }, publication: { product } }, select: { publicationId: true } }),
+    db.productVideo.findMany({
+      where: { product, goneAt: null, editedBy: { status: { in: ['REVIEW', 'APPROVED'] } } },
+      select: { productId: true, variantKey: true, editedBy: { select: { id: true, status: true, video: { select: { variantKey: true } } } } },
+    }),
+  ]);
+  const uploaded = new Set(clips.map((c) => c.publicationId));
+  const rows = new Map<string, AuditRow & { pubIds: Set<string>; photoIds: Set<string>; origins: Set<string>; known: string[] }>();
+  for (const p of pubs) {
+    const measures = measuresOf(p.product.variants);
+    const copy = p.channelCopy && !p.channelCopy.missingSince ? p.channelCopy : null;
+    // La medida que vende: la elegida, o la de su SKU si en el canal no tiene medidas. Null: lleva todas.
+    const sole = measures.length >= 2 ? soleMeasureOf(measures, copy, p.variantKey) : null;
+    const key = `${p.productId}|${sole?.key ?? ''}`;
+    let row = rows.get(key);
+    if (!row) {
+      row = {
+        productId: p.productId,
+        product: p.product.name,
+        partNumber: p.product.partNumber?.trim() || null,
+        measureKey: sole?.key ?? null,
+        measure: sole?.label ?? (measures.length === 1 ? measures[0].measure : null),
+        publications: [],
+        protocolPhotos: 0,
+        steps: [],
+        inChannel: 0,
+        textImage: { exists: false, inChannel: false },
+        techTable: { exists: false, inChannel: false },
+        clip: 'sin video',
+        clipEdit: null,
+        action: 'nada',
+        why: '',
+        pubIds: new Set(),
+        photoIds: new Set(),
+        origins: new Set(),
+        known: measures.map((m) => m.key),
+      };
+      rows.set(key, row);
+    }
+    row.publications.push({ id: p.id, externalId: p.externalId, status: p.channelStatus, main: p.mainOptionId === null });
+    row.pubIds.add(p.id);
+    const ids = strings(copy?.photoIds);
+    ids.forEach((id) => row.photoIds.add(id));
+    const origins = photoOriginsOf(copy?.photoOrigins);
+    for (const id of ids) if (origins[id]) row.origins.add(origins[id]);
+  }
+  for (const row of rows.values()) {
+    // Le tocan las fotos de su medida y las de todas. Si la publicación lleva todas las medidas, todas.
+    const mine = edits.filter((e) => e.productId === row.productId && (row.measureKey === null || e.variantKey === null || e.variantKey === row.measureKey));
+    row.protocolPhotos = mine.length;
+    row.steps = [...new Set(mine.flatMap((e) => (e.shootStep ? [e.shootStep.title] : [])))];
+    row.inChannel = mine.filter((e) => row.origins.has(e.id)).length;
+    for (const t of texts.filter((x) => row.pubIds.has(x.publicationId))) {
+      const slot = t.textImage.fromDrive && /tabla/i.test(t.textImage.fileName ?? '') ? row.techTable : t.textImage.fromDrive ? null : row.textImage;
+      if (!slot) continue;
+      slot.exists = true;
+      if (t.channelPhotoId && row.photoIds.has(t.channelPhotoId)) slot.inChannel = true;
+    }
+    // El clip: el subido a alguna publicación de la medida; si no, el editado para esta medida o para todas.
+    const edited = videos.filter((v) => {
+      const of = v.variantKey ?? v.editedBy?.video.variantKey ?? null;
+      return v.productId === row.productId && (row.measureKey === null || of === null || of === row.measureKey);
+    });
+    const waiting = edited.find((v) => v.editedBy?.status === 'REVIEW');
+    if ([...row.pubIds].some((id) => uploaded.has(id))) row.clip = 'en el canal';
+    else if (waiting) {
+      row.clip = 'listo sin aprobar';
+      row.clipEdit = waiting.editedBy!.id;
+    } else if (edited.length > 0) row.clip = 'aprobado sin subir';
+    // Fotos del protocolo con una medida que ya no está en la ficha: no se sabe de cuál son.
+    const lost = row.known.length >= 2 ? edits.filter((e) => e.productId === row.productId && e.variantKey !== null && !row.known.includes(e.variantKey)).length : 0;
+    const issue = lost > 0 ? `${lost === 1 ? 'Una foto del protocolo tiene' : `${lost} fotos del protocolo tienen`} una medida que ya no está en la ficha (check_photo_measures).` : null;
+    const a = auditAction({ protocolPhotos: row.protocolPhotos, inChannel: row.inChannel, clip: row.clip, issue });
+    row.action = a.action;
+    row.why = a.why;
+    // La principal primero.
+    row.publications.sort((x, y) => Number(y.main) - Number(x.main));
+  }
+  return [...rows.values()].map((r) => ({
+    productId: r.productId,
+    product: r.product,
+    partNumber: r.partNumber,
+    measureKey: r.measureKey,
+    measure: r.measure,
+    publications: r.publications,
+    protocolPhotos: r.protocolPhotos,
+    steps: r.steps,
+    inChannel: r.inChannel,
+    textImage: r.textImage,
+    techTable: r.techTable,
+    clip: r.clip,
+    clipEdit: r.clipEdit,
+    action: r.action,
+    why: r.why,
+  }));
+}
