@@ -1,3 +1,4 @@
+import { sharedTexts } from '@/lib/text-images/sharing';
 import type { PrismaClient } from '@/generated/prisma/client';
 import type { ChannelStatus } from '@/generated/prisma/enums';
 import { auditAction, type AuditAction, type ClipState } from '@/domain/media-audit';
@@ -119,6 +120,7 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
       row.originOf.set(id, origins[id]);
     }
   }
+  const shared = await sharedTexts(db, [...rows.values()].flatMap((r) => r.publications.filter((x) => x.main).map((x) => x.id)));
   for (const row of rows.values()) {
     // Le tocan las fotos de su medida y las de todas. Si la publicación lleva todas las medidas, todas.
     const mine = edits.filter((e) => e.productId === row.productId && (row.measureKey === null || e.variantKey === null || e.variantKey === row.measureKey));
@@ -131,9 +133,8 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
       slot.exists = true;
       if (t.channelPhotoId && row.photoIds.has(t.channelPhotoId)) slot.inChannel = true;
     }
-    const bySlot = new Map<number, Set<string>>();
-    for (const t of texts.filter((x) => row.pubIds.has(x.publicationId) && !x.textImage.fromDrive)) bySlot.set(t.textImage.slot, (bySlot.get(t.textImage.slot) ?? new Set()).add(t.textImage.id));
-    if ([...bySlot.values()].some((ids) => ids.size >= 2)) row.textImage.conflict = true;
+    // Dos distintas con el mismo número entre la principal y sus formas de cobro: falta elegir cuál queda.
+    if (row.publications.some((x) => (shared.get(x.id)?.conflicts.length ?? 0) > 0)) row.textImage.conflict = true;
     // Lo que quedaría de antes: lo que hay en el canal que no salió de una foto del protocolo ni es imagen con texto o tabla.
     const mineIds = new Set(mine.map((e) => e.id));
     const textCodes = new Set(texts.filter((x) => row.pubIds.has(x.publicationId)).flatMap((x) => (x.channelPhotoId ? [x.channelPhotoId] : [])));
