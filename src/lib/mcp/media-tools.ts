@@ -618,7 +618,7 @@ const auditTool = defineTool({
 });
 
 /** Compara las fotos del canal de todas las publicaciones de esos productos con sus corregidas, y lo cuenta. */
-export async function recognizeCorrected(db: PrismaClient, asked: string[], opts: { dryRun: boolean; budgetMs: number }) {
+export async function recognizeCorrected(db: PrismaClient, asked: string[], opts: { dryRun: boolean; budgetMs: number; detail?: boolean }) {
   const products = await db.publication.findMany({ where: { id: { in: asked } }, select: { productId: true } });
   const pubs = await db.publication.findMany({
     where: { productId: { in: products.map((p) => p.productId) }, externalId: { not: null } },
@@ -645,7 +645,13 @@ export async function recognizeCorrected(db: PrismaClient, asked: string[], opts
     publicaciones_comparadas: r.checked,
     fotos_reconocidas: r.found.length,
     como_se_compara: `diferencia es de 0 (iguales) a 255. Se reconoce con ${SAME_MAX} o menos y ${MARGIN} o más de ventaja sobre la segunda.`,
-    publicaciones: [...by.values()],
+    // Sin detalle, de las no reconocidas va solo cuántas y por qué.
+    publicaciones: [...by.values()].map((row) => {
+      if (opts.detail) return row;
+      const why = new Map<string, number>();
+      for (const x of row.no_reconocidas as { motivo: string }[]) why.set(x.motivo, (why.get(x.motivo) ?? 0) + 1);
+      return { publicacion: row.publicacion, reconocidas: row.reconocidas, no_reconocidas: Object.fromEntries(why) };
+    }),
     ...(r.pending ? { quedan_por_comparar: 'No llegó a comparar todas: llamá de nuevo.' } : {}),
   };
 }
@@ -660,12 +666,13 @@ const findCorrectedTool = defineTool({
     cuenta: accountArg,
     publicaciones: z.preprocess(oneOrMany, z.array(z.string().min(1)).min(1).max(20)).describe('Una publicación de cada producto: su id, su código en el canal o su link.'),
     solo_mostrar: z.preprocess((v) => (v === 'true' ? true : v === 'false' ? false : v), z.boolean().default(false)).describe('true: dice qué reconocería, sin guardar.'),
+    detalle: z.preprocess((v) => (v === 'true' ? true : v === 'false' ? false : v), z.boolean().default(false)).describe('true: también cada foto del canal que no reconoció, con su diferencia.'),
   }),
   readOnly: false,
   async run(ctx, args) {
     const account = await resolveAccount(ctx, args.cuenta);
     const asked = [...new Set(await Promise.all(args.publicaciones.map((code) => resolvePublication(ctx, account.id, code))))];
-    return recognizeCorrected(ctx.db, asked, { dryRun: args.solo_mostrar, budgetMs: 45_000 });
+    return recognizeCorrected(ctx.db, asked, { dryRun: args.solo_mostrar, budgetMs: 45_000, detail: args.detalle });
   },
 });
 
