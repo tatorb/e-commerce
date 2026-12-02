@@ -16,12 +16,13 @@ import { promotionsPass } from '@/lib/promo/run';
 // dejó cambios sin mandar. Va con la clave CRON_SECRET.
 
 export const dynamic = 'force-dynamic';
-export const maxDuration = 60;
+export const maxDuration = 300;
 
-// Bien por debajo del minuto que dura un pedido: una oferta que se está mandando cuando se acaba el tiempo termina igual.
-const BUDGET_MS = 40_000;
-// Cuántas vueltas seguidas como mucho: unos 45 minutos. Lo que quede lo sigue el pedido siguiente.
-const MAX_HOPS = 60;
+// Cuatro minutos de trabajo por pedido, bien por debajo de los cinco que dura: con muchos cambios pendientes
+// entran varias decenas por vuelta. Una oferta que se está mandando cuando se acaba el tiempo termina igual.
+const BUDGET_MS = 240_000;
+// Cuántas vueltas seguidas como mucho: alrededor de una hora. Lo que quede lo sigue el pedido siguiente.
+const MAX_HOPS = 15;
 
 const digest = (s: string) => createHash('sha256').update(s).digest();
 

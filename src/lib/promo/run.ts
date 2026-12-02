@@ -23,7 +23,8 @@ const HOUR = 3_600_000;
 // Las invitaciones se releen enteras cada tantas horas.
 const SWEEP_EVERY_MS = 6 * HOUR;
 // Una corrida que no cerró en este tiempo se da por cortada: ya no frena a las siguientes.
-const RUN_STALE_MS = 90_000;
+// Una corrida dura hasta unos 4 minutos y medio: pasado eso sin cerrar, se cortó.
+const RUN_STALE_MS = 330_000;
 // De cada corrida, la parte del tiempo que se reserva para leer invitaciones, armar almanaques y medir.
 const REST_SHARE = 0.25;
 // Cuánto de cada vuelta se usa, como mucho, en rearmar almanaques por un cambio de precio.

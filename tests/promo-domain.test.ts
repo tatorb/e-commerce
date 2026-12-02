@@ -80,7 +80,7 @@ describe('promociones: si una forma de cobro entra a una oferta', () => {
     expect(marginAt(eco({ listPrice: list }), d.price)).toBeCloseTo(d.marginPct, 1);
     // Buscando casi lo mismo que deja el precio publicado, va el 5 %.
     const small = decideOwnDiscount({ eco: eco({ listPrice: list }), targetMarginPct: 29, floorMarginPct: 10 });
-    expect(small).toMatchObject({ in: true, capped: false, discountPct: 5, note: expect.stringContaining('descuento más chico') });
+    expect(small).toMatchObject({ in: true, capped: false, discountPct: 5.01, note: expect.stringContaining('descuento más chico') });
     // Un precio publicado que ya deja el piso justo no aguanta ni el 5 %.
     const tight = priceForMargin(eco(), 11)!;
     expect(decideOwnDiscount({ eco: eco({ listPrice: tight }), targetMarginPct: 15, floorMarginPct: 10 })).toMatchObject({ in: false, reason: 'BELOW_FLOOR' });

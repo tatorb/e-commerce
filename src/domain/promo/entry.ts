@@ -133,6 +133,9 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
 
 /** Entre qué % acepta el canal un descuento propio. */
 export const OWN_DISCOUNT_RANGE = { min: 5, max: 79.99 };
+// El descuento propio más chico que manda la app: el canal pide más de 5 %, y con 5 % justo lo rechaza
+// ("must be more than 5 Percent").
+export const OWN_DISCOUNT_SMALLEST = 5.01;
 
 /**
  * El descuento propio de la capa base: el % sobre el precio publicado que
@@ -149,8 +152,8 @@ export function decideOwnDiscount(args: { eco: OptionEconomics; targetMarginPct:
   // El descuento más grande que no baja de ese precio: el redondeo queda a favor de la tienda.
   let pct = pctUpToPrice(list, wanted) ?? 0;
   // El precio publicado ya deja menos que lo buscado, o casi: va el descuento más chico que acepta el canal.
-  const smallest = pct < OWN_DISCOUNT_RANGE.min;
-  if (smallest) pct = OWN_DISCOUNT_RANGE.min;
+  const smallest = pct < OWN_DISCOUNT_SMALLEST;
+  if (smallest) pct = OWN_DISCOUNT_SMALLEST;
   if (pct > OWN_DISCOUNT_RANGE.max) pct = OWN_DISCOUNT_RANGE.max;
   const price = dealPrice(list, pct);
   const margin = marginAt(eco, price, null, list)!;
