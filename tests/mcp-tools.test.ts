@@ -28,6 +28,7 @@ describe('lista de herramientas', () => {
     expect(read.map((t) => t.name)).toEqual([
       'list_accounts',
       'search_catalog',
+      'brand_optimization_summary',
       'get_pipeline_board',
       'get_publication',
       'get_title_workspace',

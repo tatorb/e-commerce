@@ -38,6 +38,7 @@ import { listBoard, listPipelineMovements } from '@/lib/queries/pipeline';
 import { listScoredPublications, type ScoredPublication } from '@/lib/queries/scoring';
 import { matchTypes, optionKey } from '@/domain/product-options';
 import { PLAN_SELECT, productStockOf, productStockUnits } from '@/lib/stock-plan';
+import { PRODUCT_ORIGINS, productOrigins } from '@/lib/product-origin';
 import { KIND_OPTIONS, parseKinds } from '@/lib/queries/catalog-filters';
 import { NEW_PHOTOS_OPTIONS, NEW_VIDEO_OPTIONS } from '@/domain/new-media';
 import { fileHref } from '@/lib/file-rules';
@@ -241,7 +242,7 @@ const searchCatalog = defineTool({
   section: ['publicaciones', 'pipeline'],
   title: 'Buscar en Publicaciones',
   description:
-    'Busca en la lista de Publicaciones de una cuenta, con los mismos filtros de la pantalla. Devuelve título, código, si es individual o combo, familia (familia_id y es_principal), producto (producto_id, nombre, número de pieza y si está optimizado), marca, medida, stock del producto (lo que alcanza para vender: con unidades por venta, stock / unidades), cantidad en el canal, puntaje, visitas y ventas de 90 días, si el título está bloqueado, el estado en el pipeline, y fotos_nuevas y video_nuevo: si las fotos del protocolo corregidas en el paso Fotos están en el canal en sus medidas publicadas (en el canal, en parte, sin subir, no) y si el producto tiene un clip subido o un video editado sin subir. Los filtros con varios valores aceptan cualquiera de ellos.',
+    'Busca en la lista de Publicaciones de una cuenta, con los mismos filtros de la pantalla. Devuelve título, código, si es individual o combo, familia (familia_id y es_principal), producto (producto_id, nombre, número de pieza, si está optimizado y origen_del_producto: importado del canal si alguna de sus publicaciones ya estaba en el canal cuando se trajo a la app, creado en la app si todas las que tiene en el canal las creó la app), marca, medida, stock del producto (lo que alcanza para vender: con unidades por venta, stock / unidades), cantidad en el canal, puntaje, visitas y ventas de 90 días, si el título está bloqueado, el estado en el pipeline, y fotos_nuevas y video_nuevo: si las fotos del protocolo corregidas en el paso Fotos están en el canal en sus medidas publicadas (en el canal, en parte, sin subir, no) y si el producto tiene un clip subido o un video editado sin subir. Los filtros con varios valores aceptan cualquiera de ellos.',
   input: z.object({
     cuenta: accountArg,
     texto: z.string().optional().describe('Busca en el título, el código del canal y los SKU.'),
@@ -309,6 +310,9 @@ const searchCatalog = defineTool({
       .boolean()
       .optional()
       .describe('true = solo las de productos con alguna publicación Corregida o en el paso Publicación; false = solo las de productos sin ninguna.'),
+    origen_del_producto: z
+      .preprocess(oneOrMany, z.array(asEnum(PRODUCT_ORIGINS)).optional())
+      .describe('De dónde salió el producto. importado del canal = alguna de sus publicaciones ya estaba en el canal cuando se trajo a la app; creado en la app = todas las que tiene en el canal las creó la app (en el Registro, "Publicación · Se creó en el canal"), o todavía no tiene ninguna en el canal.'),
     titulo_sin_subir: z
       .boolean()
       .optional()
@@ -323,7 +327,7 @@ const searchCatalog = defineTool({
       .boolean()
       .optional()
       .describe('Suma la lista de tipos de producto con cuántas publicaciones tiene cada uno, con los filtros de la búsqueda. Agrupando por familia, cuenta familias; por producto, productos.'),
-    incluir_marcas: z.boolean().optional().describe('Suma la lista de marcas con cuántas familias tiene cada una, con los filtros de la búsqueda.'),
+    incluir_marcas: z.boolean().optional().describe('Suma la lista de marcas con cuántas familias tiene cada una, con los filtros de la búsqueda. Las que no tienen marca en la ficha van como "Sin marca": el filtro marca no las trae.'),
   }),
   readOnly: true,
   async run(ctx, args) {
@@ -355,11 +359,14 @@ const searchCatalog = defineTool({
     // Un producto optimizado: alguna de sus publicaciones está Corregida o en el paso Publicación.
     const optimized = new Set(all.filter((p) => p.pipelineStatus === 'CORRECTED' || (p.pipelineStatus === 'IN_PIPELINE' && p.pipelineStep === 'PUBLISH')).map((p) => p.productId));
     const notPushed = args.titulo_sin_subir === undefined ? null : await titlesNotPushed(ctx.db, { accountId: account.id });
+    const origins = await productOrigins(ctx.db, account.id);
+    const originOf = (p: ScoredPublication) => origins.get(p.productId) ?? 'creado en la app';
     const filtered = filterPublications(all, filters).filter(
       (p) =>
         (steps.size === 0 || (p.pipelineStatus === 'IN_PIPELINE' && p.pipelineStep !== null && steps.has(p.pipelineStep))) &&
         (brands.size === 0 || (p.brand !== null && brands.has(optionKey(p.brand)))) &&
         (args.producto_optimizado === undefined || optimized.has(p.productId) === args.producto_optimizado) &&
+        (!args.origen_del_producto?.length || args.origen_del_producto.includes(originOf(p))) &&
         (!args.fotos_nuevas?.length || args.fotos_nuevas.includes(p.newPhotos)) &&
         (!args.video_nuevo?.length || args.video_nuevo.includes(p.newVideo)) &&
         (notPushed === null || notPushed.has(p.id) === args.titulo_sin_subir),
@@ -423,6 +430,7 @@ const searchCatalog = defineTool({
         producto_nombre: p.productName,
         producto_numero_de_pieza: p.partNumber,
         producto_optimizado: optimized.has(p.productId),
+        origen_del_producto: originOf(p),
         fotos_nuevas: p.newPhotos,
         video_nuevo: p.newVideo,
         stock_del_producto: stockOf.get(p.id)?.sets ?? null,
@@ -461,6 +469,75 @@ function countBy<T>(rows: T[], key: (row: T) => string | null): [string, number]
   }
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'));
 }
+
+// ───────────────────────────── Optimización por marca ─────────────────────────────
+
+const LIVE_IN_CHANNEL: (typeof CHANNEL_STATUSES)[number][] = ['ACTIVE', 'PAUSED', 'UNDER_REVIEW', 'INACTIVE'];
+const NO_BRAND = 'Sin marca';
+
+const brandOptimizationSummary = defineTool({
+  name: 'brand_optimization_summary',
+  section: ['publicaciones', 'pipeline'],
+  title: 'Ver la optimización por marca',
+  description:
+    'El avance de la optimización de una cuenta, marca por marca, contando productos (no publicaciones ni medidas: un producto con publicaciones en el canal y también Sin publicar cuenta una vez). universo "publicados": los productos con alguna publicación Activa, Pausada, En revisión o Inactiva. universo "con stock": los productos con stock en alguna de sus medidas, estén publicados o tengan solo publicaciones Sin publicar. Por cada marca: total de productos, optimizados importados del canal, optimizados creados en la app, sin optimizar y cuántos están solo Sin publicar. Optimizado = alguna de sus publicaciones está Corregida o en el paso Publicación, igual que producto_optimizado de search_catalog. El origen es origen_del_producto de search_catalog. Los productos sin marca en la ficha o con "Sin marca" escrito como marca van en la fila "Sin marca", con su lista para corregirlos (update_product_info), así la suma por marca coincide con el total. Las marcas escritas distinto solo en mayúsculas, acentos o espacios cuentan como una.',
+  input: z.object({
+    cuenta: accountArg,
+    universo: z.enum(['publicados', 'con stock']).describe('publicados = productos con alguna publicación Activa, Pausada, En revisión o Inactiva. con stock = productos con stock, publicados o solo Sin publicar.'),
+  }),
+  readOnly: true,
+  async run(ctx, args) {
+    const account = await resolveAccount(ctx, args.cuenta);
+    const [all, origins] = await Promise.all([listScoredPublications(account.id, {}, ctx.db), productOrigins(ctx.db, account.id)]);
+    const optimized = new Set(all.filter((p) => p.pipelineStatus === 'CORRECTED' || (p.pipelineStatus === 'IN_PIPELINE' && p.pipelineStep === 'PUBLISH')).map((p) => p.productId));
+    // Las publicaciones que cuentan: las que están en el canal y las Sin publicar. Las finalizadas y las eliminadas no.
+    const live = all.filter((p) => LIVE_IN_CHANNEL.includes(p.channelStatus) || p.channelStatus === 'UNPUBLISHED');
+    const published = new Set(live.filter((p) => p.channelStatus !== 'UNPUBLISHED').map((p) => p.productId));
+    let inUniverse: Set<string>;
+    if (args.universo === 'publicados') inUniverse = published;
+    else {
+      // Con stock: alguna de sus publicaciones vende una medida con más de 0, como el filtro stock "con" de search_catalog.
+      const rows = await ctx.db.publication.findMany({ where: { id: { in: live.map((p) => p.id) } }, select: PLAN_SELECT });
+      const withStock = new Set(rows.filter((r) => (productStockOf(r) ?? 0) > 0).map((r) => r.id));
+      inUniverse = new Set(live.filter((p) => withStock.has(p.id)).map((p) => p.productId));
+    }
+    type Row = { marca: string; total: number; optimizados_importados_del_canal: number; optimizados_creados_en_la_app: number; sin_optimizar: number; solo_sin_publicar: number };
+    const rows = new Map<string, Row>();
+    const unbranded: { producto_id: string; producto_nombre: string | null; producto_numero_de_pieza: string | null; marca_en_la_ficha: string | null; publicacion: string; link_app: string }[] = [];
+    const seen = new Set<string>();
+    for (const p of live) {
+      if (!inUniverse.has(p.productId) || seen.has(p.productId)) continue;
+      seen.add(p.productId);
+      // Sin marca en la ficha, o con "Sin marca" escrito como marca: van juntos en la misma fila.
+      const written = p.brand?.trim() || null;
+      const brand = written && optionKey(written) !== optionKey(NO_BRAND) ? written : null;
+      const key = brand ? optionKey(brand) : '';
+      const row = rows.get(key) ?? { marca: brand ?? NO_BRAND, total: 0, optimizados_importados_del_canal: 0, optimizados_creados_en_la_app: 0, sin_optimizar: 0, solo_sin_publicar: 0 };
+      rows.set(key, row);
+      row.total++;
+      if (!optimized.has(p.productId)) row.sin_optimizar++;
+      else if ((origins.get(p.productId) ?? 'creado en la app') === 'importado del canal') row.optimizados_importados_del_canal++;
+      else row.optimizados_creados_en_la_app++;
+      if (!published.has(p.productId)) row.solo_sin_publicar++;
+      if (!brand) unbranded.push({ producto_id: p.productId, producto_nombre: p.productName, producto_numero_de_pieza: p.partNumber, marca_en_la_ficha: written, publicacion: p.externalId ?? p.id, link_app: appLink(ctx, account, p.id) });
+    }
+    const list = [...rows.entries()].sort((a, b) => (a[0] === '' ? 1 : b[0] === '' ? -1 : b[1].total - a[1].total || a[1].marca.localeCompare(b[1].marca, 'es'))).map(([, r]) => r);
+    const total = (pick: (r: Row) => number) => list.reduce((s, r) => s + pick(r), 0);
+    return {
+      cuenta: account.slug,
+      universo: args.universo,
+      total: {
+        productos: total((r) => r.total),
+        optimizados_importados_del_canal: total((r) => r.optimizados_importados_del_canal),
+        optimizados_creados_en_la_app: total((r) => r.optimizados_creados_en_la_app),
+        sin_optimizar: total((r) => r.sin_optimizar),
+        solo_sin_publicar: total((r) => r.solo_sin_publicar),
+      },
+      marcas: list,
+      ...(unbranded.length > 0 ? { productos_sin_marca: unbranded.slice(0, 100), ...(unbranded.length > 100 ? { productos_sin_marca_que_no_entraron: unbranded.length - 100 } : {}) } : {}),
+    };
+  },
+});
 
 // ───────────────────────────── Tablero ─────────────────────────────
 
@@ -1081,4 +1158,4 @@ const checkTitleTool = defineTool({
   },
 });
 
-export const READ_TOOLS = [listAccounts, searchCatalog, getPipelineBoard, getPublication, getTitleWorkspace, checkTitleTool];
+export const READ_TOOLS = [listAccounts, searchCatalog, brandOptimizationSummary, getPipelineBoard, getPublication, getTitleWorkspace, checkTitleTool];
