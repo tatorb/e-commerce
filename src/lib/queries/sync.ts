@@ -2,12 +2,12 @@ import type { PrismaClient } from '@/generated/prisma/client';
 import { campaignText } from '@/lib/channel-campaigns';
 import { prisma } from '@/lib/db';
 import { photoVariants } from '@/domain/media';
-import { channelFaceValues, faceSummary, faceValues, fingerprintsOf, priceFaceText, type FaceField, type FaceValues } from '@/domain/channel-sync';
+import { attributeDiff, channelFaceValues, faceSummary, faceValues, fingerprintsOf, priceFaceText, type FaceField, type FaceValues } from '@/domain/channel-sync';
 import { quantityText, type QuantityLine } from '@/domain/quantities';
 import { warrantyLabel, type Warranty } from '@/domain/warranty';
 import { choiceExclusion } from '@/domain/sync-choices';
 import { choiceExclusionSelect } from '@/lib/sync-choices';
-import type { NameValue } from '@/domain/name-value';
+import { parseNameValueList, type NameValue } from '@/domain/name-value';
 import { getChannelListings } from '@/channels/listings';
 import { getChannelPublisher } from '@/channels/publish';
 import { getChannelAdapter } from '@/channels';
@@ -90,7 +90,8 @@ export async function loadSyncOverview(accountId: string, db: PrismaClient = pri
         ...choiceExclusionSelect,
         store: { select: { name: true, channel: { select: { name: true } } } },
         // Solo las huellas: lo leído entero se trae después, de las que hay que elegir.
-        channelCopy: { select: { price: true, installments: true, discount: true, fingerprints: true, agreed: true, missingSince: true } },
+        familyId: true,
+        channelCopy: { select: { price: true, installments: true, discount: true, fingerprints: true, agreed: true, missingSince: true, attributes: true } },
       },
       orderBy: { externalId: 'asc' },
     }),
@@ -106,6 +107,9 @@ export async function loadSyncOverview(accountId: string, db: PrismaClient = pri
   const missing: MissingRow[] = [];
   let drafts = 0;
   let upToDate = 0;
+  // Los datos de catálogo cargados en la app que son distintos de los del canal: cuántas publicaciones, y en qué está
+  // cada una. Sin estado no tiene que haber ninguna: es una diferencia real que no figura ni por subir ni para elegir.
+  const catalog = { total: 0, draft: 0, choose: 0, stateless: [] as { id: string; externalId: string | null; title: string | null; familyId: string | null; fields: string[] }[] };
   for (const p of publications) {
     const copy = p.channelCopy!;
     if (copy.missingSince) {
@@ -113,6 +117,13 @@ export async function loadSyncOverview(accountId: string, db: PrismaClient = pri
       continue;
     }
     const summary = faceSummary(fingerprintsOf(faceValues(p)), copy);
+    const differs = attributeDiff(parseNameValueList(p.attributes), parseNameValueList(copy.attributes));
+    if (differs.changed.length + differs.added.length > 0 && p.channelStatus !== 'CLOSED' && p.channelStatus !== 'DELETED') {
+      catalog.total++;
+      if (summary.draft.includes('attributes')) catalog.draft++;
+      else if (summary.choose.includes('attributes')) catalog.choose++;
+      else catalog.stateless.push({ id: p.id, externalId: p.externalId, title: p.title, familyId: p.familyId, fields: [...differs.changed.map((c) => c.name), ...differs.added.map((a) => a.name)] });
+    }
     if (summary.draft.length > 0) drafts++;
     if (summary.draft.length === 0 && summary.choose.length === 0) upToDate++;
     // Las del pipeline (con sus opciones de venta y su familia) y las finalizadas no van para elegir.
@@ -165,6 +176,7 @@ export async function loadSyncOverview(accountId: string, db: PrismaClient = pri
     missing,
     drafts,
     upToDate,
+    catalog,
     copies: publications.length,
     changes,
   };

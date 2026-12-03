@@ -60,6 +60,24 @@ const statusTool = defineTool({
       al_dia: o.upToDate,
       con_borrador_sin_subir: o.drafts,
       para_elegir: o.toChoose.length,
+      // Las publicaciones con algún dato de catálogo cargado en la app distinto del leído del canal, sin contar los
+      // datos internos del canal ni las unidades. sin_estado tiene que ser 0: si no, es una diferencia que no figura
+      // ni por subir ni para elegir, y va la lista por familia.
+      datos_de_catalogo_distintos_del_canal: {
+        publicaciones: o.catalog.total,
+        por_subir: o.catalog.draft,
+        para_elegir: o.catalog.choose,
+        sin_estado: o.catalog.stateless.length,
+        ...(o.catalog.stateless.length > 0
+          ? {
+              sin_estado_por_familia: [...Map.groupBy(o.catalog.stateless, (x) => x.familyId ?? x.id).values()].map((list) => ({
+                familia: titleOrUntitled(list[0].title),
+                publicaciones: list.map((x) => x.externalId ?? x.id),
+                campos: [...new Set(list.flatMap((x) => x.fields))],
+              })),
+            }
+          : {}),
+      },
       ya_no_estan_en_el_canal: o.missing.slice(0, 50).map((m) => ({
         titulo: titleOrUntitled(m.title),
         codigo: m.externalId,
