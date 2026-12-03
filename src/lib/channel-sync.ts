@@ -19,6 +19,7 @@ import {
   familyTitleAgreement,
   fingerprint,
   isOldAttributesPrint,
+  oldAgreementSide,
   parseFingerprints,
   parseRejections,
   planFaces,
@@ -266,6 +267,12 @@ async function applyListing(
   if (p.channelCopy && isOldAttributesPrint(lastAgreed.attributes)) {
     const moved = upgradeAttributePrints({ app: app.attributes, channel: parseNameValueList(p.channelCopy.attributes), prints: {}, agreed: lastAgreed });
     if (moved) lastAgreed.attributes = moved.agreed;
+  }
+  // Lo que quedó para elegir solo porque un lado tenía datos internos del canal que el otro no: lo acordado era de
+  // un lado, así que el cambio es del otro. Queda para subir o para traer, no para elegir.
+  if (lastAgreed.attributes && appPrints.attributes !== channelPrints.attributes && lastAgreed.attributes !== appPrints.attributes && lastAgreed.attributes !== channelPrints.attributes) {
+    const side = oldAgreementSide(lastAgreed.attributes, app.attributes, channel.attributes) ?? (p.channelCopy ? oldAgreementSide(lastAgreed.attributes, app.attributes, parseNameValueList(p.channelCopy.attributes)) : undefined);
+    if (side !== undefined) lastAgreed.attributes = side === fingerprint('attributes', app.attributes) ? appPrints.attributes : channelPrints.attributes;
   }
   // Traída del canal: lo de la app salió del canal, así que lo que cambió antes
   // de la primera lectura es un cambio de la app, para subir, y no algo para elegir.

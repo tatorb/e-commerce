@@ -222,6 +222,26 @@ function oldAttributesPrint(value: NameValue[]): string {
   return text === '' ? EMPTY : hash(text);
 }
 
+/**
+ * De qué lado era una huella de la comparación vieja: la del canal o la de la app, también contando o sin contar los
+ * datos internos del canal que un lado tiene y el otro no (el canal los dejó de mandar y la app los guardaba, o al
+ * revés). Devuelve la huella nueva de ese lado, o undefined si no era de ninguno.
+ */
+export function oldAgreementSide(old: string, app: NameValue[], channel: NameValue[]): string | undefined {
+  const bare = old.startsWith(ATTRIBUTES_MARK) ? old.slice(ATTRIBUTES_MARK.length) : old;
+  const internal = (list: NameValue[]) => list.filter((a) => isInternalAttribute(a.name));
+  const without = (list: NameValue[]) => list.filter((a) => !isInternalAttribute(a.name));
+  const sides: [NameValue[], NameValue[]][] = [
+    [channel, app],
+    [app, channel],
+  ];
+  for (const [mine, other] of sides) {
+    const versions = [mine, without(mine), [...without(mine), ...internal(other)], [...mine, ...internal(other).filter((a) => !mine.some((m) => attributeKey(m.name) === attributeKey(a.name)))]];
+    if (versions.some((v) => oldAttributesPrint(v) === bare)) return fingerprint('attributes', mine);
+  }
+  return undefined;
+}
+
 /** Si una huella guardada de los datos de catálogo es de la comparación vieja. */
 export const isOldAttributesPrint = (print: string | undefined): boolean => print !== undefined && print !== EMPTY && !print.startsWith(ATTRIBUTES_MARK);
 
@@ -241,9 +261,7 @@ export function upgradeAttributePrints(args: {
   if (!isOldAttributesPrint(prints.attributes) && !isOldAttributesPrint(agreed.attributes) && !isOldAttributesPrint(args.rejected)) return null;
   const move = (old: string | undefined): string | undefined => {
     if (!isOldAttributesPrint(old)) return old;
-    if (old === oldAttributesPrint(args.channel)) return fingerprint('attributes', args.channel);
-    if (old === oldAttributesPrint(args.app)) return fingerprint('attributes', args.app);
-    return `${ATTRIBUTES_MARK}${old}`;
+    return oldAgreementSide(old!, args.app, args.channel) ?? `${ATTRIBUTES_MARK}${old}`;
   };
   return { print: fingerprint('attributes', args.channel), agreed: move(agreed.attributes), rejected: move(args.rejected) };
 }

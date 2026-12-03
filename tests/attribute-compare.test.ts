@@ -99,6 +99,22 @@ describe('datos de catálogo: cómo se comparan', () => {
     expect(pistons.agreed).toBe(fingerprint('attributes', app));
   });
 
+  it('lo acordado que era el canal con datos internos que después dejó de mandar: el cambio es de la app, queda para subir', () => {
+    // Lo acordado: lo que tenía el canal cuando todavía mandaba su empaque. Después la app cambió un dato.
+    const then: NameValue[] = [
+      { name: 'Incluye rulemán de empuje', value: 'No' },
+      { name: 'Altura del paquete', value: '10 cm' },
+      { name: 'syi pymes id', value: '0000-inventado' },
+    ];
+    const mine: NameValue[] = [{ name: 'Incluye rulemán de empuje', value: 'Sí' }, then[1], then[2]];
+    const theirs: NameValue[] = [then[0], then[2]];
+    const moved = upgradeAttributePrints({ app: mine, channel: theirs, prints: { attributes: oldPrint(theirs) }, agreed: { attributes: oldPrint(then) } })!;
+    expect(moved.agreed).toBe(fingerprint('attributes', theirs));
+    const p = { title: 'T', description: null, attributes: mine, quantities: null, warranty: null, price: null, installments: null, discount: null };
+    const prints = fingerprintsOf(faceValues(p));
+    expect(faceSummary(prints, { fingerprints: { title: prints.title, attributes: moved.print }, agreed: { title: prints.title, attributes: moved.agreed }, price: null, installments: null, discount: null }).draft).toEqual(['attributes']);
+  });
+
   it('mientras lo guardado es de la comparación vieja, los datos de catálogo no figuran ni para subir ni para elegir', () => {
     const p = { title: 'T', description: null, attributes: app, quantities: null, warranty: null, price: null, installments: null, discount: null };
     const prints = fingerprintsOf(faceValues(p));
