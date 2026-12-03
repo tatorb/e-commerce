@@ -131,6 +131,8 @@ describe('el stock por medida y de los combos', () => {
 });
 
 const url = process.env.TEST_DATABASE_URL;
+// Estas pruebas cubren las tareas de reponer, que en la app vienen apagadas: acá se prenden.
+process.env.STOCK_ALARM_TASKS = 'on';
 
 // status: el estado en el canal. reactivates: el canal la reactiva solo al recibir stock.
 type Item = {
@@ -512,6 +514,27 @@ describe.skipIf(!url)('el stock en la base', () => {
     expect(await stockOf(ids.bulon)).toEqual({ '-': 0 });
     expect((await alarm()).outSince).toEqual(expect.any(Date));
     expect((await task())!.title).toBe('Reponer: Bulón de tapa, sin stock');
+  });
+
+  it('con las tareas de reponer apagadas: la alarma queda, no se crea tarea, y la que estaba abierta se suspende', async () => {
+    await withShowMore();
+    // Con las tareas prendidas, quedarse sin stock abre una.
+    await sell('4101', 5);
+    expect((await task())!.status).toBe('PENDING');
+    process.env.STOCK_ALARM_TASKS = '';
+    try {
+      // Otra venta sin tenerla: no crea ninguna, y la abierta se suspende.
+      await sell('4102', 1);
+      expect(await db.task.count({ where: { autoKey: { startsWith: 'stock:' } } })).toBe(1);
+      expect((await task())!.status).toBe('SUSPENDED');
+      expect((await alarm()).outSince).toEqual(expect.any(Date));
+      // La pasada de cada hora suspende las que quedaron y no avisa al día.
+      await db.task.updateMany({ where: { autoKey: { startsWith: 'stock:' } }, data: { status: 'IN_PROGRESS' } });
+      expect(await stockAlarmPass(db, { budgetMs: 10_000, now: new Date(Date.now() + 25 * 3600_000) })).toEqual({ reminded: 0, pending: false });
+      expect((await task())!.status).toBe('SUSPENDED');
+    } finally {
+      process.env.STOCK_ALARM_TASKS = 'on';
+    }
   });
 
   it('mostrar más de 5: una venta en Mercado Libre que deja el stock en 0 sigue mostrando 6, con alarma y tarea, y nunca se pausa', async () => {

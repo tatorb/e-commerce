@@ -6,7 +6,7 @@ import { PageBody } from '@/components/dashboard/PageBody';
 import { Card } from '@/components/ui/card';
 import { TabLinks } from '@/components/ui/tab-links';
 import { can } from '@/domain/access';
-import { owed, owedText, SHOWN_WHEN_SHORT } from '@/domain/stock-cushion';
+import { owed, owedText, restockTasksOn, SHOWN_WHEN_SHORT } from '@/domain/stock-cushion';
 import { accountForTitle, requireAccount } from '@/lib/auth/account';
 import { prisma } from '@/lib/db';
 import { formatDateTime, formatDuration, plural } from '@/lib/format';
@@ -56,8 +56,7 @@ export default async function StockAlarmsPage({ params, searchParams }: { params
           <p className="max-w-3xl text-sm text-muted-foreground">
             Las medidas que muestran más stock del que hay en <strong>{account.name}</strong>, por producto, con las publicaciones que las venden. Con «Mostrar más
             de 5» prendido en un producto, los canales muestran {SHOWN_WHEN_SHORT} con 5 o menos, también en 0: la publicación nunca se pausa sola. Cuando una venta
-            deja 1 o 0 sale la alarma y una tarea para reponer, y al día sin reponer otro aviso. Si hay que pausar, se pausa a mano. Al cargar el stock en el
-            producto, la tarea se finaliza sola.
+            deja 1 o 0 sale la alarma acá. Si hay que pausar, se pausa a mano. Al cargar el stock en el producto, la alarma se va sola.
           </p>
         </div>
         <TabLinks
@@ -223,7 +222,7 @@ function Situation({ measure: r, when, now }: { measure: AlarmMeasure; when: (d:
           Sin stock hace {formatDuration(r.outSince, now)}, desde el {when(r.outSince)}.
         </p>
         <p className="pl-5 text-xs text-muted-foreground">
-          {r.remindedAt ? 'Ya salió el aviso del primer día. ' : r.remindAt ? `Otro aviso el ${when(r.remindAt)}. ` : ''}
+          {!restockTasksOn() ? '' : r.remindedAt ? 'Ya salió el aviso del primer día. ' : r.remindAt ? `Otro aviso el ${when(r.remindAt)}. ` : ''}
           {`En los canales se sigue viendo ${SHOWN_WHEN_SHORT}.`}
         </p>
       </div>

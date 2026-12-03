@@ -49,6 +49,8 @@ describe('las alarmas agrupadas', () => {
 });
 
 const url = process.env.TEST_DATABASE_URL;
+// Estas pruebas cubren las tareas de reponer, que en la app vienen apagadas: acá se prenden.
+process.env.STOCK_ALARM_TASKS = 'on';
 
 describe.skipIf(!url)('a quién le llegan las tareas de stock', () => {
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: url! }) });

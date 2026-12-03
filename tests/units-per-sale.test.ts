@@ -10,6 +10,8 @@ import type { ChannelOrder } from '@/channels/sales';
 // por boca. Los datos son inventados.
 
 const url = process.env.TEST_DATABASE_URL;
+// Estas pruebas cubren las tareas de reponer, que en la app vienen apagadas: acá se prenden.
+process.env.STOCK_ALARM_TASKS = 'on';
 
 vi.hoisted(() => {
   process.env.DATABASE_URL = process.env.TEST_DATABASE_URL ?? 'postgresql://sin-base@localhost/sin-base';

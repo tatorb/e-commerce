@@ -53,7 +53,7 @@ export function StockTaskRecipients({
     <SectionCard
       title="A quién le llegan las tareas"
       icon={<Users />}
-      description="Las tareas de reponer stock y de reactivar una publicación que recibió stock, con su mail."
+      description="Las tareas de reactivar una publicación que recibió stock, con su mail. Las de reponer ya no se crean: la alarma está en esta sección."
       collapsible
     >
       <SectionBody className="space-y-3 text-sm">

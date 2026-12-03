@@ -14,6 +14,12 @@ export const SHOWN_WHEN_SHORT = 6;
  * mails salen recién cuando la medida se queda sin stock o se vende sin tenerla.
  */
 export const LOW_STOCK_TASKS = false;
+/**
+ * Las tareas de "Reponer" de las alarmas de stock, con su mail y su aviso al día: apagadas. La alarma ya está en la
+ * sección Alarmas de stock y las tareas la repetían. Las abiertas se suspenden solas. Para volver a prenderlas, la
+ * variable STOCK_ALARM_TASKS=on.
+ */
+export const restockTasksOn = (): boolean => process.env.STOCK_ALARM_TASKS === 'on';
 /** Sin reponer, otro aviso al día. */
 export const REMIND_AFTER_MS = 24 * 3600_000;
 

@@ -6,7 +6,7 @@ import { quantityKey } from '@/domain/quantities';
 import { titleOrUntitled } from '@/domain/publication-title';
 import { getChannelAdapter } from '@/channels';
 import { PLAN_SELECT, planFor, singleMeasure, sourceOf } from '@/lib/stock-plan';
-import { alarmLevel, changeAlarm, LOW_STOCK_TASKS, owed, owedText, REMIND_AFTER_MS, remindAt, saleAlarm, SHOWN_WHEN_SHORT, type AlarmLevel, type SaleAlarm } from '@/domain/stock-cushion';
+import { alarmLevel, changeAlarm, restockTasksOn, LOW_STOCK_TASKS, owed, owedText, REMIND_AFTER_MS, remindAt, saleAlarm, SHOWN_WHEN_SHORT, type AlarmLevel, type SaleAlarm } from '@/domain/stock-cushion';
 import { OPEN_STATUSES, TASK_TITLE_MAX } from '@/domain/tasks';
 import { formatDateTime } from '@/lib/format';
 import { notifyAssigned, notifyTaskAgain } from '@/lib/task-mail';
@@ -251,6 +251,12 @@ async function announceOne(db: Db, e: AlarmEvent, now: Date): Promise<void> {
   if (!row) return;
   const accountId = row.product.accountId;
   const autoKey = stockAlarmKey(e.productId, e.key);
+  // Con las tareas de reponer apagadas no se crea ninguna ni sale mail: la alarma se ve en Alarmas de stock.
+  // La que hubiera quedado abierta de esa medida se suspende.
+  if (!restockTasksOn()) {
+    await db.task.updateMany({ where: { accountId, autoKey, status: { in: [...OPEN_STATUSES] } }, data: { status: 'SUSPENDED' } });
+    return;
+  }
   // Se cierra al cargar stock (aunque sea 1) o al apagar la opción sin nada que entregar.
   const pubs = await taskPublications(db, e.productId, e.key);
   const pack = await packSize(db, e.productId, e.key);
@@ -311,6 +317,11 @@ export async function stockAlarmPass(db: Db, opts: { budgetMs: number; now?: Dat
   const now = opts.now ?? new Date();
   const started = Date.now();
   const result: AlarmPassResult = { reminded: 0, pending: false };
+  // Con las tareas de reponer apagadas: las que quedaron abiertas se suspenden, y no hay aviso al día.
+  if (!restockTasksOn()) {
+    await db.task.updateMany({ where: { autoKey: { startsWith: KEY_PREFIX }, status: { in: [...OPEN_STATUSES] } }, data: { status: 'SUSPENDED' } });
+    return result;
+  }
   const toRemind = await db.productStock.findMany({
     where: { product: { showMore: true }, remindedAt: null, outSince: { lte: new Date(now.getTime() - REMIND_AFTER_MS) } },
     select: { productId: true, key: true },
