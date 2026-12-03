@@ -678,43 +678,56 @@ async function countNewInChannel(db: Db, storeId: string, listings: NonNullable<
  * conectada, hasta que se acabe el tiempo. pending dice si quedó algo por leer.
  */
 /**
- * Pasa a la comparación nueva las huellas de los datos de catálogo guardadas con la vieja, de a tandas, sin leer el
- * canal: con lo que la app ya tiene guardado de cada lado. Devuelve cuántas pasó y si quedan.
+ * Pasa a la comparación nueva las huellas de los datos de catálogo guardadas con la vieja, sin leer el canal: con lo
+ * que la app ya tiene guardado de cada lado. De a tandas grandes, para terminar en una sola pasada. publicationIds:
+ * solo esas. Devuelve cuántas pasó y si quedan.
  */
-export async function upgradeCatalogPrints(db: Db, opts: { limit?: number; budgetMs?: number } = {}): Promise<{ upgraded: number; pending: boolean }> {
+export async function upgradeCatalogPrints(db: Db, opts: { budgetMs?: number; publicationIds?: string[] } = {}): Promise<{ upgraded: number; pending: boolean }> {
   const started = Date.now();
-  const limit = opts.limit ?? 2000;
-  // Vieja: una huella de datos de catálogo que no está vacía y no lleva la marca de la comparación nueva.
-  const rows = await db.$queryRaw<{ publicationId: string }[]>`
-    SELECT "publicationId" FROM channel_copies
-    WHERE (COALESCE(fingerprints->>'attributes', '') <> '' AND fingerprints->>'attributes' NOT LIKE 'a2:%')
-       OR (COALESCE(agreed->>'attributes', '') <> '' AND agreed->>'attributes' NOT LIKE 'a2:%')
-    LIMIT ${limit + 1}`;
+  const CHUNK = 400;
   let upgraded = 0;
-  for (const { publicationId } of rows.slice(0, limit)) {
-    if (opts.budgetMs !== undefined && Date.now() - started > opts.budgetMs) return { upgraded, pending: true };
-    await db.$transaction(async (tx) => {
-      const copy = await tx.channelCopy.findUnique({ where: { publicationId }, select: { attributes: true, fingerprints: true, agreed: true, rejections: true, publication: { select: { attributes: true } } } });
-      if (!copy) return;
+  for (;;) {
+    // Vieja: una huella de datos de catálogo que no está vacía y no lleva la marca de la comparación nueva.
+    const rows = opts.publicationIds
+      ? await db.$queryRaw<{ publicationId: string }[]>`
+          SELECT "publicationId" FROM channel_copies
+          WHERE "publicationId" = ANY(${opts.publicationIds})
+            AND ((COALESCE(fingerprints->>'attributes', '') <> '' AND fingerprints->>'attributes' NOT LIKE 'a2:%')
+              OR (COALESCE(agreed->>'attributes', '') <> '' AND agreed->>'attributes' NOT LIKE 'a2:%'))
+          LIMIT ${CHUNK}`
+      : await db.$queryRaw<{ publicationId: string }[]>`
+          SELECT "publicationId" FROM channel_copies
+          WHERE (COALESCE(fingerprints->>'attributes', '') <> '' AND fingerprints->>'attributes' NOT LIKE 'a2:%')
+             OR (COALESCE(agreed->>'attributes', '') <> '' AND agreed->>'attributes' NOT LIKE 'a2:%')
+          LIMIT ${CHUNK}`;
+    if (rows.length === 0) return { upgraded, pending: false };
+    const copies = await db.channelCopy.findMany({
+      where: { publicationId: { in: rows.map((r) => r.publicationId) } },
+      select: { publicationId: true, attributes: true, fingerprints: true, agreed: true, rejections: true, publication: { select: { attributes: true } } },
+    });
+    const updates = copies.flatMap((copy) => {
       const prints = parseFingerprints(copy.fingerprints);
       const agreed = parseFingerprints(copy.agreed);
       const rejections = parseRejections(copy.rejections);
       const moved = upgradeAttributePrints({ app: parseNameValueList(copy.publication.attributes), channel: parseNameValueList(copy.attributes), prints, agreed, rejected: rejections.attributes?.fingerprint });
-      if (!moved) return;
+      if (!moved) return [];
       if (rejections.attributes && moved.rejected) rejections.attributes.fingerprint = moved.rejected;
-      await tx.channelCopy.update({
-        where: { publicationId },
-        data: { fingerprints: { ...prints, attributes: moved.print }, agreed: { ...agreed, ...(moved.agreed !== undefined ? { attributes: moved.agreed } : {}) }, rejections },
-      });
+      return [{ publicationId: copy.publicationId, data: { fingerprints: { ...prints, attributes: moved.print }, agreed: { ...agreed, ...(moved.agreed !== undefined ? { attributes: moved.agreed } : {}) }, rejections } }];
     });
-    upgraded++;
+    // Varias a la vez: son muchas y cada una es un pedido corto.
+    for (let i = 0; i < updates.length; i += 10) {
+      await Promise.all(updates.slice(i, i + 10).map((u) => db.channelCopy.update({ where: { publicationId: u.publicationId }, data: u.data })));
+      upgraded += Math.min(10, updates.length - i);
+      if (opts.budgetMs !== undefined && Date.now() - started > opts.budgetMs) return { upgraded, pending: true };
+    }
+    // Nada para cambiar en una tanda que sí tenía viejas: no se sigue dando vueltas.
+    if (updates.length === 0) return { upgraded, pending: false };
   }
-  return { upgraded, pending: rows.length > limit };
 }
 
 export async function syncAllStores(db: Db, opts: { budgetMs: number; now?: () => Date }): Promise<{ pending: boolean; stores: SyncProgress[] }> {
   // Antes de leer nada: lo guardado con la comparación vieja de los datos de catálogo pasa a la nueva.
-  await upgradeCatalogPrints(db, { budgetMs: Math.min(20_000, opts.budgetMs / 3) }).catch((e) => console.error('Sincronización: no se pudieron pasar las huellas de los datos de catálogo.', e instanceof Error ? e.message : e));
+  await upgradeCatalogPrints(db, { budgetMs: 15_000 }).catch((e) => console.error('Sincronización: no se pudieron pasar las huellas de los datos de catálogo.', e instanceof Error ? e.message : e));
   const clock = opts.now ?? (() => new Date());
   const started = clock().getTime();
   const out: SyncProgress[] = [];

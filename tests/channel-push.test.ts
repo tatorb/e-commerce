@@ -695,6 +695,21 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     expect((await pub('MLA1')).channelCopy?.attributes).toContainEqual({ name: 'Tipo de embrague', value: 'Bidisco' });
   });
 
+  it('guardar los datos de catálogo deja por subir lo que quedó distinto del canal, aunque el valor sea el mismo que ya tenía la app', async () => {
+    const p = await pub('MLA1');
+    await saveCatalogData(db, { publicationId: p.id, category: 'MLA373460', values: { CLUTCH_TYPE: 'Bidisco' } });
+    // Quedó sin estado o para elegir: lo acordado no coincide con ningún lado.
+    await db.channelCopy.update({ where: { publicationId: p.id }, data: { agreed: { ...(p.channelCopy!.agreed as object), attributes: 'a2:otra.1' } } });
+    expect((await state('MLA1')).choose).toEqual(['attributes']);
+    // Guardar otra vez el mismo valor: es decidir que vale lo de la app.
+    await saveCatalogData(db, { publicationId: p.id, values: { CLUTCH_TYPE: 'Bidisco' } });
+    expect(await state('MLA1')).toMatchObject({ draft: ['attributes'], choose: [] });
+    writes.length = 0;
+    const r = await pushDrafts(db, { accountId, publicationId: p.id, fields: ['attributes'], userId: null });
+    expect(r.sent).toEqual(['attributes']);
+    expect(writes.map((w) => w.body)).toEqual([{ attributes: [{ id: 'CLUTCH_TYPE', value_name: 'Bidisco' }] }]);
+  });
+
   it('un valor que la app sabe que no vale no se sube, y lo que el canal rechaza queda con su motivo', async () => {
     const p = await pub('MLA1');
     await db.publication.update({

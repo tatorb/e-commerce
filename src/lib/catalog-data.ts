@@ -1,4 +1,6 @@
 import { ensureChannelCategory, ensureFullCategory, loadSavedCategories } from '@/lib/catalog-categories';
+import { fingerprint, parseFingerprints } from '@/domain/channel-sync';
+import type { NameValue } from '@/domain/name-value';
 import { categoryAlerts, type CategoryAlert } from '@/lib/channel-category';
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { getChannelAdapter } from '@/channels';
@@ -257,11 +259,22 @@ export async function saveCatalogData(
       const before = readCatalogValues(editableFields(category), attributes);
       const shared = args.onlyChanged ? Object.fromEntries(Object.entries(values).filter(([id, v]) => (before[id] ?? null) !== (v ?? null))) : values;
       const others = args.onlyThis || Object.keys(shared).length === 0 ? [] : await tx.publication.findMany({ where: { id: { in: members.filter((id) => id !== pub.id) } }, select: { id: true, attributes: true } });
+      const saved: { id: string; attributes: NameValue[] }[] = [{ id: pub.id, attributes: merged }];
       for (const other of others) {
-        await tx.publication.update({
-          where: { id: other.id },
-          data: { attributes: mergeCatalogAttributes(parseNameValueList(other.attributes), category.fields, shared) },
-        });
+        const next = mergeCatalogAttributes(parseNameValueList(other.attributes), category.fields, shared);
+        await tx.publication.update({ where: { id: other.id }, data: { attributes: next } });
+        saved.push({ id: other.id, attributes: next });
+      }
+      // Guardar los datos de catálogo es decidir que vale lo de la app: si quedó distinto de lo leído del canal,
+      // queda por subir, aunque el valor guardado sea el mismo que ya tenía la app o el canal también haya cambiado.
+      const copies = await tx.channelCopy.findMany({ where: { publicationId: { in: saved.map((x) => x.id) } }, select: { publicationId: true, attributes: true, fingerprints: true, agreed: true } });
+      for (const copy of copies) {
+        const mine = saved.find((x) => x.id === copy.publicationId)!;
+        const theirs = fingerprint('attributes', parseNameValueList(copy.attributes));
+        const agreed = parseFingerprints(copy.agreed);
+        const prints = parseFingerprints(copy.fingerprints);
+        if (fingerprint('attributes', mine.attributes) === theirs || (agreed.attributes === theirs && prints.attributes === theirs)) continue;
+        await tx.channelCopy.update({ where: { publicationId: copy.publicationId }, data: { fingerprints: { ...prints, attributes: theirs }, agreed: { ...agreed, attributes: theirs } } });
       }
       return { category: ref(category), source, values: readCatalogValues(editableFields(category), merged) };
     }

@@ -1,4 +1,7 @@
 import { markWarrantyMismatch } from '@/lib/warranty';
+import { attributeDiff } from '@/domain/channel-sync';
+import { parseNameValueList } from '@/domain/name-value';
+import { upgradeCatalogPrints } from '@/lib/channel-sync';
 import { z } from 'zod';
 import { ConnectError } from '@/channels/connect';
 import { logActivity } from '@/lib/activity';
@@ -107,7 +110,11 @@ function pushFieldTool(field: Field) {
     run: async (ctx, args) => {
       const account = await resolveAccount(ctx, args.cuenta);
       const started = Date.now();
+      // Lo guardado con la comparación vieja de los datos de catálogo pasa a la nueva antes de mirar qué hay por subir.
+      if (field === 'attributes') await upgradeCatalogPrints(ctx.db, { budgetMs: 15_000 }).catch(() => null);
       let pending = new Map((await listToPush(account.id, ctx.db)).map((r) => [r.id, r]));
+      // Las que tienen datos de catálogo de la app distintos de los del canal sin figurar por subir: se mandan igual.
+      const forced = new Set<string>();
       // draft: cambió en la app; choose: cambió también en el canal y hay que elegir.
       const stateOf = (id: string) => {
         const row = pending.get(id);
@@ -154,6 +161,17 @@ function pushFieldTool(field: Field) {
         }
       }
 
+      // De las pedidas, las que tienen algún dato de catálogo cargado en la app distinto del leído del canal.
+      const differing = new Set<string>();
+      if (field === 'attributes' && args.publicaciones) {
+        const rows = await ctx.db.publication.findMany({ where: { id: { in: ids } }, select: { id: true, attributes: true, channelCopy: { select: { attributes: true } } } });
+        for (const r of rows) {
+          if (!r.channelCopy) continue;
+          const d = attributeDiff(parseNameValueList(r.attributes), parseNameValueList(r.channelCopy.attributes));
+          if (d.changed.length + d.added.length > 0) differing.add(r.id);
+        }
+      }
+
       // Primero lo que se saltea; lo que hay que subir va a la cola, en el orden pedido.
       const queue: string[] = [];
       for (const id of ids) {
@@ -167,6 +185,11 @@ function pushFieldTool(field: Field) {
         }
         if (state === 'choose') {
           salteadas.push({ publicacion: code, motivo: `${upper} cambió también en ${channelName}: primero hay que elegir cuál queda, en la publicación o en Por subir.` });
+          continue;
+        }
+        if (state === null && field === 'attributes' && differing.has(id)) {
+          forced.add(id);
+          queue.push(id);
           continue;
         }
         if (state === null) {
@@ -188,7 +211,7 @@ function pushFieldTool(field: Field) {
           ...(field === 'warranty' ? { garantia: warrantyLabel(warranty) } : {}),
         };
         try {
-          const r = await pushDrafts(ctx.db, { accountId: account.id, publicationId: id, fields: [field], campaigns: false, userId: ctx.userId });
+          const r = await pushDrafts(ctx.db, { accountId: account.id, publicationId: id, fields: [field], campaigns: false, userId: ctx.userId, ...(forced.has(id) ? { force: [field] } : {}) });
           const rejected = r.rejected.find((x) => x.field === field);
           const sent = r.sent.includes(field);
           // Como el botón de Por subir: queda en la actividad de la persona, hecho por Claude.
