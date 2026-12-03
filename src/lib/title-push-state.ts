@@ -118,7 +118,7 @@ export async function settleTitleNotices(db: PrismaClient, args: { accountId?: s
       if (pending.has(n.publicationId)) continue;
       // Cuándo se subió: la última subida del título después del aviso, o si no, la última.
       const sent = await db.channelSyncChange.findFirst({ where: { publicationId: n.publicationId, field: 'title', kind: 'SENT' }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
-      const when = sent ? new Intl.DateTimeFormat('es-AR', { timeZone: n.account.timezone, dateStyle: 'short', timeStyle: 'short' }).format(sent.createdAt) : null;
+      const when = sent ? new Intl.DateTimeFormat('es-AR', { timeZone: n.account.timezone, day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(sent.createdAt).replace(',', '') : null;
       const tail = when ? `${NOTICE_SOLVED} el título se subió al canal el ${when}.` : `${NOTICE_SOLVED} el título aprobado ya está en el canal.`;
       await db.publicationNote.update({ where: { id: n.id }, data: { text: `${tail} Ya no falta nada. ${n.text.replace('Falta subirlo con push_titles o desde Por subir. ', '')}` } });
       solved++;

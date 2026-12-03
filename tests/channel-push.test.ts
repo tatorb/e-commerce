@@ -820,7 +820,7 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     await db.channelSyncChange.create({ data: { publicationId: p.id, field: 'title', kind: 'SENT', createdAt: new Date('2026-12-01T14:31:00Z') } });
     expect(await settleTitleNotices(db)).toBe(1);
     const text = (await db.publicationNote.findUniqueOrThrow({ where: { id: note.id } })).text;
-    expect(text.startsWith('Resuelto: el título se subió al canal el 1/12/26')).toBe(true);
+    expect(text.startsWith('Resuelto: el título se subió al canal el 01/12/26 11:31.')).toBe(true);
     expect(text).not.toContain('Falta subirlo');
     // No se vuelve a tocar.
     expect(await settleTitleNotices(db)).toBe(0);
