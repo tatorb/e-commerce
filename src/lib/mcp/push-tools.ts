@@ -1,5 +1,6 @@
 import { markWarrantyMismatch } from '@/lib/warranty';
 import { attributeDiff } from '@/domain/channel-sync';
+import { parseRemovedAttributes, returnedAttributes } from '@/domain/removed-attributes';
 import { parseNameValueList } from '@/domain/name-value';
 import { upgradeCatalogPrints } from '@/lib/channel-sync';
 import { z } from 'zod';
@@ -164,11 +165,13 @@ function pushFieldTool(field: Field) {
       // De las pedidas, las que tienen algún dato de catálogo cargado en la app distinto del leído del canal.
       const differing = new Set<string>();
       if (field === 'attributes' && args.publicaciones) {
-        const rows = await ctx.db.publication.findMany({ where: { id: { in: ids } }, select: { id: true, attributes: true, channelCopy: { select: { attributes: true } } } });
+        const rows = await ctx.db.publication.findMany({ where: { id: { in: ids } }, select: { id: true, attributes: true, removedAttributes: true, channelCopy: { select: { attributes: true } } } });
         for (const r of rows) {
           if (!r.channelCopy) continue;
           const d = attributeDiff(parseNameValueList(r.attributes), parseNameValueList(r.channelCopy.attributes));
-          if (d.changed.length + d.added.length > 0) differing.add(r.id);
+          // También lo que se borró a propósito y sigue, o volvió, en el canal.
+          const back = returnedAttributes(parseRemovedAttributes(r.removedAttributes), parseNameValueList(r.channelCopy.attributes)).filter((b) => d.removed.some((x) => x.name === b.name));
+          if (d.changed.length + d.added.length + back.length > 0) differing.add(r.id);
         }
       }
 
@@ -229,7 +232,8 @@ function pushFieldTool(field: Field) {
             resultado: sent ? t.it : 'rechazado',
             ...(rejected ? { motivo: rejected.message } : {}),
             ...(r.notes?.some((n) => n.field === field) ? { aviso: r.notes.filter((n) => n.field === field).map((n) => n.message).join(' ') } : {}),
-            confirmado_en_el_canal: r.confirmed,
+            // Si releído sigue algo que se mandó a borrar, no se da por confirmado.
+            confirmado_en_el_canal: r.confirmed && !(sent && rejected),
             ...(r.ficha
               ? {
                   de_la_ficha: r.ficha.sent.map((f) => ({ dato: f.label, en_el_canal_antes: f.from, se_mando: f.to ?? 'borrarlo, porque la ficha lo tiene vacío', lo_tomo: r.confirmed ? !r.ficha!.notTaken.some((n) => n.field === f.field) : 'sin confirmar' })),

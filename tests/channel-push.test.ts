@@ -750,6 +750,58 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     expect(again.rejected).toEqual([{ field: 'attributes', message: expect.stringContaining('no borró «Tipo de embrague»: sigue «Monodisco»') }]);
   });
 
+  it('un dato de catálogo borrado a propósito que el canal vuelve a poner no se copia a la app: queda por subir y se avisa', async () => {
+    const p = await pub('MLA1');
+    await saveCatalogData(db, { publicationId: p.id, category: 'MLA373460', values: { INCLUDES_DISC: null } });
+    expect((await pub('MLA1')).removedAttributes).toMatchObject([{ name: 'Incluye disco' }]);
+    const pushed = await pushDrafts(db, { accountId, publicationId: p.id, fields: ['attributes'], userId: null });
+    expect(pushed.sent).toEqual(['attributes']);
+    // Al releer ya no está, pero no se da por definitivo.
+    expect(pushed.notes?.some((n) => n.message.includes('a veces vuelve a poner'))).toBe(true);
+    expect(await state('MLA1')).toEqual({ draft: [], choose: [], rejected: [] });
+
+    // El canal lo vuelve a poner por su cuenta, junto con otro cambio suyo.
+    const attrs = items.MLA1.attributes as { id: string; name: string; value_name: string }[];
+    items.MLA1 = { ...items.MLA1, last_updated: '2026-12-01T16:27:00.000Z', attributes: [...attrs.filter((a) => a.id !== 'INCLUDES_DISC' && a.id !== 'COLOR'), { id: 'INCLUDES_DISC', name: 'Incluye disco', value_name: 'No' }, { id: 'COLOR', name: 'Color', value_name: 'Negro' }] };
+    await readOne(db, { accountId, publicationId: p.id });
+    const after = await pub('MLA1');
+    const mine = after.attributes as { name: string; value: string }[];
+    // Lo demás que cambió en el canal sí llega; lo borrado a propósito, no.
+    expect(mine).toContainEqual({ name: 'Color', value: 'Negro' });
+    expect(mine.some((a) => a.name === 'Incluye disco')).toBe(false);
+    expect(after.removedAttributes).toMatchObject([{ name: 'Incluye disco', back: 1, backValue: 'No' }]);
+    expect((await state('MLA1')).draft).toEqual(['attributes']);
+    const log = await db.channelSyncChange.findFirst({ where: { publicationId: p.id, message: { contains: 'Volvió en' } } });
+    expect(log?.message).toContain('«Incluye disco: No»');
+    // Se borra otra vez y vuelve otra vez: el canal no lo deja borrado desde la app, queda una tarea para hacerlo a mano.
+    await db.user.create({ data: { id: 'u-admin', email: 'admin@ejemplo.com', name: 'Administradora', isAdmin: true } });
+    writes.length = 0;
+    await pushDrafts(db, { accountId, publicationId: p.id, fields: ['attributes'], userId: null });
+    expect(writes.map((w) => w.body)).toEqual([{ attributes: [{ id: 'INCLUDES_DISC', value_id: null, value_name: null }] }]);
+    const again = items.MLA1.attributes as { id: string; name: string; value_name: string }[];
+    items.MLA1 = { ...items.MLA1, last_updated: '2026-12-01T18:00:00.000Z', attributes: [...again.filter((a) => a.id !== 'INCLUDES_DISC'), { id: 'INCLUDES_DISC', name: 'Incluye disco', value_name: 'No' }] };
+    await readOne(db, { accountId, publicationId: p.id });
+    expect((await pub('MLA1')).removedAttributes).toMatchObject([{ back: 2 }]);
+    const task = await db.task.findFirst({ where: { autoKey: `borrar-dato:${p.id}` } });
+    expect(task?.title).toBe('Borrar a mano en Mercado Libre: Incluye disco');
+    // Si se vuelve a cargar a propósito, deja de vigilarse.
+    await saveCatalogData(db, { publicationId: p.id, values: { INCLUDES_DISC: 'No' } });
+    expect((await pub('MLA1')).removedAttributes).toEqual([]);
+  });
+
+  it('el aviso automático de título sin subir queda marcado como resuelto cuando el título ya está en el canal', async () => {
+    const { settleTitleNotices } = await import('@/lib/title-push-state');
+    const p = await pub('MLA1');
+    const note = await db.publicationNote.create({ data: { accountId, publicationId: p.id, text: 'Aviso automático: el título aprobado el 30/11/26 salió del paso Título sin subirse al canal. Falta subirlo con push_titles o desde Por subir. Aprobado: «Kit Embrague Ford Ka». En el canal: «Otro».' } });
+    await db.channelSyncChange.create({ data: { publicationId: p.id, field: 'title', kind: 'SENT', createdAt: new Date('2026-12-01T14:31:00Z') } });
+    expect(await settleTitleNotices(db)).toBe(1);
+    const text = (await db.publicationNote.findUniqueOrThrow({ where: { id: note.id } })).text;
+    expect(text.startsWith('Resuelto: el título se subió al canal el 1/12/26')).toBe(true);
+    expect(text).not.toContain('Falta subirlo');
+    // No se vuelve a tocar.
+    expect(await settleTitleNotices(db)).toBe(0);
+  });
+
   it('desde Claude: lo guardado en la app no pisa lo leído del canal, y cada campo dice si es distinto, hasta que se sube', async () => {
     const p = await pub('MLA1');
     await db.user.create({ data: { id: 'u-catalogo', email: 'catalogo@ejemplo.com', name: 'Persona de prueba', isAdmin: true } });

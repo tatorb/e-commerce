@@ -531,6 +531,8 @@ model Publication {
   description       String?
   // Atributos tal como se cargan en el canal: lista de { name, value }.
   attributes        Json                  @default("[]")
+  // Los datos de catálogo borrados a propósito: [{ name, at, back, backAt, backValue }]. Si el canal los vuelve a poner, no se copian.
+  removedAttributes Json                  @default("[]")
   // Las preguntas de los compradores en esta publicación, pegadas tal cual.
   // Las de la competencia son del producto (ProductResearch).
   ownQuestions      String?

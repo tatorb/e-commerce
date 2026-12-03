@@ -1,5 +1,6 @@
 import { ensureChannelCategory, ensureFullCategory, loadSavedCategories } from '@/lib/catalog-categories';
 import { fingerprint, parseFingerprints } from '@/domain/channel-sync';
+import { noteRemovedAttributes, parseRemovedAttributes } from '@/domain/removed-attributes';
 import type { NameValue } from '@/domain/name-value';
 import { categoryAlerts, type CategoryAlert } from '@/lib/channel-category';
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
@@ -39,6 +40,7 @@ async function load(db: Db, publicationId: string) {
       id: true,
       storeId: true,
       attributes: true,
+      removedAttributes: true,
       channelCategory: true,
       productId: true,
       channelCopy: { select: { categoryId: true, details: true, missingSince: true, attributes: true, readAt: true } },
@@ -254,15 +256,20 @@ export async function saveCatalogData(
       if (!category) throw new CatalogError('La publicación no tiene categoría: elegí una primero.');
       const values = cleanCatalogValues(category.fields, args.values);
       const merged = mergeCatalogAttributes(attributes, category.fields, values);
-      await tx.publication.update({ where: { id: pub.id }, data: { attributes: merged } });
+      // Lo que se borra a propósito queda anotado: si el canal lo vuelve a poner, la app no lo copia. Lo que se
+      // vuelve a cargar sale de esa lista.
+      const label = (id: string) => category.fields.find((f) => f.id === id)?.label ?? id;
+      const marks = (ids: Record<string, string | null>) => ({ removed: Object.entries(ids).filter(([, v]) => v === null).map(([id]) => label(id)), set: Object.entries(ids).filter(([, v]) => v !== null).map(([id]) => label(id)) });
+      const now = new Date();
+      await tx.publication.update({ where: { id: pub.id }, data: { attributes: merged, removedAttributes: noteRemovedAttributes(parseRemovedAttributes(pub.removedAttributes), marks(values), now) } });
       // En cada medida cambian los mismos campos; lo demás de cada una queda como estaba.
       const before = readCatalogValues(editableFields(category), attributes);
       const shared = args.onlyChanged ? Object.fromEntries(Object.entries(values).filter(([id, v]) => (before[id] ?? null) !== (v ?? null))) : values;
-      const others = args.onlyThis || Object.keys(shared).length === 0 ? [] : await tx.publication.findMany({ where: { id: { in: members.filter((id) => id !== pub.id) } }, select: { id: true, attributes: true } });
+      const others = args.onlyThis || Object.keys(shared).length === 0 ? [] : await tx.publication.findMany({ where: { id: { in: members.filter((id) => id !== pub.id) } }, select: { id: true, attributes: true, removedAttributes: true } });
       const saved: { id: string; attributes: NameValue[] }[] = [{ id: pub.id, attributes: merged }];
       for (const other of others) {
         const next = mergeCatalogAttributes(parseNameValueList(other.attributes), category.fields, shared);
-        await tx.publication.update({ where: { id: other.id }, data: { attributes: next } });
+        await tx.publication.update({ where: { id: other.id }, data: { attributes: next, removedAttributes: noteRemovedAttributes(parseRemovedAttributes(other.removedAttributes), marks(shared), now) } });
         saved.push({ id: other.id, attributes: next });
       }
       // Guardar los datos de catálogo es decidir que vale lo de la app: si quedó distinto de lo leído del canal,

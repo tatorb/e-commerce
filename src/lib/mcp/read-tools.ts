@@ -39,6 +39,7 @@ import { listScoredPublications, type ScoredPublication } from '@/lib/queries/sc
 import { matchTypes, optionKey } from '@/domain/product-options';
 import { PLAN_SELECT, productStockOf, productStockUnits } from '@/lib/stock-plan';
 import { PRODUCT_ORIGINS, productOrigins } from '@/lib/product-origin';
+import { parseRemovedAttributes, returnedAttributes } from '@/domain/removed-attributes';
 import { KIND_OPTIONS, parseKinds } from '@/lib/queries/catalog-filters';
 import { NEW_PHOTOS_OPTIONS, NEW_VIDEO_OPTIONS } from '@/domain/new-media';
 import { fileHref } from '@/lib/file-rules';
@@ -637,6 +638,7 @@ const getPublication = defineTool({
           title: true,
           description: true,
           attributes: true,
+          removedAttributes: true,
           ownQuestions: true,
           followsStock: true,
           unitsPerSale: true,
@@ -791,6 +793,18 @@ const getPublication = defineTool({
       atributos_en_el_canal_leidos: pub.channelCopy && !pub.channelCopy.missingSince ? when(pub.channelCopy.readAt, account) : null,
       // Lo que tiene guardado la app, se haya subido o no.
       atributos_en_la_app: safeList(parseNameValueList(pub.attributes)),
+      ...(() => {
+        // Los datos de catálogo que se borraron a propósito y el canal volvió a poner. La app no los copia.
+        const back = pub.channelCopy && !pub.channelCopy.missingSince ? returnedAttributes(parseRemovedAttributes(pub.removedAttributes), parseNameValueList(pub.channelCopy.attributes)) : [];
+        return back.length > 0
+          ? {
+              volvieron_en_el_canal: {
+                que_son: 'Datos de catálogo que se borraron a propósito en la app y el canal volvió a poner por su cuenta. La app no los copió: quedan por subir para borrarlos otra vez con push_catalog_data. Si vuelven más de una vez, el canal no los deja borrados desde la app y hay que borrarlos a mano allá, en Modificar, Características secundarias: la app deja una tarea.',
+                datos: back.map((b) => ({ dato: b.name, valor_en_el_canal: b.value, se_borro: when(new Date(b.removedAt), account), veces_que_volvio: b.times })),
+              },
+            }
+          : {};
+      })(),
       datos_de_catalogo: catalogForClaude(catalog),
       // Si ofrece Envíos Flex, como lo leyó la app del canal. Se cambia con set_publication_flex.
       envios_flex: pub.channelCopy ? flexLabel(pub.channelCopy.flex) : 'Sin leer del canal',

@@ -89,3 +89,40 @@ export async function noteTitleNotPushed(
   });
   return t;
 }
+
+// Cómo empieza el aviso automático de un título aprobado sin subir, y cómo queda marcado cuando ya se subió.
+const NOTICE_START = 'Aviso automático: el título aprobado';
+const NOTICE_SOLVED = 'Resuelto:';
+
+/**
+ * Cierra los avisos automáticos de "título aprobado sin subir" de las publicaciones cuyo título aprobado ya está en
+ * el canal: la nota queda marcada como resuelta, con la fecha de la subida, para que nadie la lea como pendiente.
+ * Devuelve cuántas cerró.
+ */
+export async function settleTitleNotices(db: PrismaClient, args: { accountId?: string; publicationIds?: string[]; take?: number } = {}): Promise<number> {
+  const notes = await db.publicationNote.findMany({
+    where: {
+      text: { startsWith: NOTICE_START },
+      NOT: { text: { contains: NOTICE_SOLVED } },
+      ...(args.accountId ? { accountId: args.accountId } : {}),
+      ...(args.publicationIds ? { publicationId: { in: args.publicationIds } } : {}),
+    },
+    select: { id: true, text: true, accountId: true, publicationId: true, createdAt: true, account: { select: { timezone: true } } },
+    take: args.take ?? 300,
+  });
+  let solved = 0;
+  for (const accountId of new Set(notes.map((n) => n.accountId))) {
+    const mine = notes.filter((n) => n.accountId === accountId);
+    const pending = await titlesNotPushed(db, { accountId, publicationIds: [...new Set(mine.map((n) => n.publicationId))] });
+    for (const n of mine) {
+      if (pending.has(n.publicationId)) continue;
+      // Cuándo se subió: la última subida del título después del aviso, o si no, la última.
+      const sent = await db.channelSyncChange.findFirst({ where: { publicationId: n.publicationId, field: 'title', kind: 'SENT' }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
+      const when = sent ? new Intl.DateTimeFormat('es-AR', { timeZone: n.account.timezone, dateStyle: 'short', timeStyle: 'short' }).format(sent.createdAt) : null;
+      const tail = when ? `${NOTICE_SOLVED} el título se subió al canal el ${when}.` : `${NOTICE_SOLVED} el título aprobado ya está en el canal.`;
+      await db.publicationNote.update({ where: { id: n.id }, data: { text: `${tail} Ya no falta nada. ${n.text.replace('Falta subirlo con push_titles o desde Por subir. ', '')}` } });
+      solved++;
+    }
+  }
+  return solved;
+}

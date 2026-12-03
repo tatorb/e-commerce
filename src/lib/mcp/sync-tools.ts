@@ -68,6 +68,8 @@ const statusTool = defineTool({
         por_subir: o.catalog.draft,
         para_elegir: o.catalog.choose,
         sin_estado: o.catalog.stateless.length,
+        // Datos borrados a propósito que el canal volvió a poner: la app no los copió y quedan por subir para borrarlos otra vez.
+        ...(o.catalog.returned.length > 0 ? { borrados_que_volvieron_en_el_canal: o.catalog.returned.slice(0, 50).map((r) => ({ publicacion: r.externalId ?? r.id, titulo: titleOrUntitled(r.title), datos: r.names })) } : {}),
         ...(o.catalog.stateless.length > 0
           ? {
               sin_estado_por_familia: [...Map.groupBy(o.catalog.stateless, (x) => x.familyId ?? x.id).values()].map((list) => ({

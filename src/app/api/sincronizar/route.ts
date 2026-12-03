@@ -13,6 +13,7 @@ import { readSales, reconcileStock, startStock } from '@/lib/stock';
 import { reconcileFlex } from '@/lib/branch-flex';
 import { stockAlarmPass } from '@/lib/stock-alarms';
 import { settleReactivations } from '@/lib/restock';
+import { settleTitleNotices } from '@/lib/title-push-state';
 import { placeAllShotPhotos } from '@/lib/shoot';
 import { findTextImagesInChannel } from '@/lib/text-images/channel-codes';
 import { findCorrectedPhotosInChannel } from '@/lib/photo-channel-codes';
@@ -113,6 +114,8 @@ export async function GET(request: Request) {
   });
   // Con lo recién leído: las tareas de reactivar de las que ya están activas se cierran.
   const reactivated = await settleReactivations(prisma);
+  // Los avisos de "título aprobado sin subir" de los títulos que ya están en el canal quedan marcados como resueltos.
+  await settleTitleNotices(prisma).catch((e) => console.error('No se pudieron cerrar los avisos de título sin subir.', e instanceof Error ? e.message : e));
   const shots = await placeAllShotPhotos(prisma, { budgetMs: budget(SHOTS_BUDGET_MS) });
   // Con las fotos del canal recién leídas: cuál es cada imagen con texto que ya estaba subida.
   const texts = await findTextImagesInChannel(prisma, { budgetMs: budget(TEXT_CODES_BUDGET_MS) }).catch((e) => {

@@ -619,8 +619,15 @@ export async function pushDrafts(
       if (toDelete.length > 0 && result.confirmed) {
         const after = await db.channelCopy.findUnique({ where: { publicationId: p.id }, select: { attributes: true } });
         const still = parseNameValueList(after?.attributes).filter((a) => toDelete.some((d) => normalizeText(d.name) === normalizeText(a.name)));
+        if (still.length === 0) {
+          // Releído, no está. El canal a veces lo vuelve a poner a los minutos: no se da por definitivo.
+          result.notes = [
+            ...(result.notes ?? []),
+            { field: 'attributes', message: `Se borró ${names(toDelete.map((a) => `«${a.name}»`))} y al releer ya no está. ${channelName} a veces vuelve a poner un dato borrado a los minutos, sobre todo al subir otra cosa: la app lo vigila en cada lectura y, si vuelve, no lo copia, lo deja por subir y lo avisa en volvieron_en_el_canal de get_publication.` },
+          ];
+        }
         if (still.length > 0) {
-          const message = `${channelName} aceptó el pedido pero no borró ${names(still.map((a) => `«${a.name}»`))}: sigue ${names(still.map((a) => `«${a.value}»`))}. Puede que la categoría no deje dejarlo vacío.`;
+          const message = `${channelName} aceptó el pedido pero no borró ${names(still.map((a) => `«${a.name}»`))}: sigue ${names(still.map((a) => `«${a.value}»`))}. Puede que la categoría no deje dejarlo vacío, o que ${channelName} lo tome de su catálogo: en ese caso hay que borrarlo a mano allá, en Modificar, Características secundarias.`;
           result.rejected.push({ field: 'attributes', message });
           await db.channelSyncChange.create({ data: { publicationId: p.id, field: 'attributes', kind: 'REJECTED', before: asJson(still), after: asJson([]), message, userId: args.userId } });
         }

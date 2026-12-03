@@ -8,6 +8,7 @@ import { warrantyLabel, type Warranty } from '@/domain/warranty';
 import { choiceExclusion } from '@/domain/sync-choices';
 import { choiceExclusionSelect } from '@/lib/sync-choices';
 import { parseNameValueList, type NameValue } from '@/domain/name-value';
+import { parseRemovedAttributes, returnedAttributes } from '@/domain/removed-attributes';
 import { getChannelListings } from '@/channels/listings';
 import { getChannelPublisher } from '@/channels/publish';
 import { getChannelAdapter } from '@/channels';
@@ -91,6 +92,7 @@ export async function loadSyncOverview(accountId: string, db: PrismaClient = pri
         store: { select: { name: true, channel: { select: { name: true } } } },
         // Solo las huellas: lo leído entero se trae después, de las que hay que elegir.
         familyId: true,
+        removedAttributes: true,
         channelCopy: { select: { price: true, installments: true, discount: true, fingerprints: true, agreed: true, missingSince: true, attributes: true } },
       },
       orderBy: { externalId: 'asc' },
@@ -109,7 +111,7 @@ export async function loadSyncOverview(accountId: string, db: PrismaClient = pri
   let upToDate = 0;
   // Los datos de catálogo cargados en la app que son distintos de los del canal: cuántas publicaciones, y en qué está
   // cada una. Sin estado no tiene que haber ninguna: es una diferencia real que no figura ni por subir ni para elegir.
-  const catalog = { total: 0, draft: 0, choose: 0, stateless: [] as { id: string; externalId: string | null; title: string | null; familyId: string | null; fields: string[] }[] };
+  const catalog = { total: 0, draft: 0, choose: 0, returned: [] as { id: string; externalId: string | null; title: string | null; names: string[] }[], stateless: [] as { id: string; externalId: string | null; title: string | null; familyId: string | null; fields: string[] }[] };
   for (const p of publications) {
     const copy = p.channelCopy!;
     if (copy.missingSince) {
@@ -118,6 +120,9 @@ export async function loadSyncOverview(accountId: string, db: PrismaClient = pri
     }
     const summary = faceSummary(fingerprintsOf(faceValues(p)), copy);
     const differs = attributeDiff(parseNameValueList(p.attributes), parseNameValueList(copy.attributes));
+    // Lo que se borró a propósito y el canal volvió a poner.
+    const back = returnedAttributes(parseRemovedAttributes(p.removedAttributes), parseNameValueList(copy.attributes));
+    if (back.length > 0) catalog.returned.push({ id: p.id, externalId: p.externalId, title: p.title, names: back.map((b) => `${b.name}: ${b.value}`) });
     if (differs.changed.length + differs.added.length > 0 && p.channelStatus !== 'CLOSED' && p.channelStatus !== 'DELETED') {
       catalog.total++;
       if (summary.draft.includes('attributes')) catalog.draft++;

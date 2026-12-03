@@ -35,6 +35,9 @@ import { channelPhotos, parseVariantListings } from '@/domain/media';
 import { channelQuantities } from '@/domain/quantities';
 import { parseMetrics, type Metrics } from '@/domain/measurements';
 import { parseNameValueList, type NameValue } from '@/domain/name-value';
+import { countReturns, parseRemovedAttributes, withoutRemoved } from '@/domain/removed-attributes';
+import { OPEN_STATUSES, TASK_TITLE_MAX } from '@/domain/tasks';
+import { stockTaskRecipients } from '@/lib/stock-task-recipients';
 import { isUniqueViolation } from '@/domain/publications';
 import { listingAttributeIds, listingAttributes } from '@/importers/channel-listings';
 import { withAccessToken } from '@/lib/connections';
@@ -196,6 +199,37 @@ function listingMetrics(listing: ChannelListing): Metrics {
   return metrics;
 }
 
+/**
+ * Un dato de catálogo borrado a propósito que el canal volvió a poner: queda en el Registro. Si ya es la segunda
+ * vez, el canal no lo deja borrado desde la app: una tarea para borrarlo a mano allá.
+ */
+async function noteReturnedAttributes(
+  tx: Tx,
+  args: { accountId: string; publicationId: string; externalId: string | null; title: string | null; channelName: string; returned: { name: string; value: string; times: number }[]; now: Date },
+): Promise<void> {
+  const list = args.returned.map((r) => `«${r.name}: ${r.value}»`).join(', ');
+  await tx.channelSyncChange.create({
+    data: { publicationId: args.publicationId, field: 'attributes', kind: 'REJECTED', before: asJson([]), after: asJson(args.returned.map((r) => ({ name: r.name, value: r.value }))), message: `Volvió en ${args.channelName} ${list}, que se había borrado a propósito. La app no lo copió: queda por subir para borrarlo otra vez.` },
+  });
+  const stubborn = args.returned.filter((r) => r.times >= 2);
+  if (stubborn.length === 0) return;
+  const autoKey = `borrar-dato:${args.publicationId}`;
+  const open = await tx.task.findFirst({ where: { accountId: args.accountId, autoKey, status: { in: [...OPEN_STATUSES] } }, select: { id: true } });
+  if (open) return;
+  const recipients = await stockTaskRecipients(tx, args.accountId);
+  if (recipients.length === 0) return;
+  await tx.task.create({
+    data: {
+      accountId: args.accountId,
+      title: `Borrar a mano en ${args.channelName}: ${stubborn.map((r) => r.name).join(', ')}`.slice(0, TASK_TITLE_MAX),
+      description: `En la publicación ${args.externalId ?? ''} (${args.title ?? 'sin título'}), ${args.channelName} volvió a poner ${stubborn.map((r) => `«${r.name}: ${r.value}»`).join(', ')} después de que la app lo borró ${stubborn[0].times} veces. Desde la app no queda borrado: hay que borrarlo a mano en ${args.channelName}, en Modificar, Características secundarias.`,
+      autoKey,
+      assignees: { create: recipients.map((userId) => ({ userId })) },
+      publications: { create: [{ publicationId: args.publicationId }] },
+    },
+  });
+}
+
 /** Guarda la cara del canal de una publicación y trae a la app lo que cambió solo allá. Devuelve los datos que tomó. */
 async function applyListing(
   tx: Tx,
@@ -214,6 +248,9 @@ async function applyListing(
       title: true,
       description: true,
       attributes: true,
+      removedAttributes: true,
+      externalId: true,
+      product: { select: { accountId: true } },
       media: true,
       price: true,
       installments: true,
@@ -319,6 +356,14 @@ async function applyListing(
   const agreed: Fingerprints = {};
   let update: Prisma.PublicationUpdateInput = {};
   const taken: FaceField[] = [];
+  // Los datos de catálogo borrados a propósito que el canal volvió a poner desde la lectura anterior.
+  const removedBefore = parseRemovedAttributes(p.removedAttributes);
+  const returns = countReturns(removedBefore, parseNameValueList(p.channelCopy?.attributes), channel.attributes, ctx.now);
+  const removed = returns.list;
+  if (returns.newly.length > 0) {
+    update = { ...update, removedAttributes: removed };
+    await noteReturnedAttributes(tx, { accountId: p.product.accountId, publicationId, externalId: p.externalId, title: p.title, channelName: ctx.adapter.name, returned: returns.newly, now: ctx.now });
+  }
   for (const plan of plans) {
     if (plan.field === 'discount' && hold) {
       // Todavía no se ve: queda como estaba. Venció: queda para volver a subir, como un cambio de la app.
@@ -328,7 +373,10 @@ async function applyListing(
     }
     if (plan.agreed !== undefined) agreed[plan.field] = plan.agreed;
     if (!plan.take) continue;
-    update = { ...update, ...writeFace(plan.field, channel[plan.field]) };
+    // Los datos de catálogo que se borraron a propósito y el canal volvió a poner no se copian: lo demás sí. Quedan
+    // distintos del canal, por subir, para borrarlos otra vez.
+    const incoming = plan.field === 'attributes' && removed.length > 0 ? withoutRemoved(channel.attributes, removed) : channel[plan.field];
+    update = { ...update, ...writeFace(plan.field, incoming) };
     taken.push(plan.field);
     await tx.channelSyncChange.create({
       data: {
