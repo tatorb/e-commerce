@@ -92,6 +92,8 @@ export async function GET(request: Request) {
   const begun = Date.now();
   // Cada parte usa su tiempo, pero nunca más de lo que le queda al pedido.
   const budget = (ms: number) => Math.max(0, Math.min(ms, TOTAL_MS - (Date.now() - begun)));
+  // Los avisos de "título aprobado sin subir" de los títulos que ya están en el canal quedan marcados como resueltos.
+  await settleTitleNotices(prisma).catch((e) => console.error('No se pudieron cerrar los avisos de título sin subir.', e instanceof Error ? e.message : e));
   const questions = await readAllQuestions(prisma, { budgetMs: QUESTIONS_BUDGET_MS });
   // Las que llegaron sin el aviso del canal: una por pedido.
   const alone = await answerAlone(prisma, { aiReady: isAiConfigured() });
@@ -114,8 +116,6 @@ export async function GET(request: Request) {
   });
   // Con lo recién leído: las tareas de reactivar de las que ya están activas se cierran.
   const reactivated = await settleReactivations(prisma);
-  // Los avisos de "título aprobado sin subir" de los títulos que ya están en el canal quedan marcados como resueltos.
-  await settleTitleNotices(prisma).catch((e) => console.error('No se pudieron cerrar los avisos de título sin subir.', e instanceof Error ? e.message : e));
   const shots = await placeAllShotPhotos(prisma, { budgetMs: budget(SHOTS_BUDGET_MS) });
   // Con las fotos del canal recién leídas: cuál es cada imagen con texto que ya estaba subida.
   const texts = await findTextImagesInChannel(prisma, { budgetMs: budget(TEXT_CODES_BUDGET_MS) }).catch((e) => {

@@ -648,7 +648,7 @@ const getPublication = defineTool({
             take: LOG_SHOWN,
             select: { createdAt: true, field: true, kind: true, message: true, user: { select: { name: true } } },
           },
-          channelCopy: { select: { readAt: true, photos: true, price: true, discount: true, installments: true, warranty: true, missingSince: true, flex: true, attributes: true } },
+          channelCopy: { select: { readAt: true, photos: true, price: true, discount: true, installments: true, warranty: true, missingSince: true, flex: true, attributes: true, details: true } },
           warranty: true,
           price: true,
           discount: true,
@@ -787,6 +787,14 @@ const getPublication = defineTool({
           }
         : {}),
       titulo: pub.title,
+      ...(() => {
+        // Solo informativo: no es una diferencia ni queda por subir.
+        const d = pub.channelCopy?.details;
+        const inChannel = d && typeof d === 'object' && !Array.isArray(d) ? (d as Record<string, unknown>).titleInChannel : null;
+        return typeof inChannel === 'string' && inChannel
+          ? { aviso_del_titulo: `El título del canal es «${inChannel}»: solo se diferencia del de la app en la medida que vende esta publicación. No es una diferencia: no queda por subir ni se trae del canal.` }
+          : {};
+      })(),
       descripcion: pub.description,
       // Lo último que se leyó del canal, con su fecha. Guardar datos de catálogo en la app no lo cambia: cambia cuando se suben y se vuelve a leer.
       atributos_en_el_canal: pub.channelCopy && !pub.channelCopy.missingSince ? safeList(parseNameValueList(pub.channelCopy.attributes)) : 'Sin leer del canal',

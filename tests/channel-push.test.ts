@@ -789,6 +789,30 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     expect((await pub('MLA1')).removedAttributes).toEqual([]);
   });
 
+  it('el título de la app con la medida y el del canal sin ella no es una diferencia: no se toca ningún lado', async () => {
+    const p = await pub('MLA1');
+    await db.productVariant.create({ data: { productId, sku: 'KA-STD', measure: 'STD', position: 0 } });
+    const attrs = items.MLA1.attributes as { id: string; name: string; value_name: string }[];
+    items.MLA1 = { ...items.MLA1, last_updated: '2026-12-03T10:00:00.000Z', attributes: [...attrs, { id: 'SELLER_SKU', name: 'SKU', value_name: 'KA-STD' }] };
+    await db.publication.update({ where: { id: p.id }, data: { title: 'Kit Embrague Ford Ka Std' } });
+    await readOne(db, { accountId, publicationId: p.id });
+    expect(await state('MLA1')).toEqual({ draft: [], choose: [], rejected: [] });
+    const after = await pub('MLA1');
+    // La app conserva su título y el del canal queda anotado aparte.
+    expect(after.title).toBe('Kit Embrague Ford Ka Std');
+    expect((after.channelCopy!.details as { titleInChannel: string }).titleInChannel).toBe('Kit Embrague Ford Ka');
+    // Con otra medida en el título de la app, sí es diferencia.
+    await db.publication.update({ where: { id: p.id }, data: { title: 'Kit Embrague Ford Ka 0.50' } });
+    items.MLA1 = { ...items.MLA1, last_updated: '2026-12-03T11:00:00.000Z' };
+    await readOne(db, { accountId, publicationId: p.id });
+    expect((await state('MLA1')).draft).toEqual(['title']);
+    // Con otra palabra cambiada, también.
+    await db.publication.update({ where: { id: p.id }, data: { title: 'Kit Embrague Ford Fiesta Std' } });
+    items.MLA1 = { ...items.MLA1, last_updated: '2026-12-03T12:00:00.000Z' };
+    await readOne(db, { accountId, publicationId: p.id });
+    expect((await state('MLA1')).draft).toEqual(['title']);
+  });
+
   it('el aviso automático de título sin subir queda marcado como resuelto cuando el título ya está en el canal', async () => {
     const { settleTitleNotices } = await import('@/lib/title-push-state');
     const p = await pub('MLA1');

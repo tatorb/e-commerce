@@ -35,6 +35,8 @@ import { channelPhotos, parseVariantListings } from '@/domain/media';
 import { channelQuantities } from '@/domain/quantities';
 import { parseMetrics, type Metrics } from '@/domain/measurements';
 import { parseNameValueList, type NameValue } from '@/domain/name-value';
+import { sameTitleBarMeasure } from '@/domain/title-measure';
+import { singleMeasure } from '@/lib/stock-plan';
 import { countReturns, parseRemovedAttributes, withoutRemoved } from '@/domain/removed-attributes';
 import { OPEN_STATUSES, TASK_TITLE_MAX } from '@/domain/tasks';
 import { stockTaskRecipients } from '@/lib/stock-task-recipients';
@@ -250,7 +252,7 @@ async function applyListing(
       attributes: true,
       removedAttributes: true,
       externalId: true,
-      product: { select: { accountId: true } },
+      product: { select: { accountId: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } },
       media: true,
       price: true,
       installments: true,
@@ -290,6 +292,20 @@ async function applyListing(
     quantity: channelQuantities(listing.quantity, listing.variations),
     warranty: listing.warranty ?? null,
   };
+  // El título de la app y el del canal que solo se diferencian en la medida que vende la publicación no son una
+  // diferencia: el canal muestra el nombre de la familia, sin la medida. No se toca ningún lado: para comparar vale
+  // el de la app, y el del canal queda guardado aparte para avisarlo.
+  // La medida sale de la publicación: la que tiene elegida, la del SKU que leyó el canal, o la única del producto.
+  const sold =
+    singleMeasure(p.product, { details: { skus: listing.skus } }, p.variantKey)?.measure ??
+    (p.product.variants.length === 1 ? p.product.variants[0].measure : null) ??
+    p.variantKey?.match(/(?:^| )medida:(\S+)/)?.[1] ??
+    null;
+  let titleInChannel: string | null = null;
+  if (app.title && channel.title && app.title.trim() !== channel.title.trim() && sameTitleBarMeasure(app.title, channel.title, sold)) {
+    titleInChannel = channel.title;
+    channel.title = app.title;
+  }
   const appPrints = fingerprintsOf(app);
   const channelPrints = fingerprintsOf(channel);
   // Un canal que no informa la garantía: del lado del canal queda vacía, para que la de la app se pueda subir.
@@ -300,6 +316,10 @@ async function applyListing(
   for (const field of ['installments', 'discount', 'warranty'] as const) {
     if (!lastAgreed[field] && app[field] !== null) lastAgreed[field] = channelPrints[field];
   }
+  // Antes los títulos solo se diferenciaban en la medida y ya no (cambió el de la app): si el canal sigue con el
+  // mismo título, el cambio es solo de la app y queda para subir, no para elegir.
+  const wasInChannel = p.channelCopy?.details && typeof p.channelCopy.details === 'object' && !Array.isArray(p.channelCopy.details) ? (p.channelCopy.details as Record<string, unknown>).titleInChannel : null;
+  if (titleInChannel === null && typeof wasInChannel === 'string' && channel.title !== null && channel.title.trim() === wasInChannel.trim()) lastAgreed.title = channelPrints.title;
   // Lo acordado de los datos de catálogo guardado con la comparación vieja pasa a la nueva, sin perder en qué estaba.
   if (p.channelCopy && isOldAttributesPrint(lastAgreed.attributes)) {
     const moved = upgradeAttributePrints({ app: app.attributes, channel: parseNameValueList(p.channelCopy.attributes), prints: {}, agreed: lastAgreed });
@@ -439,6 +459,8 @@ async function applyListing(
       factoryPackage: listing.factoryPackage ?? null,
       // El título ya se compara con el nombre de la familia: lo acordado es sobre ese.
       titleBasis: listing.channelFamilyName ? 'family' : null,
+      // El título que tiene el canal cuando solo le falta, o le sobra, la medida respecto del de la app.
+      titleInChannel,
       ...familyDetails(family, p.channelCopy?.details, ctx.now),
     },
     categoryId: listing.categoryId,
