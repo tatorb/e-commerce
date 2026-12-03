@@ -298,6 +298,8 @@ export type PushResult = {
   campaigns: CampaignOutcome[];
   // El SKU de la medida, si estaba en Por subir: si se mandó o por qué no.
   sku?: SkuOutcome;
+  // Lo que se subió bien pero con algo que quedó afuera: qué campos no fueron y por qué.
+  notes?: { field: FaceField; message: string }[];
   // Lo de la ficha que fue con los datos de catálogo, y lo que el canal no tomó al releerla.
   ficha?: { sent: FichaChange[]; notTaken: FichaChange[] };
 };
@@ -371,7 +373,7 @@ export async function pushDrafts(
 
   // Ya está en el canal: la cara del canal y lo acordado pasan a ser lo que se subió.
   // Si el canal lo guardó un poco distinto, la lectura de confirmación lo trae.
-  const accept = async (field: FaceField, value: string | NameValue[] | QuantityLine[] | Warranty, extra: Prisma.ChannelCopyUpdateInput = {}) => {
+  const accept = async (field: FaceField, value: string | NameValue[] | QuantityLine[] | Warranty, extra: Prisma.ChannelCopyUpdateInput = {}, note: string | null = null) => {
     const print = fingerprint(field, value);
     await db.$transaction(async (tx) => {
       const current = await tx.channelCopy.findUniqueOrThrow({ where: { publicationId: p.id }, select: { fingerprints: true, agreed: true, rejections: true } });
@@ -395,6 +397,8 @@ export async function pushDrafts(
           kind: 'SENT',
           before: (channel[field] ?? Prisma.JsonNull) as Prisma.InputJsonValue,
           after: value as Prisma.InputJsonValue,
+          // Se subió, con un aviso: lo que no fue y por qué. Una sola línea en el Registro.
+          message: note,
           userId: args.userId,
         },
       });
@@ -565,12 +569,20 @@ export async function pushDrafts(
         await reject(field, [e.message, ...problems].join(' '));
         continue;
       }
-      await accept(field, value, extra);
+      // Lo que quedó afuera de una subida que salió bien va como aviso de esa misma subida, no como un rechazo aparte.
+      const note = problems.length > 0 ? `No fueron: ${problems.join(' ')}` : null;
+      await accept(field, value, extra, note);
+      if (note) {
+        result.notes = [...(result.notes ?? []), { field, message: note }];
+        // Lo que no fue sigue en el borrador: su motivo queda a la vista en Por subir, sin otra línea en el Registro.
+        const rejections = parseRejections(copy.rejections);
+        rejections[field] = { message: problems.join(' '), at: now.toISOString(), fingerprint: appPrints[field] };
+        await db.channelCopy.update({ where: { publicationId: p.id }, data: { rejections } });
+        copy.rejections = rejections;
+      }
       if (field === 'price' && Number(app.discount) > 0) resendDiscount = true;
       // Con otro precio u otra forma de cobro en el canal, el almanaque de promociones del producto se rearma en la próxima corrida.
       if (field === 'price' || field === 'installments') await db.productPromotion.updateMany({ where: { productId: p.productId, mode: 'AUTO' }, data: { replanAt: now } });
-      // Lo que quedó sin subir de los datos de catálogo, con su motivo.
-      if (problems.length > 0) await reject(field, problems.join(' '));
     }
   } catch (e) {
     // Si se cortó la conexión con el canal, lo que se estaba subiendo también queda anotado.

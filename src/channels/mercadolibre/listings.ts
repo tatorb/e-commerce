@@ -1,4 +1,5 @@
 import type { ChannelStatus } from '@/generated/prisma/enums';
+import { INTERNAL_ATTRIBUTE_IDS } from '@/domain/attribute-values';
 import { BULK_MAX, MercadoLibreRequestError, mlGet, readItems } from './http';
 import { mercadolibreCatalog } from './catalog';
 import type { ChannelFamily, ChannelListing, ChannelListings, ChannelPackage, ListingStatus } from '../listings-types';
@@ -49,6 +50,8 @@ const PART_NUMBER = 'PART_NUMBER';
 const ORIGIN = 'ORIGIN';
 const SELLER_SKU = 'SELLER_SKU';
 const PACKAGE_IDS = ['PACKAGE_HEIGHT', 'PACKAGE_WIDTH', 'PACKAGE_LENGTH', 'PACKAGE_WEIGHT'];
+// Los datos internos de Mercado Libre: no son del formulario de ninguna categoría y no se traen.
+const INTERNAL_IDS = new Set<string>(INTERNAL_ATTRIBUTE_IDS);
 
 type Obj = Record<string, unknown>;
 
@@ -216,7 +219,7 @@ export function parseItem(item: Obj): ChannelListing {
     const value = attributeValue(a);
     if (!id || !value) continue;
     // El empaque que calcula Mercado Libre no es un dato para cargar: va aparte.
-    if (PACKAGE_IDS.includes(id)) continue;
+    if (PACKAGE_IDS.includes(id) || INTERNAL_IDS.has(id)) continue;
     if (id === BRAND) brand = value;
     else if (id === PART_NUMBER) partNumber = value;
     else if (id === ORIGIN) origin = value;

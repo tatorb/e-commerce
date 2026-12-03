@@ -1,3 +1,4 @@
+import { attributeValueKey, isInternalAttribute } from './attribute-values';
 import { cleanText } from './content';
 import { channelPhotos, orderedMeasures, parseMedia, parseVariations, photoKey, photoVariants, variantPhotos, type PhotoRef } from './media';
 import { formatPercent, formatPrice } from './money';
@@ -155,8 +156,10 @@ function normalized(field: FaceField, value: FaceValues[FaceField]): string {
     return [...lines, ...orders].join('\n');
   }
   if (field === 'attributes') {
+    // Los datos internos del canal no cuentan, y un número con unidad se compara en su unidad base.
     return (value as NameValue[])
-      .map((a) => `${oneSpace(a.name).toLowerCase()}=${oneSpace(a.value)}`)
+      .filter((a) => !isInternalAttribute(a.name))
+      .map((a) => `${oneSpace(a.name).toLowerCase()}=${attributeValueKey(a.value)}`)
       .filter((line) => !line.endsWith('='))
       .sort()
       .join('\n');
@@ -198,10 +201,51 @@ function hash(text: string): string {
   return `${(h2 >>> 0).toString(36)}${(h1 >>> 0).toString(36)}.${text.length.toString(36)}`;
 }
 
+// La huella de los datos de catálogo lleva esta marca desde que no cuentan los datos internos del canal y los
+// números con unidad se comparan en su unidad base. Una huella sin la marca es de la comparación vieja.
+const ATTRIBUTES_MARK = 'a2:';
+
 export function fingerprint(field: FaceField, value: FaceValues[FaceField]): string {
   if ((field === 'photos' || field === 'quantity' || field === 'warranty') && value === null) return FOLLOW;
   const text = normalized(field, value);
+  if (text === '') return EMPTY;
+  return field === 'attributes' ? `${ATTRIBUTES_MARK}${hash(text)}` : hash(text);
+}
+
+/** La huella de los datos de catálogo como se sacaba antes: para reconocer lo guardado con la comparación vieja. */
+function oldAttributesPrint(value: NameValue[]): string {
+  const text = value
+    .map((a) => `${oneSpace(a.name).toLowerCase()}=${oneSpace(a.value)}`)
+    .filter((line) => !line.endsWith('='))
+    .sort()
+    .join('\n');
   return text === '' ? EMPTY : hash(text);
+}
+
+/** Si una huella guardada de los datos de catálogo es de la comparación vieja. */
+export const isOldAttributesPrint = (print: string | undefined): boolean => print !== undefined && print !== EMPTY && !print.startsWith(ATTRIBUTES_MARK);
+
+/**
+ * Pasa a la comparación nueva las huellas guardadas de los datos de catálogo, sin perder en qué estaba: lo acordado
+ * que coincidía con el canal o con la app sigue coincidiendo. Lo acordado que no coincidía con ninguno sigue sin
+ * coincidir. Null si ya estaban al día.
+ */
+export function upgradeAttributePrints(args: {
+  app: NameValue[];
+  channel: NameValue[];
+  prints: Fingerprints;
+  agreed: Fingerprints;
+  rejected?: string;
+}): { print: string; agreed: string | undefined; rejected: string | undefined } | null {
+  const { prints, agreed } = args;
+  if (!isOldAttributesPrint(prints.attributes) && !isOldAttributesPrint(agreed.attributes) && !isOldAttributesPrint(args.rejected)) return null;
+  const move = (old: string | undefined): string | undefined => {
+    if (!isOldAttributesPrint(old)) return old;
+    if (old === oldAttributesPrint(args.channel)) return fingerprint('attributes', args.channel);
+    if (old === oldAttributesPrint(args.app)) return fingerprint('attributes', args.app);
+    return `${ATTRIBUTES_MARK}${old}`;
+  };
+  return { print: fingerprint('attributes', args.channel), agreed: move(agreed.attributes), rejected: move(args.rejected) };
 }
 
 export function fingerprintsOf(values: FaceValues): Record<FaceField, string> {
@@ -345,6 +389,8 @@ export function faceSummary(
   const { channel, agreed } = storedPrints(copy);
   const rejections = parseRejections(copy.rejections);
   for (const field of FACE_FIELDS) {
+    // Una huella de la comparación vieja no se puede comparar con la de ahora: espera a que se pase a la nueva.
+    if (field === 'attributes' && (isOldAttributesPrint(channel.attributes) || isOldAttributesPrint(agreed.attributes))) continue;
     const state = fieldState(app[field], channel[field] ?? EMPTY, agreed[field]);
     if (state === 'draft') {
       summary.draft.push(field);
@@ -368,18 +414,18 @@ export type AttributeDiff = {
   removed: NameValue[];
 };
 
-/** Qué datos de catálogo de la app son distintos de los del canal. */
+/** Qué datos de catálogo de la app son distintos de los del canal. Los datos internos del canal no cuentan. */
 export function attributeDiff(app: NameValue[], channel: NameValue[]): AttributeDiff {
   const theirs = new Map(channel.map((a) => [attributeKey(a.name), a]));
   const ours = new Set(app.map((a) => attributeKey(a.name)));
   const diff: AttributeDiff = { changed: [], added: [], removed: [] };
   for (const a of app) {
-    if (!a.value.trim()) continue;
+    if (!a.value.trim() || isInternalAttribute(a.name)) continue;
     const other = theirs.get(attributeKey(a.name));
     if (!other) diff.added.push(a);
-    else if (oneSpace(other.value) !== oneSpace(a.value)) diff.changed.push({ name: a.name, from: other.value, to: a.value });
+    else if (attributeValueKey(other.value) !== attributeValueKey(a.value)) diff.changed.push({ name: a.name, from: other.value, to: a.value });
   }
-  for (const a of channel) if (!ours.has(attributeKey(a.name))) diff.removed.push(a);
+  for (const a of channel) if (!ours.has(attributeKey(a.name)) && !isInternalAttribute(a.name)) diff.removed.push(a);
   return diff;
 }
 

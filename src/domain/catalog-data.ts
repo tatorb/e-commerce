@@ -1,3 +1,4 @@
+import { attributeValueKey } from './attribute-values';
 import type { NameValue } from './name-value';
 
 // Datos de catálogo: los campos del formulario de un canal para la categoría
@@ -271,7 +272,8 @@ export function readCatalogValues(fields: CatalogField[], attributes: NameValue[
 
 /** Si el valor de un campo en la app es distinto del leído del canal. Sin importar mayúsculas, acentos ni espacios de más; vacío de los dos lados es igual. */
 export function differsFromChannel(app: string | null | undefined, channel: string | null | undefined): boolean {
-  const plain = (v: string | null | undefined) => normalizeText((v ?? '').replace(/\s+/g, ' ').trim());
+  // Un número con unidad se compara en su unidad base: "62 mm" y "6.2 cm" son lo mismo.
+  const plain = (v: string | null | undefined) => normalizeText(attributeValueKey(v ?? ''));
   return plain(app) !== plain(channel);
 }
 

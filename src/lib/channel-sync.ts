@@ -18,7 +18,11 @@ import {
   installmentsText,
   familyTitleAgreement,
   fingerprint,
+  isOldAttributesPrint,
+  parseFingerprints,
+  parseRejections,
   planFaces,
+  upgradeAttributePrints,
   priceText,
   storedPrints,
   type FaceField,
@@ -29,7 +33,7 @@ import { familyDetails, needsFamilyRead, titleWithoutMeasure } from '@/domain/fa
 import { channelPhotos, parseVariantListings } from '@/domain/media';
 import { channelQuantities } from '@/domain/quantities';
 import { parseMetrics, type Metrics } from '@/domain/measurements';
-import type { NameValue } from '@/domain/name-value';
+import { parseNameValueList, type NameValue } from '@/domain/name-value';
 import { isUniqueViolation } from '@/domain/publications';
 import { listingAttributeIds, listingAttributes } from '@/importers/channel-listings';
 import { withAccessToken } from '@/lib/connections';
@@ -229,6 +233,7 @@ async function applyListing(
           discountSentAt: true,
           details: true,
           categoryId: true,
+          attributes: true,
         },
       },
     },
@@ -256,6 +261,11 @@ async function applyListing(
   // Las cuotas, el descuento y la garantía que se decidieron en la app antes de conocer los del canal quedan para subir.
   for (const field of ['installments', 'discount', 'warranty'] as const) {
     if (!lastAgreed[field] && app[field] !== null) lastAgreed[field] = channelPrints[field];
+  }
+  // Lo acordado de los datos de catálogo guardado con la comparación vieja pasa a la nueva, sin perder en qué estaba.
+  if (p.channelCopy && isOldAttributesPrint(lastAgreed.attributes)) {
+    const moved = upgradeAttributePrints({ app: app.attributes, channel: parseNameValueList(p.channelCopy.attributes), prints: {}, agreed: lastAgreed });
+    if (moved) lastAgreed.attributes = moved.agreed;
   }
   // Traída del canal: lo de la app salió del canal, así que lo que cambió antes
   // de la primera lectura es un cambio de la app, para subir, y no algo para elegir.
@@ -660,7 +670,44 @@ async function countNewInChannel(db: Db, storeId: string, listings: NonNullable<
  * Lo que corre la tarea programada: sigue o empieza la pasada de cada tienda
  * conectada, hasta que se acabe el tiempo. pending dice si quedó algo por leer.
  */
+/**
+ * Pasa a la comparación nueva las huellas de los datos de catálogo guardadas con la vieja, de a tandas, sin leer el
+ * canal: con lo que la app ya tiene guardado de cada lado. Devuelve cuántas pasó y si quedan.
+ */
+export async function upgradeCatalogPrints(db: Db, opts: { limit?: number; budgetMs?: number } = {}): Promise<{ upgraded: number; pending: boolean }> {
+  const started = Date.now();
+  const limit = opts.limit ?? 2000;
+  // Vieja: una huella de datos de catálogo que no está vacía y no lleva la marca de la comparación nueva.
+  const rows = await db.$queryRaw<{ publicationId: string }[]>`
+    SELECT "publicationId" FROM channel_copies
+    WHERE (COALESCE(fingerprints->>'attributes', '') <> '' AND fingerprints->>'attributes' NOT LIKE 'a2:%')
+       OR (COALESCE(agreed->>'attributes', '') <> '' AND agreed->>'attributes' NOT LIKE 'a2:%')
+    LIMIT ${limit + 1}`;
+  let upgraded = 0;
+  for (const { publicationId } of rows.slice(0, limit)) {
+    if (opts.budgetMs !== undefined && Date.now() - started > opts.budgetMs) return { upgraded, pending: true };
+    await db.$transaction(async (tx) => {
+      const copy = await tx.channelCopy.findUnique({ where: { publicationId }, select: { attributes: true, fingerprints: true, agreed: true, rejections: true, publication: { select: { attributes: true } } } });
+      if (!copy) return;
+      const prints = parseFingerprints(copy.fingerprints);
+      const agreed = parseFingerprints(copy.agreed);
+      const rejections = parseRejections(copy.rejections);
+      const moved = upgradeAttributePrints({ app: parseNameValueList(copy.publication.attributes), channel: parseNameValueList(copy.attributes), prints, agreed, rejected: rejections.attributes?.fingerprint });
+      if (!moved) return;
+      if (rejections.attributes && moved.rejected) rejections.attributes.fingerprint = moved.rejected;
+      await tx.channelCopy.update({
+        where: { publicationId },
+        data: { fingerprints: { ...prints, attributes: moved.print }, agreed: { ...agreed, ...(moved.agreed !== undefined ? { attributes: moved.agreed } : {}) }, rejections },
+      });
+    });
+    upgraded++;
+  }
+  return { upgraded, pending: rows.length > limit };
+}
+
 export async function syncAllStores(db: Db, opts: { budgetMs: number; now?: () => Date }): Promise<{ pending: boolean; stores: SyncProgress[] }> {
+  // Antes de leer nada: lo guardado con la comparación vieja de los datos de catálogo pasa a la nueva.
+  await upgradeCatalogPrints(db, { budgetMs: Math.min(20_000, opts.budgetMs / 3) }).catch((e) => console.error('Sincronización: no se pudieron pasar las huellas de los datos de catálogo.', e instanceof Error ? e.message : e));
   const clock = opts.now ?? (() => new Date());
   const started = clock().getTime();
   const out: SyncProgress[] = [];

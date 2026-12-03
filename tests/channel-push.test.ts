@@ -679,8 +679,14 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     });
     const result = await pushDrafts(db, { accountId, publicationId: p.id, userId: null });
     expect(result.sent).toEqual(['attributes']);
-    expect(result.rejected[0].message).toContain('«Largo del cable» no es un campo de la categoría en Mercado Libre.');
-    expect(result.rejected[0].message).toContain('«Color» está en Mercado Libre y no en la app');
+    // Se subió: lo que no fue va como aviso de esa subida, no como un rechazo aparte.
+    expect(result.rejected).toEqual([]);
+    expect(result.notes?.[0].message).toContain('«Largo del cable» no es un campo de la categoría en Mercado Libre.');
+    expect(result.notes?.[0].message).toContain('«Color» está en Mercado Libre y no en la app');
+    // En el Registro, una sola línea: se subió, con el aviso.
+    const log = await db.channelSyncChange.findMany({ where: { publicationId: p.id, field: 'attributes', kind: { in: ['SENT', 'REJECTED'] } } });
+    expect(log.map((l) => l.kind)).toEqual(['SENT']);
+    expect(log[0].message).toContain('No fueron: «Largo del cable»');
     expect(writes.map((w) => w.body)).toEqual([{ attributes: [{ id: 'CLUTCH_TYPE', value_name: 'Bidisco' }] }]);
     // Lo que se subió ya está en los dos lados; lo demás sigue en el borrador, con su motivo.
     const after = await state('MLA1');

@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { applyRenames, planRenames, ProductNameError, setTypeShortName, type RenamePlan } from '@/lib/product-names';
+import { cleanInternalCatalogData } from '@/lib/catalog-clean';
+import { INTERNAL_ATTRIBUTE_NAMES } from '@/domain/attribute-values';
 import { McpToolError, accountArg, defineTool, resolveAccount } from './tool';
 
 // El nombre de los productos (el de la ficha, no el título de la publicación),
@@ -69,4 +71,31 @@ const renameProductsTool = defineTool({
   },
 });
 
-export const PRODUCT_NAME_TOOLS = [renameProductsTool];
+const cleanInternalDataTool = defineTool({
+  name: 'clean_internal_catalog_data',
+  section: 'publicaciones',
+  title: 'Limpiar datos internos del canal',
+  description: `Saca de los datos de catálogo guardados en la app los datos internos del canal, que quedaron de importaciones viejas o de copiar datos entre publicaciones: ${INTERNAL_ATTRIBUTE_NAMES.slice(0, 7).join(', ')}. No son campos del formulario de ninguna categoría y el canal no los acepta al subir; el empaque que se carga es el "del seller". Solo toca la app, nunca el canal. Aunque no se limpien, no se suben ni cuentan como diferencia en Sincronización. Con solo_contar (así viene) no borra nada: dice cuántas publicaciones los tienen, cuántas tiene cada dato y unos ejemplos. Mostrale eso a la persona y esperá que confirme antes de mandar solo_contar false.`,
+  input: z.object({
+    cuenta: accountArg,
+    solo_contar: z.boolean().optional().describe('true (así viene) = no borra nada, muestra qué borraría. false = los borra de la app.'),
+  }),
+  readOnly: false,
+  destructive: true,
+  async run(ctx, args) {
+    const account = await resolveAccount(ctx, args.cuenta);
+    const dryRun = args.solo_contar !== false;
+    const r = await cleanInternalCatalogData(ctx.db, { accountId: account.id, dryRun });
+    return {
+      cuenta: account.slug,
+      solo_contar: dryRun,
+      mensaje: dryRun ? 'No se borró nada.' : `Se sacaron ${r.values} datos internos de ${r.publications} publicaciones, solo en la app.`,
+      publicaciones: r.publications,
+      datos: r.values,
+      por_dato: r.byName.map((b) => ({ dato: b.name, publicaciones: b.publications })),
+      ejemplos: r.examples.map((e) => ({ publicacion: e.externalId ?? e.id, titulo: e.title, datos: e.names })),
+    };
+  },
+});
+
+export const PRODUCT_NAME_TOOLS = [renameProductsTool, cleanInternalDataTool];

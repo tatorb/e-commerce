@@ -205,6 +205,7 @@ function pushFieldTool(field: Field) {
             ...base,
             resultado: sent ? t.it : 'rechazado',
             ...(rejected ? { motivo: rejected.message } : {}),
+            ...(r.notes?.some((n) => n.field === field) ? { aviso: r.notes.filter((n) => n.field === field).map((n) => n.message).join(' ') } : {}),
             confirmado_en_el_canal: r.confirmed,
             ...(r.ficha
               ? {
