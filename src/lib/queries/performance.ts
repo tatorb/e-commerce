@@ -4,6 +4,7 @@ import type { ChannelStatus } from '@/generated/prisma/enums';
 import { latestMetrics } from '@/domain/measurements';
 import { copySkus } from '@/domain/stock';
 import { singleMeasure } from '@/lib/stock-plan';
+import { VISIT_FIRST_READ_DAYS, VISIT_HISTORY_DAYS } from '@/domain/visits';
 import { conversionPct, CORRECTION_FIELDS, lightOf, LIGHT_ORDER, PERIODS, TREND_WEEKS, weeklyVisits, type Light, type Period } from '@/domain/performance';
 
 // Lo que muestra Rendimiento de publicaciones: por publicación, las visitas y
@@ -65,8 +66,11 @@ export type PerformanceRow = {
   visits: number | null;
   sales: number;
   conversion: number | null;
-  // Lo mismo en el período anterior del mismo largo. Visitas null si no están leídas todas las de ese período.
+  // Lo mismo en el período anterior del mismo largo. Visitas null si no se sabe: la app no llegó a leer esos días.
+  // Los días en los que la publicación todavía no existía cuentan como cero.
   previous: { visits: number | null; sales: number; conversion: number | null };
+  // Las visitas del período anterior que hay guardadas, aunque falten días: lo que suma al total del grupo.
+  previousVisitsRead: number;
   // Las visitas por semana de las últimas 8 semanas, de la más vieja a la actual. Null sin visitas por día leídas.
   weeks: { from: string; visits: number | null }[] | null;
   light: Light;
@@ -197,14 +201,21 @@ export async function loadPerformance(db: Db, accountId: string, f: PerformanceF
   ]);
 
   const correctedSince = new Date(now.getTime() - 30 * DAY);
+  // Igual que en la lectura de visitas: a las que tienen guardado desde hace poco se les pide cada día todo lo que da el canal.
+  const backfillBefore = new Date(now.getTime() - (VISIT_HISTORY_DAYS + 14) * DAY);
   let rows: PerformanceRow[] = publications.map((p) => {
     const fallback = f.period === 90 ? latestMetrics(p.measurements).visits_90d : undefined;
     const v = p.visitsReadAt ? (visits.get(p.id) ?? 0) : typeof fallback === 'number' ? fallback : null;
     const sales = units.get(`${p.storeId}:${p.externalId}`) ?? 0;
     const prevSales = prevUnits.get(`${p.storeId}:${p.externalId}`) ?? 0;
-    // Las visitas del período anterior cuentan solo si están leídos todos sus días.
+    // Las visitas del período anterior se saben si la app tiene guardado desde antes de que empiece, o si ya le pidió
+    // al canal todo lo que da hacia atrás y eso alcanza a cubrirlo: los días que el canal no devolvió son de cuando la
+    // publicación no existía o no tenía visitas, y cuentan como cero. No se saben si nunca se leyó, o si el período
+    // empieza antes de lo que da el canal.
     const first = firstDays.get(p.id);
-    const pv = p.visitsReadAt && first && first <= prevFromDay ? (prevVisits.get(p.id) ?? 0) : null;
+    const askedAll = p.visitsReadAt !== null && (!first || first > backfillBefore) && prevFromDay.getTime() >= p.visitsReadAt.getTime() - (VISIT_FIRST_READ_DAYS - 1) * DAY;
+    const read = prevVisits.get(p.id) ?? 0;
+    const pv = p.visitsReadAt && ((first && first <= prevFromDay) || askedAll) ? read : null;
     return {
       id: p.id,
       title: p.title,
@@ -217,6 +228,7 @@ export async function loadPerformance(db: Db, accountId: string, f: PerformanceF
       sales,
       conversion: conversionPct(v, sales),
       previous: { visits: pv, sales: prevSales, conversion: conversionPct(pv, prevSales) },
+      previousVisitsRead: read,
       weeks: p.visitsReadAt ? weeklyVisits(trend.get(p.id) ?? [], yesterday) : null,
       light: lightOf(v, sales),
       lastCorrection: corrections.get(p.id) ?? null,
@@ -247,14 +259,22 @@ export async function loadPerformance(db: Db, accountId: string, f: PerformanceF
 
   const totalVisits = rows.reduce((s, r) => s + (r.visits ?? 0), 0);
   const totalSales = rows.reduce((s, r) => s + r.sales, 0);
-  // El período anterior, de las mismas publicaciones. Las visitas se comparan
-  // solo entre las que tienen el dato en los dos períodos, para que sea parejo.
-  const both = rows.filter((r) => r.visits !== null && r.previous.visits !== null);
-  const previousVisits = both.length > 0 ? both.reduce((s, r) => s + (r.previous.visits ?? 0), 0) : null;
-  const comparableVisits = both.length > 0 ? both.reduce((s, r) => s + (r.visits ?? 0), 0) : null;
+  // El período anterior, del grupo completo: todo lo filtrado en los dos períodos. Una publicación nueva suma cero
+  // antes y lo suyo ahora. incomplete: las que tienen visitas ahora y de las que no se sabe el período anterior
+  // entero; suman lo que haya guardado y el total anterior queda como piso.
+  const incomplete = rows.filter((r) => r.visits !== null && r.previous.visits === null).length;
+  const anyKnown = rows.some((r) => r.previous.visits !== null);
+  const previousVisits = anyKnown ? rows.reduce((s, r) => s + r.previousVisitsRead, 0) : null;
   const previousSales = rows.reduce((s, r) => s + r.previous.sales, 0);
-  const previousConversion = both.length > 0 ? conversionPct(previousVisits, both.reduce((s, r) => s + r.previous.sales, 0)) : null;
-  const comparableConversion = both.length > 0 ? conversionPct(comparableVisits, both.reduce((s, r) => s + r.sales, 0)) : null;
+  const previousConversion = conversionPct(previousVisits, previousSales);
+  // De dónde viene la diferencia: de las que antes no tenían ninguna visita (nuevas o sin movimiento) y de las que ya tenían.
+  const fresh = rows.filter((r) => r.previous.visits === 0 && (r.visits ?? 0) > 0);
+  const standing = rows.filter((r) => (r.previous.visits ?? 0) > 0);
+  const sum = (list: PerformanceRow[], pick: (r: PerformanceRow) => number) => list.reduce((s, r) => s + pick(r), 0);
+  const split = {
+    fresh: { publications: fresh.length, visits: sum(fresh, (r) => r.visits ?? 0) },
+    standing: { publications: standing.length, visits: sum(standing, (r) => r.visits ?? 0), previousVisits: sum(standing, (r) => r.previous.visits ?? 0) },
+  };
   // Los datos son tan nuevos como la lectura más vieja de las dos: visitas y ventas.
   const visitsAt = publications.reduce<Date | null>((m, p) => (p.visitsReadAt && (!m || p.visitsReadAt > m) ? p.visitsReadAt : m), null);
   const salesAt = readers.reduce<Date | null>((m, r) => (r.readAt && (!m || r.readAt > m) ? r.readAt : m), null);
@@ -267,11 +287,8 @@ export async function loadPerformance(db: Db, accountId: string, f: PerformanceF
       visits: totalVisits,
       sales: totalSales,
       conversion: conversionPct(totalVisits, totalSales),
-      // comparableVisits: las visitas de ahora de las mismas publicaciones que tienen las de antes.
-      // publications: cuántas tienen las visitas de los dos períodos. Si no son
-      // todas, las visitas y la conversión se comparan solo entre esas:
-      // comparableVisits y comparableConversion son las de ahora de esas mismas.
-      previous: { visits: previousVisits, comparableVisits, sales: previousSales, conversion: previousConversion, comparableConversion, publications: both.length },
+      // El período anterior del grupo completo. incomplete: cuántas publicaciones no tienen ese período entero leído.
+      previous: { visits: previousVisits, sales: previousSales, conversion: previousConversion, incomplete, split },
     },
     // Cuántas todavía no tienen las visitas por día leídas.
     withoutVisits: rows.filter((r) => r.visits === null).length,

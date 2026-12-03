@@ -128,9 +128,9 @@ export default async function PerformancePage({ params, searchParams }: { params
   };
   // Lo mismo, en los días anteriores: para comparar las cifras de arriba.
   const prev = data.totals.previous;
-  // No todas tienen las visitas del período anterior: se compara entre las que sí.
-  const partial = prev.publications > 0 && prev.publications < data.totals.count - data.withoutVisits;
-  const same = `las ${num(prev.publications)} con visitas de los dos períodos`;
+  // De dónde viene la diferencia de visitas: de las que antes no tenían ninguna y de las que ya tenían.
+  const { fresh, standing } = prev.split;
+  const signed = (n: number) => `${n > 0 ? '+' : n < 0 ? '−' : ''}${num(Math.abs(n))}`;
   const head = (sort: Sort) => ({ href: sortHref(sort), active: f.sort === sort, dir: f.dir });
 
   return (
@@ -187,28 +187,29 @@ export default async function PerformancePage({ params, searchParams }: { params
             <Figure
               label={`visitas en ${f.period} días`}
               value={num(data.totals.visits)}
-              change={countChange(prev.comparableVisits, prev.visits)}
+              change={countChange(data.totals.visits, prev.visits)}
               previous={prev.visits === null ? 'sin dato' : num(prev.visits)}
-              compared={partial && prev.visits !== null && prev.comparableVisits !== null ? `${num(prev.comparableVisits)} contra ${num(prev.visits)}, en ${same}` : undefined}
             />
             <Figure label={`unidades vendidas en ${f.period} días`} value={num(data.totals.sales)} change={countChange(data.totals.sales, prev.sales)} previous={num(prev.sales)} />
             <Figure
               label="conversión del grupo"
               value={pct(data.totals.conversion)}
-              change={pointsChange(partial ? prev.comparableConversion : data.totals.conversion, prev.conversion)}
+              change={pointsChange(data.totals.conversion, prev.conversion)}
               previous={pct(prev.conversion)}
-              compared={partial && prev.conversion !== null ? `${pct(prev.comparableConversion)} contra ${pct(prev.conversion)}, en ${same}` : undefined}
             />
           </div>
         </Card>
 
         <p className="text-xs text-muted-foreground">
-          Cada cifra se compara con los {f.period} días anteriores.
-          {partial
-            ? ` De ${num(data.totals.count - prev.publications)} publicaciones todavía no hay visitas de esos días, porque se empezaron a leer después: las visitas y la conversión se comparan solo entre las ${num(prev.publications)} que tienen los dos períodos.`
-            : prev.publications === 0
-              ? ' Todavía no hay visitas leídas de esos días: las visitas y la conversión no se pueden comparar.'
+          Cada cifra es de todas las publicaciones del filtro y se compara con los {f.period} días anteriores de esas mismas. Las que antes no existían cuentan como cero en esos días.
+          {prev.visits === null
+            ? ' Todavía no hay visitas leídas de esos días: las visitas y la conversión no se pueden comparar.'
+            : prev.incomplete > 0
+              ? ` De ${plural(prev.incomplete, 'publicación', 'publicaciones')} no se sabe el período anterior entero, porque Mercado Libre da las visitas de hasta 150 días atrás: suman lo que hay guardado, así que el número de antes puede ser más alto y la suba, menor.`
               : ''}
+          {prev.visits !== null && (fresh.publications > 0 || standing.publications > 0)
+            ? ` De la diferencia de visitas, ${signed(fresh.visits)} son de ${plural(fresh.publications, 'publicación que antes no tenía', 'publicaciones que antes no tenían')} ninguna visita, nuevas o sin movimiento, y ${signed(standing.visits - standing.previousVisits)} de las ${num(standing.publications)} que ya tenían: ${num(standing.visits)} contra ${num(standing.previousVisits)}.`
+            : ''}
         </p>
 
         {data.withoutVisits > 0 ? (

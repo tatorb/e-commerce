@@ -227,19 +227,32 @@ describe.skipIf(!url)('rendimiento en la base', () => {
       ['MLA1000000002', 80, 0, 0, 'orange'],
       ['MLA1000000001', 12, 2, 16.7, 'green'],
     ]);
-    // El período anterior: sin todas sus visitas leídas, solo las ventas.
-    expect(d.rows[1].previous).toEqual({ visits: null, sales: 1, conversion: null });
+    // El período anterior: al canal ya se le pidió todo lo que da hacia atrás, así que se sabe. Los días sin dato son cero.
+    expect(d.rows[1].previous).toEqual({ visits: 40, sales: 1, conversion: 2.5 });
+    // B no tenía visitas antes: cuenta como cero, no como sin dato.
+    expect(d.rows[0].previous).toEqual({ visits: 0, sales: 0, conversion: null });
     // Las últimas 8 semanas de visitas, la actual al final.
     expect(d.rows[1].weeks?.map((w) => w.visits)).toEqual([40, null, null, null, null, 5, null, 7]);
     expect(d.rows[1].lastCorrection).toEqual({ at: ago(5), fields: expect.arrayContaining(['title', 'price']) });
     expect(d.rows[1].lastCorrection?.fields).toHaveLength(2);
     expect(d.rows[0].lastCorrection).toBeNull();
-    // Del período anterior no hay visitas leídas: no hay con qué comparar las visitas ni la conversión.
-    expect(d.totals).toEqual({ count: 2, visits: 92, sales: 2, conversion: 2.2, previous: { visits: null, comparableVisits: null, sales: 1, conversion: null, comparableConversion: null, publications: 0 } });
+    // El grupo completo en los dos períodos: 92 visitas contra 40. De la diferencia, 80 son de la que antes no tenía
+    // ninguna visita y las otras 12 contra 40 de la que ya tenía.
+    expect(d.totals).toEqual({
+      count: 2,
+      visits: 92,
+      sales: 2,
+      conversion: 2.2,
+      previous: { visits: 40, sales: 1, conversion: 2.5, incomplete: 0, split: { fresh: { publications: 1, visits: 80 }, standing: { publications: 1, visits: 12, previousVisits: 40 } } },
+    });
+    // Con 90 días, el período anterior empieza antes de lo que da el canal: no se sabe entero, y se avisa de cuántas.
+    const d90 = await load({ periodo: '90' });
+    expect(d90.rows.every((r) => r.previous.visits === null)).toBe(true);
+    expect(d90.totals.previous).toMatchObject({ visits: null, incomplete: 2 });
     expect(d.updatedAt).toEqual(ago(0.1));
     expect(d.options.brands).toEqual(['Otra marca', 'Persan']);
 
-    // Con el período anterior leído entero: visitas, ventas y conversión para comparar.
+    // Con un día guardado de antes de que empiece el período anterior, sigue igual.
     await visit(a.id, 59, 0);
     expect((await load()).rows.find((r) => r.id === a.id)?.previous).toEqual({ visits: 40, sales: 1, conversion: 2.5 });
     // 60 días: entran las visitas y la venta de hace 45 y 50 días.
