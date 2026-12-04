@@ -385,7 +385,7 @@ async function applyListing(
   }
   // Para elegir es solo cuando cambió en los dos lados. Si lo acordado ya no se reconoce, se mira qué pasó de verdad:
   // el último valor que quedó igual en los dos lados (lo último que se subió, se trajo o se eligió, del Registro). Si
-  // el canal sigue con ese, el cambio es solo de la app y queda por subir; si la app sigue con ese, llega del canal.
+  // el canal sigue con ese, el cambio es solo de la app y queda por subir.
   // Y si la app solo sumó datos que el canal no tiene, sin ninguno con otro valor ni ninguno de menos, tampoco hay
   // nada que elegir: queda por subir.
   // También cuando no hay nada acordado guardado: pasa en las que creó la app.
@@ -398,8 +398,9 @@ async function applyListing(
     });
     const settled = last ? fingerprint('attributes', parseNameValueList(last.after)) : null;
     const d = attributeDiff(app.attributes, channel.attributes);
+    // Nunca al revés: aunque la app siga con lo último acordado, lo que cambió en el canal no se trae solo en este
+    // caso dudoso. Queda para elegir, así no se pisa lo que la app tiene cargado.
     if (settled !== null && settled === channelPrints.attributes) lastAgreed.attributes = channelPrints.attributes;
-    else if (settled !== null && settled === appPrints.attributes) lastAgreed.attributes = appPrints.attributes;
     else if (d.changed.length === 0 && d.removed.length === 0 && d.added.length > 0) lastAgreed.attributes = channelPrints.attributes;
   }
   const plans = planFaces(appPrints, channelPrints, lastAgreed);
@@ -833,7 +834,38 @@ export async function upgradeCatalogPrints(db: Db, opts: { budgetMs?: number; pu
   }
 }
 
+// El 4/12/2026, entre estas horas, una regla que duró minutos trajo del canal datos de catálogo que estaban para
+// elegir y pisó los de la app. Esas tomas se deshacen: vuelve lo que tenía la app y queda para elegir.
+const MISTAKEN_TAKES = { from: new Date('2026-12-04T14:27:00Z'), to: new Date('2026-12-04T15:30:00Z') };
+
+/** Deshace las tomas de datos de catálogo hechas por error en esa ventana. Devuelve cuántas deshizo. */
+export async function undoMistakenTakes(db: Db): Promise<number> {
+  const events = await db.channelSyncChange.findMany({
+    where: { field: 'attributes', kind: 'TAKEN', createdAt: { gte: MISTAKEN_TAKES.from, lte: MISTAKEN_TAKES.to } },
+    orderBy: { createdAt: 'asc' },
+    select: { id: true, publicationId: true, before: true, after: true },
+  });
+  let undone = 0;
+  for (const e of events) {
+    const pub = await db.publication.findUnique({ where: { id: e.publicationId }, select: { attributes: true, channelCopy: { select: { agreed: true } } } });
+    if (!pub) continue;
+    const before = parseNameValueList(e.before);
+    // Solo si la app sigue con lo que trajo: si después alguien lo cambió, no se toca. Y si ya se deshizo, tampoco.
+    if (before.length === 0 || fingerprint('attributes', parseNameValueList(pub.attributes)) !== fingerprint('attributes', parseNameValueList(e.after))) continue;
+    await db.$transaction(async (tx) => {
+      await tx.publication.update({ where: { id: e.publicationId }, data: { attributes: before } });
+      if (pub.channelCopy) await tx.channelCopy.update({ where: { publicationId: e.publicationId }, data: { agreed: { ...parseFingerprints(pub.channelCopy.agreed), attributes: 'a2:deshecho' } } });
+      await tx.channelSyncChange.create({
+        data: { publicationId: e.publicationId, field: 'attributes', kind: 'CHOSE_APP', before: asJson(parseNameValueList(e.after)), after: asJson(before), message: 'Se deshizo una toma del canal hecha por error el 4/12: vuelve lo que tenía la app, y queda para elegir.' },
+      });
+    });
+    undone++;
+  }
+  return undone;
+}
+
 export async function syncAllStores(db: Db, opts: { budgetMs: number; now?: () => Date }): Promise<{ pending: boolean; stores: SyncProgress[] }> {
+  await undoMistakenTakes(db).catch((e) => console.error('Sincronización: no se pudieron deshacer las tomas hechas por error.', e instanceof Error ? e.message : e));
   // Antes de leer nada: lo guardado con la comparación vieja de los datos de catálogo pasa a la nueva.
   await upgradeCatalogPrints(db, { budgetMs: 15_000 }).catch((e) => console.error('Sincronización: no se pudieron pasar las huellas de los datos de catálogo.', e instanceof Error ? e.message : e));
   const clock = opts.now ?? (() => new Date());
