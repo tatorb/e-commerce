@@ -388,12 +388,8 @@ async function applyListing(
   // el canal sigue con ese, el cambio es solo de la app y queda por subir; si la app sigue con ese, llega del canal.
   // Y si la app solo sumó datos que el canal no tiene, sin ninguno con otro valor ni ninguno de menos, tampoco hay
   // nada que elegir: queda por subir.
-  if (
-    lastAgreed.attributes !== undefined &&
-    appPrints.attributes !== lastAgreed.attributes &&
-    channelPrints.attributes !== lastAgreed.attributes &&
-    appPrints.attributes !== channelPrints.attributes
-  ) {
+  // También cuando no hay nada acordado guardado: pasa en las que creó la app.
+  if (appPrints.attributes !== lastAgreed.attributes && channelPrints.attributes !== lastAgreed.attributes && appPrints.attributes !== channelPrints.attributes && appPrints.attributes !== '' && channelPrints.attributes !== '') {
     const last = await tx.channelSyncChange.findFirst({
       // Sin contar las líneas que anotan lo que se sacó de la app por no ser de la categoría: no son un acuerdo.
       where: { publicationId, field: 'attributes', kind: { in: ['SENT', 'TAKEN', 'CHOSE_APP', 'CHOSE_CHANNEL', 'DISCARDED'] }, OR: [{ message: null }, { NOT: { message: { startsWith: 'Se sacaron de la app' } } }] },
