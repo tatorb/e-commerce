@@ -688,11 +688,29 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     expect(log.map((l) => l.kind)).toEqual(['SENT']);
     expect(log[0].message).toContain('No fueron: «Largo del cable»');
     expect(writes.map((w) => w.body)).toEqual([{ attributes: [{ id: 'CLUTCH_TYPE', value_name: 'Bidisco' }] }]);
-    // Lo que se subió ya está en los dos lados; lo demás sigue en el borrador, con su motivo.
+    // Lo que se subió ya está en los dos lados. Lo que la categoría no tiene y el canal tampoco no se puede subir
+    // nunca: al releer se saca de la app, anotado en el Registro, para que no quede una diferencia que no se cierra.
     const after = await state('MLA1');
-    expect(after.draft).toEqual(['attributes']);
-    expect(after.rejected[0].message).toContain('Largo del cable');
+    expect(after.rejected).toEqual([]);
+    expect(((await pub('MLA1')).attributes as { name: string }[]).some((a) => a.name === 'Largo del cable')).toBe(false);
+    const pruned = await db.channelSyncChange.findFirst({ where: { publicationId: p.id, message: { startsWith: 'Se sacaron de la app' } } });
+    expect(pruned?.message).toContain('«Largo del cable: 1 m»');
     expect((await pub('MLA1')).channelCopy?.attributes).toContainEqual({ name: 'Tipo de embrague', value: 'Bidisco' });
+  });
+
+  it('para elegir es solo cuando cambió en los dos lados: si el canal sigue con lo último acordado, queda por subir', async () => {
+    const p = await pub('MLA1');
+    // La app cambió un dato y sumó otro; lo acordado guardado ya no se reconoce.
+    await saveCatalogData(db, { publicationId: p.id, category: 'MLA373460', values: { CLUTCH_TYPE: 'Bidisco' } });
+    await db.channelCopy.update({ where: { publicationId: p.id }, data: { agreed: { ...(p.channelCopy!.agreed as object), attributes: 'a2:otra.1' } } });
+    expect((await state('MLA1')).choose).toEqual(['attributes']);
+    // En el Registro, lo último que quedó igual en los dos lados es lo que el canal sigue teniendo.
+    await db.channelSyncChange.create({ data: { publicationId: p.id, field: 'attributes', kind: 'TAKEN', after: p.channelCopy!.attributes as object } });
+    items.MLA1 = { ...items.MLA1, last_updated: '2026-12-04T10:00:00.000Z' };
+    await readOne(db, { accountId, publicationId: p.id });
+    expect(await state('MLA1')).toMatchObject({ draft: ['attributes'], choose: [] });
+    // La app no tomó nada del canal.
+    expect((await pub('MLA1')).attributes).toContainEqual({ name: 'Tipo de embrague', value: 'Bidisco' });
   });
 
   it('guardar los datos de catálogo deja por subir lo que quedó distinto del canal, aunque el valor sea el mismo que ya tenía la app', async () => {

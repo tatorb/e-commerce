@@ -36,6 +36,8 @@ import { channelQuantities } from '@/domain/quantities';
 import { parseMetrics, type Metrics } from '@/domain/measurements';
 import { parseNameValueList, type NameValue } from '@/domain/name-value';
 import { sameTitleBarMeasure } from '@/domain/title-measure';
+import { isInternalAttribute } from '@/domain/attribute-values';
+import { findField, normalizeText } from '@/domain/catalog-data';
 import { singleMeasure } from '@/lib/stock-plan';
 import { countReturns, parseRemovedAttributes, withoutRemoved } from '@/domain/removed-attributes';
 import { OPEN_STATUSES, TASK_TITLE_MAX } from '@/domain/tasks';
@@ -292,6 +294,17 @@ async function applyListing(
     quantity: channelQuantities(listing.quantity, listing.variations),
     warranty: listing.warranty ?? null,
   };
+  // Los datos de catálogo que la app tiene, el canal no devuelve y la categoría no tiene en su formulario: no se
+  // pueden subir nunca (el canal los rechaza) y dejaban una diferencia que no se cierra. Se sacan de la app y queda
+  // anotado en el Registro con lo que eran. Solo si la app conoce el formulario de la categoría.
+  const form = listing.categoryId ? (ctx.adapter.catalog?.category(listing.categoryId)?.fields ?? []) : [];
+  const knownIds = listingAttributeIds(listing, ctx.adapter);
+  const inChannel = new Set(channel.attributes.map((a) => normalizeText(a.name)));
+  const orphans = form.length > 0 ? app.attributes.filter((a) => a.value.trim() !== '' && !isInternalAttribute(a.name) && !inChannel.has(normalizeText(a.name)) && !findField(form, a.name) && !knownIds[normalizeText(a.name)]) : [];
+  if (orphans.length > 0) {
+    const gone = new Set(orphans.map((a) => normalizeText(a.name)));
+    app.attributes = app.attributes.filter((a) => !gone.has(normalizeText(a.name)));
+  }
   // El título de la app y el del canal que solo se diferencian en la medida que vende la publicación no son una
   // diferencia: el canal muestra el nombre de la familia, sin la medida. No se toca ningún lado: para comparar vale
   // el de la app, y el del canal queda guardado aparte para avisarlo.
@@ -370,6 +383,29 @@ async function applyListing(
   ) {
     lastAgreed.attributes = channelPrints.attributes;
   }
+  // Para elegir es solo cuando cambió en los dos lados. Si lo acordado ya no se reconoce, se mira qué pasó de verdad:
+  // el último valor que quedó igual en los dos lados (lo último que se subió, se trajo o se eligió, del Registro). Si
+  // el canal sigue con ese, el cambio es solo de la app y queda por subir; si la app sigue con ese, llega del canal.
+  // Y si la app solo sumó datos que el canal no tiene, sin ninguno con otro valor ni ninguno de menos, tampoco hay
+  // nada que elegir: queda por subir.
+  if (
+    lastAgreed.attributes !== undefined &&
+    appPrints.attributes !== lastAgreed.attributes &&
+    channelPrints.attributes !== lastAgreed.attributes &&
+    appPrints.attributes !== channelPrints.attributes
+  ) {
+    const last = await tx.channelSyncChange.findFirst({
+      // Sin contar las líneas que anotan lo que se sacó de la app por no ser de la categoría: no son un acuerdo.
+      where: { publicationId, field: 'attributes', kind: { in: ['SENT', 'TAKEN', 'CHOSE_APP', 'CHOSE_CHANNEL', 'DISCARDED'] }, OR: [{ message: null }, { NOT: { message: { startsWith: 'Se sacaron de la app' } } }] },
+      orderBy: { createdAt: 'desc' },
+      select: { after: true },
+    });
+    const settled = last ? fingerprint('attributes', parseNameValueList(last.after)) : null;
+    const d = attributeDiff(app.attributes, channel.attributes);
+    if (settled !== null && settled === channelPrints.attributes) lastAgreed.attributes = channelPrints.attributes;
+    else if (settled !== null && settled === appPrints.attributes) lastAgreed.attributes = appPrints.attributes;
+    else if (d.changed.length === 0 && d.removed.length === 0 && d.added.length > 0) lastAgreed.attributes = channelPrints.attributes;
+  }
   const plans = planFaces(appPrints, channelPrints, lastAgreed);
   const hold = heldDiscount(app.discount, channel.discount, p.channelCopy, ctx.now);
 
@@ -380,6 +416,12 @@ async function applyListing(
   const removedBefore = parseRemovedAttributes(p.removedAttributes);
   const returns = countReturns(removedBefore, parseNameValueList(p.channelCopy?.attributes), channel.attributes, ctx.now);
   const removed = returns.list;
+  if (orphans.length > 0) {
+    update = { ...update, attributes: app.attributes };
+    await tx.channelSyncChange.create({
+      data: { syncId: ctx.syncId, publicationId, field: 'attributes', kind: 'DISCARDED', before: asJson(orphans), after: asJson(app.attributes), message: `Se sacaron de la app ${orphans.map((a) => `«${a.name}: ${a.value}»`).join(', ')}: no son campos de la categoría en ${ctx.adapter.name} y el canal no los tiene, así que no se pueden subir.` },
+    });
+  }
   if (returns.newly.length > 0) {
     update = { ...update, removedAttributes: removed };
     await noteReturnedAttributes(tx, { accountId: p.product.accountId, publicationId, externalId: p.externalId, title: p.title, channelName: ctx.adapter.name, returned: returns.newly, now: ctx.now });
