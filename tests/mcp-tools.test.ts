@@ -58,6 +58,7 @@ describe('lista de herramientas', () => {
       'list_notes',
       'get_sync_status',
       'list_sync_choices',
+      'list_catalog_differences',
       'list_category_clashes',
       'get_branches',
       'get_insur_sync',

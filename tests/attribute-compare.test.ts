@@ -161,6 +161,27 @@ describe.skipIf(!url)('datos de catálogo en la base', () => {
     expect((await state()).draft).toEqual(['attributes']);
   });
 
+  it('lista los datos de catálogo distintos del canal, con su estado y cada campo, y deja filtrar', async () => {
+    const { upgradeCatalogPrints } = await import('@/lib/channel-sync');
+    const { listCatalogDifferences, summarizeDifferences } = await import('@/lib/catalog-differences');
+    await upgradeCatalogPrints(db);
+    // Los pistones quedaron iguales: no hay ninguna diferencia.
+    expect(await listCatalogDifferences(db, accountId)).toEqual([]);
+    await db.publication.update({ where: { id }, data: { attributes: [{ name: 'Largo del pasador del pistón de motor', value: '70 mm' }, { name: 'Código OEM', value: 'A-1' }], pipelineStatus: 'CORRECTED' } });
+    const list = await listCatalogDifferences(db, accountId);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ externalId: 'MLA1', state: 'por subir', pipelineStatus: 'CORRECTED' });
+    expect(list[0].fields).toEqual([
+      { id: null, name: 'Largo del pasador del pistón de motor', app: '70 mm', channel: '6.2 cm' },
+      { id: null, name: 'Código OEM', app: 'A-1', channel: null },
+    ]);
+    expect(summarizeDifferences(list, () => 'Corregida')).toMatchObject({ publications: 1, families: 1, byState: { 'por subir': 1 }, byPipeline: { Corregida: 1 } });
+    expect(await listCatalogDifferences(db, accountId, { field: 'código oem' })).toHaveLength(1);
+    expect(await listCatalogDifferences(db, accountId, { field: 'OTRO' })).toEqual([]);
+    expect(await listCatalogDifferences(db, accountId, { state: ['para elegir'] })).toEqual([]);
+    expect(await listCatalogDifferences(db, accountId, { pipeline: ['UNTOUCHED'] })).toEqual([]);
+  });
+
   it('la limpieza cuenta primero y borra solo de la app, sin cambiar en qué está la publicación', async () => {
     const { cleanInternalCatalogData } = await import('@/lib/catalog-clean');
     const { upgradeCatalogPrints } = await import('@/lib/channel-sync');
