@@ -39,6 +39,8 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
   const [notice, setNotice] = useState<Notice>(null);
   const [healthy, setHealthy] = useState(String(thresholds.healthyMarginPct));
   const [floor, setFloor] = useState(String(thresholds.floorMarginPct));
+  // El piso de cada capa, por encima del general. Vacío: el general.
+  const [floors, setFloors] = useState({ basePct: text(rules.floors.basePct), eventPct: text(rules.floors.eventPct), peakPct: text(rules.floors.peakPct) });
   const [recipes, setRecipes] = useState(() =>
     Object.fromEntries(
       LIFECYCLES.map((l) => [l, { ...rules.recipes[l], baseMarginPct: text(rules.recipes[l].baseMarginPct), eventMarginPct: text(rules.recipes[l].eventMarginPct), peakMarginPct: text(rules.recipes[l].peakMarginPct), steps: rules.recipes[l].baseSteps.map((s) => `${s.daysBefore}:${s.marginPct}`).join(', ') }]),
@@ -66,8 +68,24 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
     setNotice(!r ? { kind: 'error', text: 'Se cortó la conexión con la app.' } : r.ok ? { kind: 'ok', text: ok } : { kind: 'error', text: r.error });
     if (r?.ok) router.refresh();
   };
-  const saveThresholds = () => start(async () => done(await saveThresholdsAction(accountSlug, { healthyMarginPct: num(healthy), floorMarginPct: num(floor) }).catch(() => null), 'Rentabilidad guardada. Vale desde el próximo armado del almanaque.'));
   const margin = (s: string) => (s.trim() === '' ? null : num(s));
+  // La rentabilidad general y el piso de cada capa se guardan juntos.
+  const saveThresholds = () =>
+    start(async () => {
+      const values = [margin(floors.basePct), margin(floors.eventPct), margin(floors.peakPct), num(healthy), num(floor)];
+      if (values.some((v) => v !== null && (!Number.isFinite(v) || v < 0))) return done({ ok: false, error: 'Revisá los números de la rentabilidad.' }, '');
+      const first = await saveThresholdsAction(accountSlug, { healthyMarginPct: num(healthy), floorMarginPct: num(floor) }).catch(() => null);
+      if (!first || !first.ok) return done(first, '');
+      const patch = { floors: { basePct: margin(floors.basePct), eventPct: margin(floors.eventPct), peakPct: margin(floors.peakPct) } };
+      done(await saveRulesAction(accountSlug, patch as Parameters<typeof saveRulesAction>[1]).catch(() => null), 'Rentabilidad guardada. Vale desde el próximo armado del almanaque.');
+    });
+  // Lo que vale de verdad en cada capa: su piso si es más alto que el general, o el general.
+  const effective = (own: string) => {
+    const general = num(floor);
+    const v = margin(own);
+    if (!Number.isFinite(general)) return '';
+    return v !== null && Number.isFinite(v) && v > general ? `Vale ${String(v).replace('.', ',')} %.` : `Vale el piso general, ${String(general).replace('.', ',')} %.`;
+  };
   const saveRules = () =>
     start(async () => {
       const steps = (s: string) =>
@@ -154,7 +172,21 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
       >
         <div className="grid gap-4 p-4 sm:grid-cols-2">
           <Field label="Saludable" suffix="%" value={healthy} onChange={setHealthy} hint="Lo que busca una oferta cuando la receta no dice otra cosa: los eventos y los picos." />
-          <Field label="Piso" suffix="%" value={floor} onChange={setFloor} hint="Ninguna oferta entra si deja menos. Si el tope del canal deja el piso o más, entra al tope; si no, queda afuera con el motivo." />
+          <Field label="Piso general" suffix="%" value={floor} onChange={setFloor} hint="El mínimo absoluto: ninguna oferta entra si deja menos. Si el tope del canal deja el piso o más, entra al tope; si no, queda afuera con el motivo." />
+        </div>
+        <div className="space-y-3 border-t p-4">
+          <div>
+            <p className="text-sm font-medium">Piso de cada capa</p>
+            <p className="text-xs text-muted-foreground">
+              Cada capa puede tener su piso más alto que el general. Vacío, o más bajo que el general, vale el general. Las capas se apilan: pico por encima de evento por encima de base. Un pico tiene que
+              mejorar por lo menos un 5 % lo que el comprador paga hoy por la base o por el evento en el que ya está, y cuando termina la forma de cobro sigue en el evento o en la base.
+            </p>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-3">
+            <Field label="Base" suffix="%" value={floors.basePct} onChange={(v) => setFloors((f) => ({ ...f, basePct: v }))} hint={`El descuento propio, también cuando baja por Pelea por precio. ${effective(floors.basePct)}`} />
+            <Field label="Evento" suffix="%" value={floors.eventPct} onChange={(v) => setFloors((f) => ({ ...f, eventPct: v }))} hint={`Las campañas del canal y las fechas propias. ${effective(floors.eventPct)}`} />
+            <Field label="Pico" suffix="%" value={floors.peakPct} onChange={(v) => setFloors((f) => ({ ...f, peakPct: v }))} hint={`Oferta relámpago y oferta del día. ${effective(floors.peakPct)}`} />
+          </div>
         </div>
       </SectionCard>
 
