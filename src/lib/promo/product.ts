@@ -1,4 +1,5 @@
 import type { ChannelStatus } from '@/generated/prisma/enums';
+import { layerOfType } from '@/domain/promo/plan';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { finalPriceOf, type InstallmentPlan } from '@/domain/pricing';
 import { marginAt, type Invite, type OptionEconomics } from '@/domain/promo/entry';
@@ -34,7 +35,8 @@ export type PromoOption = {
   // El descuento propio que tiene hoy en el canal, en %, y lo que deja hoy.
   discountNow: number | null;
   marginNow: number | null;
-  // Lo que el comprador paga hoy con el descuento propio que tiene prendido, según el canal o según lo que prendió la app. Null: sin descuento.
+  // Lo que el comprador paga hoy: el más bajo entre el descuento propio que tiene prendido (según el canal o según lo que
+  // prendió la app) y la campaña del canal en la que ya está adentro. Null: sin ninguna oferta.
   buyerNow: number | null;
   // Decidido a mano: no entra a ninguna oferta.
   excluded: boolean;
@@ -214,6 +216,16 @@ export async function loadProductPromo(db: Db, accountId: string, productId: str
   for (const row of own) {
     const o = options.find((x) => x.publicationId === row.publicationId);
     const price = Number(row.price);
+    if (o && price > 0 && (o.buyerNow === null || price < o.buyerNow)) o.buyerNow = price;
+  }
+  // Las capas se apilan: el pico va por encima del evento y el evento por encima de la base. Por eso lo que el
+  // comprador paga hoy cuenta también el precio de la campaña del canal en la que ya está adentro: una relámpago o una
+  // oferta del día que aparece durante un evento tiene que mejorar ese precio. Cuando el pico termina, la campaña del
+  // evento sigue como estaba (nunca salió), y si no hay evento sigue el descuento propio de la base.
+  for (const c of rows) {
+    if (c.status !== 'active' || c.price === null || layerOfType(c.type).kind !== 'CAMPAIGN') continue;
+    const o = options.find((x) => x.publicationId === c.publicationId);
+    const price = Number(c.price);
     if (o && price > 0 && (o.buyerNow === null || price < o.buyerNow)) o.buyerNow = price;
   }
   for (const e of excluded) {

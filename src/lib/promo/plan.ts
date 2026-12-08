@@ -3,7 +3,7 @@ import { decideCampaign, decideOwnDiscount, decideVolume, marginAt, type Decisio
 import { dealPrice } from '@/domain/promotions';
 import { formatPrice } from '@/domain/money';
 import { diffSlots, hasNoEnd, planSlots, type CalendarEvent, type ChannelCampaignInfo, type EventTier, type ExistingSlot, type Layer, type PlannedSlot, type SlotKind } from '@/domain/promo/plan';
-import { competitorOverPct, type ClassifyRules } from '@/domain/promo/rules';
+import { competitorOverPct, layerFloor, type ClassifyRules } from '@/domain/promo/rules';
 import { unitsLast90 } from '@/lib/sales/units';
 import { loadProductPromo, type ProductPromo, type PromoOption, type StoredCampaign } from './product';
 import { loadPromoSettings, PromoError, type PromoSettings } from './settings';
@@ -115,15 +115,17 @@ const out = (o: PromoOption, reason: OutReason, text: string): ItemDecision => (
  * primero; después el control de stock, y recién después la rentabilidad.
  */
 export function decideItem(args: {
-  slot: { kind: SlotKind; group: string | null; targetMarginPct: number };
+  // layer: la capa de la franja, para saber qué piso le vale. Sin capa, el piso general.
+  slot: { kind: SlotKind; group: string | null; targetMarginPct: number; layer?: Layer };
   option: PromoOption;
   promo: ProductPromo;
   settings: PromoSettings;
 }): ItemDecision {
   const { slot, option: o, promo, settings } = args;
   const invite = slot.group ? (promo.campaigns.find((c) => c.group === slot.group && c.publicationId === o.publicationId) ?? null) : null;
-  // El piso y el tope que valen para el producto: los suyos, los de su marca o los de la cuenta.
-  const floor = promo.params.floorMarginPct.value;
+  // El piso y el tope que valen para el producto: los suyos, los de su marca o los de la cuenta. Sobre ese piso
+  // general, cada capa puede tener el suyo más alto: el pico puede quedar debajo del de la base y del de los eventos.
+  const floor = slot.layer ? layerFloor(settings.rules.floors, slot.layer, promo.params.floorMarginPct.value).value : promo.params.floorMarginPct.value;
   const cap = promo.params.maxDiscountPct.value;
   const big = (d: Decision, state: ItemState) => {
     if (!d.in || cap !== null || state !== 'PLANNED') return false;
@@ -179,7 +181,7 @@ export const TAKE_DOWN_REASONS: OutReason[] = ['BELOW_FLOOR', 'OVER_CAP', 'FULL_
  * Un descuento propio que ya está prendido, mirado con el precio, el costo y los parámetros de ahora: si quedó
  * dejando menos que el piso, pasando el tope de descuento, o el producto pasó a precio lleno, ya no vale. Null: sigue bien.
  */
-export function runningOwnProblem(o: PromoOption, promo: ProductPromo, discountPct: number | null): { reason: OutReason; text: string } | null {
+export function runningOwnProblem(o: PromoOption, promo: ProductPromo, discountPct: number | null, floorPct: number = promo.params.floorMarginPct.value): { reason: OutReason; text: string } | null {
   if (promo.params.fullPrice.value) return { reason: 'FULL_PRICE', text: 'Precio lleno: el producto ya no lleva descuento propio. Se saca.' };
   const list = o.eco.listPrice;
   if (list === null || !(list > 0) || discountPct === null || !(discountPct > 0)) return null;
@@ -187,7 +189,7 @@ export function runningOwnProblem(o: PromoOption, promo: ProductPromo, discountP
   const lowest = capPrice(list, promo.params.maxDiscountPct.value);
   if (lowest !== null && price < lowest) return { reason: 'OVER_CAP', text: `Con ${pctText(discountPct)} el comprador paga ${formatPrice(price)} y el tope de descuento de ${pctText(promo.params.maxDiscountPct.value!)} no deja bajar de ${formatPrice(lowest)}.` };
   const margin = marginAt(o.eco, price, null, list);
-  const floor = promo.params.floorMarginPct.value;
+  const floor = floorPct;
   if (margin !== null && margin < floor) return { reason: 'BELOW_FLOOR', text: `Con el precio y el costo de ahora, el ${pctText(discountPct)} que está prendido deja ${pctText(margin)}: menos que el piso de ${pctText(floor)}.` };
   return null;
 }
@@ -254,12 +256,12 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
     // rearmar el almanaque (reset), que es lo que pasa cuando cambia el precio o cuando alguien lo pide.
     const rejected = prev && ((prev.state === 'OUT' && prev.reason === 'REJECTED') || prev.state === 'FAILED');
     if (rejected && !args.reset) continue;
-    const d = decideItem({ slot: { kind: slot.kind as SlotKind, group: slot.group, targetMarginPct: Number(slot.targetMarginPct) }, option: o, promo, settings });
+    const d = decideItem({ slot: { kind: slot.kind as SlotKind, group: slot.group, targetMarginPct: Number(slot.targetMarginPct), layer: slot.layer as Layer }, option: o, promo, settings });
     // Un descuento propio que ya está prendido se vuelve a mirar con el precio, el costo y los parámetros de ahora.
     // Si quedó bajo el piso o pasando el tope, entra de nuevo con lo que dan las reglas; si las reglas ya no lo
     // llevan, queda marcado para sacarlo del canal en la próxima corrida.
     if (prev && prev.state === 'ON' && slot.kind === 'OWN_DISCOUNT' && promo.mode === 'AUTO') {
-      const problem = runningOwnProblem(o, promo, prev.discountPct === null ? null : Number(prev.discountPct));
+      const problem = runningOwnProblem(o, promo, prev.discountPct === null ? null : Number(prev.discountPct), layerFloor(settings.rules.floors, slot.layer as Layer, promo.params.floorMarginPct.value).value);
       if (problem === null) {
         if (prev.reason !== null && TAKE_DOWN_REASONS.includes(prev.reason as OutReason)) await db.promotionSlotItem.update({ where: { id: prev.id }, data: { reason: null, reasonText: null, nextTryAt: null } });
         continue;

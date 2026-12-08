@@ -157,7 +157,7 @@ export async function previewPlan(db: Db, args: { accountId: string; productId: 
           big: prev.confirmNeeded && prev.state === 'PLANNED',
         }];
       }
-      const d = decideItem({ slot: { kind: slot.kind, group: slot.group, targetMarginPct: slot.targetMarginPct }, option: o, promo: promo!, settings });
+      const d = decideItem({ slot: { kind: slot.kind, group: slot.group, targetMarginPct: slot.targetMarginPct, layer: slot.layer }, option: o, promo: promo!, settings });
       const inside = d.state !== 'OUT';
       // Lo que la persona ya confirmó a ese precio o a uno más bajo no vuelve a esperar confirmación.
       const confirmed = prev?.confirmedPrice != null && d.price !== null && d.price >= Number(prev.confirmedPrice);

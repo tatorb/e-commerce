@@ -104,9 +104,34 @@ export type Timing = z.infer<typeof timingSchema>;
 
 const TIMING: Timing = { horizonDays: 90, baseDays: 14, pushStepPct: 2.5, baseOverEventPct: 2, stockMin: 3, joinLeadDays: 3, measureDays: 7, reclassifyDays: 7 };
 
-export type PromoRules = { recipes: Record<Lifecycle, Recipe>; classify: ClassifyRules; timing: Timing };
+/**
+ * El piso de rentabilidad de cada capa del almanaque. El piso de la cuenta (o el propio del producto o de su marca)
+ * es el mínimo absoluto: ninguna oferta entra dejando menos. Cada capa puede tener su piso más alto. null: el de
+ * la cuenta. Un piso de capa más bajo que el de la cuenta no vale: manda el de la cuenta.
+ */
+const floorsSchema = z.object({
+  // La base, con el descuento propio: también cuando baja por la competencia (Pelea por precio).
+  basePct: margin,
+  // Los eventos: las campañas del canal y las fechas propias.
+  eventPct: margin,
+  // Los picos: oferta relámpago y oferta del día.
+  peakPct: margin,
+});
+export type LayerFloors = z.infer<typeof floorsSchema>;
+const FLOORS: LayerFloors = { basePct: null, eventPct: null, peakPct: null };
 
-export const DEFAULT_RULES: PromoRules = { recipes: RECIPES, classify: CLASSIFY, timing: TIMING };
+export type PromoRules = { recipes: Record<Lifecycle, Recipe>; classify: ClassifyRules; timing: Timing; floors: LayerFloors };
+
+export const DEFAULT_RULES: PromoRules = { recipes: RECIPES, classify: CLASSIFY, timing: TIMING, floors: FLOORS };
+
+export type PromoLayer = 'BASE' | 'EVENT' | 'PEAK';
+const FLOOR_KEY: Record<PromoLayer, keyof LayerFloors> = { BASE: 'basePct', EVENT: 'eventPct', PEAK: 'peakPct' };
+
+/** El piso que vale para una capa: el suyo si es más alto que el piso general, o el general. from dice de dónde sale. */
+export function layerFloor(floors: LayerFloors | undefined, layer: PromoLayer, generalFloorPct: number): { value: number; from: 'capa' | 'general' } {
+  const own = floors?.[FLOOR_KEY[layer]] ?? null;
+  return own !== null && own > generalFloorPct ? { value: own, from: 'capa' } : { value: generalFloorPct, from: 'general' };
+}
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -122,6 +147,7 @@ export function readRules(raw: unknown): PromoRules {
     recipes: Object.fromEntries(LIFECYCLES.map((l) => [l, part(recipeSchema, RECIPES[l], recipes[l])])) as Record<Lifecycle, Recipe>,
     classify: part(classifySchema, CLASSIFY, r.classify),
     timing: part(timingSchema, TIMING, r.timing),
+    floors: part(floorsSchema, FLOORS, r.floors),
   };
 }
 
@@ -130,6 +156,7 @@ export const rulesPatchSchema = z.object({
   recipes: z.partialRecord(z.enum(LIFECYCLES), recipeSchema.partial()).optional(),
   classify: classifySchema.partial().optional(),
   timing: timingSchema.partial().optional(),
+  floors: floorsSchema.partial().optional(),
 });
 export type RulesPatch = z.infer<typeof rulesPatchSchema>;
 
@@ -139,6 +166,7 @@ export function patchRules(current: PromoRules, patch: RulesPatch): PromoRules {
     recipes: Object.fromEntries(LIFECYCLES.map((l) => [l, { ...current.recipes[l], ...(patch.recipes?.[l] ?? {}) }])),
     classify: { ...current.classify, ...(patch.classify ?? {}) },
     timing: { ...current.timing, ...(patch.timing ?? {}) },
+    floors: { ...current.floors, ...(patch.floors ?? {}) },
   });
 }
 

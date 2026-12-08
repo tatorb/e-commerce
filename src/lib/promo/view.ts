@@ -192,7 +192,7 @@ export async function loadProductGrid(db: Db, accountId: string, productId: stri
     const { layer, kind } = layerOfType(c.type);
     const target = settings.thresholds.healthyMarginPct;
     const cells = live.map((o): GridCell => {
-      const d = decideItem({ slot: { kind, group: c.group, targetMarginPct: target }, option: o, promo, settings });
+      const d = decideItem({ slot: { kind, group: c.group, targetMarginPct: target, layer }, option: o, promo, settings });
       return { publicationId: o.publicationId, state: d.state, label: cellLabel(d.state, d.capped, d.reason), capped: d.capped, reason: d.reason, text: d.reasonText, price: d.price, discountPct: d.discountPct, marginPct: d.marginPct, lastError: null, itemId: null };
     });
     const same = promo.campaigns.filter((x) => x.group === c.group);

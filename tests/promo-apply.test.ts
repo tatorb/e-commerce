@@ -384,6 +384,87 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(decideCampaign({ eco: eco(0, list), invite: inviteOf, targetMarginPct: 20, floorMarginPct: 10, below: mild })).toMatchObject({ in: true, capped: true, price: Math.floor(mild * 0.95) });
   });
 
+  it('pisos por capa: la base por la competencia y NAVIDAD quedan en 10 %, la relámpago puede bajar a 7 % y al terminar sigue NAVIDAD', async () => {
+    const { generatePlan } = await import('@/lib/promo/plan');
+    const { applyDue, dueActions } = await import('@/lib/promo/apply');
+    const { savePromoSettings } = await import('@/lib/promo/settings');
+    // El piso general baja a 7 %. La base y los eventos tienen su piso en 10 %; el pico busca 7 %.
+    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 20, floorMarginPct: 7, rules: { floors: { basePct: 10, eventPct: 10 }, recipes: { GROWING: { eventMarginPct: 10, peakMarginPct: 7 } } } });
+    // Con un tope de descuento amplio, para que los descuentos grandes no esperen confirmación.
+    const { saveAccountParams } = await import('@/lib/promo/params');
+    await saveAccountParams(db, { accountId, patch: { maxDiscountPct: 45 }, userId: null });
+    // En crecimiento y con Pelea por precio: un competidor 40 % más barato que el sin cuotas.
+    await db.productPromotion.update({ where: { productId }, data: { competition: 'PRICE_FIGHT', manual: ['lifecycle', 'competition'] } });
+    await db.competitorListing.create({ data: { publicationId: flat, title: 'El más barato', listPrice: Math.round(listOf(0) * 0.6), position: 0 } });
+    // NAVIDAD ya empezó y el canal acepta cualquier precio: entra a la rentabilidad del evento.
+    for (const [id, plan] of [[flat, 0], [twelve, 12]] as const) {
+      await db.channelPromotionItem.create({
+        data: { publicationId: id, group: 'DEAL:NAV', ref: JSON.stringify(['DEAL', 'NAV', null]), type: 'DEAL', name: 'NAVIDAD', kind: 'Campaña tradicional', status: 'invited', join: 'price', start: day(-1), finish: day(10), maxPrice: listOf(plan) - 1, minPrice: 1000, listPrice: listOf(plan), seenAt: now },
+      });
+    }
+    await generatePlan(db, { accountId, productId, now });
+    const slots = await db.promotionSlot.findMany({ where: { productId }, include: { items: true }, orderBy: { start: 'asc' } });
+    const base = slots.find((x) => x.layer === 'BASE')!;
+    const navidad = slots.find((x) => x.layer === 'EVENT')!;
+    // La base baja por la competencia hasta el piso de la base, 10 %, no hasta el general de 7 %.
+    expect(Number(base.targetMarginPct)).toBe(10);
+    expect(base.name).toContain('al piso de rentabilidad');
+    expect(Number(navidad.targetMarginPct)).toBe(10);
+    for (const i of [...base.items, ...navidad.items]) expect(Number(i.marginPct)).toBeGreaterThanOrEqual(10);
+    // Se prenden la base y NAVIDAD.
+    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    const joined = await db.promotionSlotItem.findFirstOrThrow({ where: { slotId: navidad.id, publicationId: flat } });
+    expect(['ON', 'SCHEDULED']).toContain(joined.state);
+    // El canal ya la muestra adentro de NAVIDAD, al precio que se mandó.
+    await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV', publicationId: flat }, data: { status: 'active', price: joined.price } });
+    await db.channelCopy.update({ where: { publicationId: flat }, data: { discount: 0 } });
+    await db.publication.update({ where: { id: flat }, data: { discount: 0 } });
+
+    // Aparece una relámpago durante NAVIDAD. Tiene que mejorar lo que el comprador paga hoy por lo menos un 5 %:
+    // desde un evento que deja 10 %, eso deja menos que el piso general de 7 %, así que queda afuera con el motivo.
+    const lightning = (over: object = {}) =>
+      db.channelPromotionItem.create({
+        data: { publicationId: flat, group: 'LIGHTNING:R-1', ref: JSON.stringify(['LIGHTNING', 'R-1', null]), type: 'LIGHTNING', name: 'Relámpago', kind: 'Oferta relámpago', status: 'invited', join: 'price', start: new Date(now.getTime() + 3_600_000), finish: new Date(now.getTime() + 7 * 3_600_000), maxPrice: listOf(0) - 1, minPrice: 1000, stockMin: 1, stockMax: 5, listPrice: listOf(0), seenAt: now, ...over },
+      });
+    await lightning();
+    await generatePlan(db, { accountId, productId, now });
+    const peak = await db.promotionSlot.findFirstOrThrow({ where: { productId, layer: 'PEAK' }, include: { items: true } });
+    // El pico busca 7 %: puede quedar debajo del piso de la base y del de los eventos.
+    expect(Number(peak.targetMarginPct)).toBe(7);
+    const tight = peak.items.find((i) => i.publicationId === flat)!;
+    expect(tight).toMatchObject({ state: 'OUT', reason: 'BELOW_FLOOR' });
+    expect(tight.reasonText).toContain('menos que el piso de 7 %');
+
+    // Con NAVIDAD dejando 14 %, la relámpago sí entra: deja entre 7 % y 10 %, debajo del piso de los eventos.
+    const roomy = priceForMargin(eco(0, listOf(0)), 14)!;
+    await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV', publicationId: flat }, data: { price: roomy } });
+    // Y sin descuento propio prendido en esa forma de cobro: lo que el comprador paga hoy es el precio de NAVIDAD.
+    await db.promotionSlotItem.updateMany({ where: { publicationId: flat, slot: { kind: 'OWN_DISCOUNT' } }, data: { state: 'OUT', reason: 'MANUAL', reasonText: 'Sacada a mano.' } });
+    await generatePlan(db, { accountId, productId, now });
+    const inPeak = await db.promotionSlotItem.findFirstOrThrow({ where: { slotId: peak.id, publicationId: flat } });
+    expect([inPeak.state, inPeak.reasonText]).toEqual(['PLANNED', null]);
+    expect(Number(inPeak.marginPct)).toBeGreaterThanOrEqual(7);
+    expect(Number(inPeak.marginPct)).toBeLessThan(10);
+    expect(Number(inPeak.price)).toBeLessThan(roomy);
+    // Se anota en la relámpago: NAVIDAD sigue adentro, las dos conviven.
+    sent.length = 0;
+    await applyDue(db, { accountId, itemIds: [inPeak.id], auto: false, userId: null, budgetMs: 60_000, now });
+    expect(sent.map((x) => x.what)).toEqual(['join']);
+    expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).state).toBe('ON');
+
+    // Termina la relámpago: no hay nada que apagar ni que volver a prender. La relámpago queda terminada y la forma
+    // de cobro sigue en NAVIDAD, que nunca salió.
+    const after = new Date(now.getTime() + 8 * 3_600_000);
+    await db.channelPromotionItem.deleteMany({ where: { group: 'LIGHTNING:R-1' } });
+    sent.length = 0;
+    const due = await dueActions(db, { accountId, joinLeadDays: 3, now: after });
+    expect(due.filter((d) => d.kind === 'CAMPAIGN')).toEqual([]);
+    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: after });
+    expect(sent.filter((x) => x.what === 'leave')).toEqual([]);
+    expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: inPeak.id } })).state).toBe('ENDED');
+    expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).state).toBe('ON');
+  });
+
   it('cada corrida automática queda anotada, haya hecho algo o no, y mientras una está en curso no arranca otra', async () => {
     const { promotionsPass, lastRuns } = await import('@/lib/promo/run');
     await db.promotionSettings.create({ data: { accountId, sweptAt: now, classifiedAt: now, paused: true } });

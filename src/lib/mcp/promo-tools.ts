@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { layerFloor, type LayerFloors, type PromoLayer } from '@/domain/promo/rules';
 import { planLabel } from '@/domain/pricing';
 import { EVENT_TIERS, EVENT_TIER_LABEL, hasNoEnd, LAYER_LABEL } from '@/domain/promo/plan';
 import { COMPETITION_LABEL, LIFECYCLE_LABEL, OBJECTIVE_LABEL, PRIORITY_LABEL, tagsText, type Competition, type Lifecycle, type Priority, type PromoTags, type TagGroup } from '@/domain/promo/tags';
@@ -154,6 +155,20 @@ const paramsOut = (p: ResolvedParams) => ({
   ...(p.floorNote ? { aviso_del_piso: p.floorNote } : {}),
 });
 
+/** El piso que vale para cada capa del almanaque y de dónde sale: el de la capa (reglas.floors) o el general. */
+const layerFloorsOut = (floors: LayerFloors | undefined, generalPct: number, generalFrom: string) => {
+  const one = (layer: PromoLayer, key: string) => {
+    const f = layerFloor(floors, layer, generalPct);
+    return { piso_pct: f.value, sale_de: f.from === 'capa' ? `reglas.floors.${key}` : generalFrom };
+  };
+  return {
+    que_es: 'El piso de rentabilidad de cada capa. El piso general (piso_pct de la cuenta, o el propio del producto o de su marca) es el mínimo absoluto. Cada capa puede tener el suyo más alto en reglas.floors (basePct, eventPct, peakPct); en null, o más bajo que el general, vale el general. Las capas se apilan: pico por encima de evento por encima de base. Una relámpago o una oferta del día tiene que mejorar por lo menos un 5 % lo que el comprador paga hoy por la base o por el evento en el que está, y dejar su piso o más; cuando termina, la forma de cobro sigue en el evento, que nunca salió, o en la base si no hay evento.',
+    base: one('BASE', 'basePct'),
+    evento: one('EVENT', 'eventPct'),
+    pico: one('PEAK', 'peakPct'),
+  };
+};
+
 /** Lo guardado en un nivel, con los nombres de la herramienta. */
 const levelOut = (p: PromoParams | null) =>
   p && Object.keys(p).length > 0
@@ -257,6 +272,7 @@ const getPromotions = defineTool({
         por_que: grid.why,
         objetivo: grid.objective ? OBJECTIVE_LABEL[grid.objective] : 'Sin ciclo de vida: todavía no tiene almanaque.',
         rentabilidad: { saludable_pct: grid.thresholds.healthyMarginPct, piso_pct: grid.thresholds.floorMarginPct },
+        pisos_por_capa: layerFloorsOut((await loadPromoSettings(ctx.db, account.id)).rules.floors, grid.params.floorMarginPct.value, `piso_pct ${grid.params.floorMarginPct.from === 'cuenta' ? 'de la cuenta' : grid.params.floorMarginPct.from === 'marca' ? 'de la marca' : 'del producto'}`),
         parametros: paramsOut(grid.params),
         parametros_guardados: { del_producto: levelOut(grid.paramLevels.product), de_la_marca: levelOut(grid.paramLevels.brand), de_la_cuenta: levelOut(grid.paramLevels.account) },
         modo: grid.mode === 'AUTO' ? 'automatico' : 'manual',
@@ -302,12 +318,13 @@ const getSettings = defineTool({
       return {
         cuenta: account.slug,
         rentabilidad: { saludable_pct: s.thresholds.healthyMarginPct, piso_pct: s.thresholds.floorMarginPct },
+        pisos_por_capa: layerFloorsOut(s.rules.floors, s.thresholds.floorMarginPct, 'piso_pct de la cuenta'),
         freno_de_emergencia: s.paused,
         parametros_de_la_cuenta: levelOut(readParams((await ctx.db.promotionSettings.findUnique({ where: { accountId: account.id }, select: { params: true } }))?.params)) ?? 'Sin tope de descuento ni precio lleno.',
         marcas_con_parametros: (await listBrandParams(ctx.db, account.id)).map((b) => ({ marca: b.brand, ...levelOut(b.params) })),
         reglas: s.rules,
         como_leer_las_reglas:
-          'recipes: la receta de cada ciclo de vida (NEW nueva, GROWING en crecimiento, MATURE madurada, CLEARANCE a liquidar): base (descuento propio), baseMarginPct, baseSteps (a tantos días o menos del próximo evento, esa rentabilidad), events (always, with_sales, never), eventMarginPct, peaks (relámpago y oferta del día), peakMarginPct, volume (por cantidad). Una rentabilidad en null es la saludable. classify: los números de la regla que propone etiquetas (newDays, matureUnits90, matureGrowthPct, growingMinUnits90: con menos ventas que esas en 90 días queda sin ciclo de vida; clearanceAuto: si la regla propone a liquidar; clearanceDays, priceFightPct, competitorDays; competitorBrands: por marca del producto, la de la ficha, las marcas de la competencia que cuentan, por ejemplo {"RIK": ["Mahle", "Perfect Circle", "NPR", "Centrinel"]}: con lista, la regla de competencia y el precio a igualar de Pelea por precio miran solo los competidores cargados con esas marcas; si ninguno es de esas marcas, propone Sin competencia; una marca sin lista usa todos. Al cambiarlo se manda el objeto entero, con todas las marcas; competitorOverPct: el margen sobre el competidor, en %: con Pelea por precio, la franja base deja la forma sin cuotas a ese % por encima del competidor más barato, sin bajar del piso de rentabilidad (por defecto 10; 0 es igualarlo), y las otras formas de cobro salen de la misma rentabilidad; competitorOverByBrand: ese margen para algunas marcas del producto, por ejemplo {\"Valeo\": 5}, las demás usan el general; se manda el objeto entero). timing: horizonDays, baseDays, pushStepPct, baseOverEventPct, stockMin, joinLeadDays, measureDays, reclassifyDays.',
+          'floors: el piso de cada capa por encima del piso general (basePct, eventPct, peakPct; null es el general): ver pisos_por_capa. recipes: la receta de cada ciclo de vida (NEW nueva, GROWING en crecimiento, MATURE madurada, CLEARANCE a liquidar): base (descuento propio), baseMarginPct, baseSteps (a tantos días o menos del próximo evento, esa rentabilidad), events (always, with_sales, never), eventMarginPct, peaks (relámpago y oferta del día), peakMarginPct, volume (por cantidad). Una rentabilidad en null es la saludable. classify: los números de la regla que propone etiquetas (newDays, matureUnits90, matureGrowthPct, growingMinUnits90: con menos ventas que esas en 90 días queda sin ciclo de vida; clearanceAuto: si la regla propone a liquidar; clearanceDays, priceFightPct, competitorDays; competitorBrands: por marca del producto, la de la ficha, las marcas de la competencia que cuentan, por ejemplo {"RIK": ["Mahle", "Perfect Circle", "NPR", "Centrinel"]}: con lista, la regla de competencia y el precio a igualar de Pelea por precio miran solo los competidores cargados con esas marcas; si ninguno es de esas marcas, propone Sin competencia; una marca sin lista usa todos. Al cambiarlo se manda el objeto entero, con todas las marcas; competitorOverPct: el margen sobre el competidor, en %: con Pelea por precio, la franja base deja la forma sin cuotas a ese % por encima del competidor más barato, sin bajar del piso de rentabilidad (por defecto 10; 0 es igualarlo), y las otras formas de cobro salen de la misma rentabilidad; competitorOverByBrand: ese margen para algunas marcas del producto, por ejemplo {\"Valeo\": 5}, las demás usan el general; se manda el objeto entero). timing: horizonDays, baseDays, pushStepPct, baseOverEventPct, stockMin, joinLeadDays, measureDays, reclassifyDays.',
         invitaciones_leidas: when(s.sweptAt, account),
         ultima_clasificacion: when(s.classifiedAt, account),
         corridas_automaticas: {
@@ -337,7 +354,7 @@ const updateSettings = defineTool({
   name: 'update_promotion_settings',
   section: 'promociones',
   title: 'Cambiar los ajustes de promociones',
-  description: `Cambia los ajustes de promociones de la cuenta: solo lo que viene. saludable_pct y piso_pct son la rentabilidad sobre el costo: ninguna oferta entra si deja menos que el piso. freno_de_emergencia: true = pausa toda la ejecución de la cuenta: la app no prende ni apaga nada en el canal, en ningún producto, y no borra ni saca nada; false = lo suelta y sigue desde donde estaba. reglas: solo las partes a cambiar, con la misma forma que devuelve get_promotion_settings. Los cambios valen desde el próximo armado del almanaque (generate_promotion_plan): lo que ya está prendido no se toca. ${CONFIRM}`,
+  description: `Cambia los ajustes de promociones de la cuenta: solo lo que viene. saludable_pct y piso_pct son la rentabilidad sobre el costo: piso_pct es el mínimo absoluto, ninguna oferta entra si deja menos. Cada capa puede tener su piso más alto con reglas.floors: { basePct, eventPct, peakPct } (base con el descuento propio, también cuando baja por Pelea por precio; eventos; picos de relámpago y oferta del día); null o un valor menor que piso_pct es el piso general. Por ejemplo, con piso_pct 7 y reglas { floors: { basePct: 10, eventPct: 10 } }, la base y los eventos no bajan de 10 % y un pico puede llegar a 7 %. freno_de_emergencia: true = pausa toda la ejecución de la cuenta: la app no prende ni apaga nada en el canal, en ningún producto, y no borra ni saca nada; false = lo suelta y sigue desde donde estaba. reglas: solo las partes a cambiar, con la misma forma que devuelve get_promotion_settings. Los cambios valen desde el próximo armado del almanaque (generate_promotion_plan): lo que ya está prendido no se toca. ${CONFIRM}`,
   input: z.object({
     cuenta: accountArg,
     saludable_pct: z.number().min(0).max(500).optional(),
@@ -353,7 +370,7 @@ const updateSettings = defineTool({
       const s = await savePromoSettings(ctx.db, { accountId: account.id, userId: ctx.userId, healthyMarginPct: args.saludable_pct, floorMarginPct: args.piso_pct, paused: args.freno_de_emergencia, rules: args.reglas });
       // Al soltar el freno, la app arranca sola con lo que estaba esperando.
       if (args.freno_de_emergencia === false) await kickPromotions({ trigger: 'se soltó el freno' });
-      return { guardado: true, rentabilidad: { saludable_pct: s.thresholds.healthyMarginPct, piso_pct: s.thresholds.floorMarginPct }, freno_de_emergencia: s.paused, reglas: s.rules };
+      return { guardado: true, rentabilidad: { saludable_pct: s.thresholds.healthyMarginPct, piso_pct: s.thresholds.floorMarginPct }, pisos_por_capa: layerFloorsOut(s.rules.floors, s.thresholds.floorMarginPct, 'piso_pct de la cuenta'), freno_de_emergencia: s.paused, reglas: s.rules };
     }),
 });
 

@@ -365,3 +365,21 @@ describe('promociones: la regla que propone etiquetas y el aviso al subir el pre
     expect(priceRiskText([risks[0]], 'Mercado Libre', true)).toBeNull();
   });
 });
+
+describe('pisos por capa', () => {
+  it('cada capa usa su piso si es más alto que el general; el general es el mínimo absoluto', async () => {
+    const { layerFloor, readRules, patchRules, DEFAULT_RULES } = await import('@/domain/promo/rules');
+    // Por defecto no hay pisos por capa: vale el general y nada cambia.
+    expect(DEFAULT_RULES.floors).toEqual({ basePct: null, eventPct: null, peakPct: null });
+    expect(layerFloor(DEFAULT_RULES.floors, 'BASE', 10)).toEqual({ value: 10, from: 'general' });
+    const rules = patchRules(readRules({}), { floors: { basePct: 10, eventPct: 10 } });
+    expect(layerFloor(rules.floors, 'BASE', 7)).toEqual({ value: 10, from: 'capa' });
+    expect(layerFloor(rules.floors, 'EVENT', 7)).toEqual({ value: 10, from: 'capa' });
+    // El pico queda en el general, debajo del de la base y del de los eventos.
+    expect(layerFloor(rules.floors, 'PEAK', 7)).toEqual({ value: 7, from: 'general' });
+    // Un piso de capa más bajo que el general no vale.
+    expect(layerFloor({ basePct: 5, eventPct: null, peakPct: 3 }, 'PEAK', 7)).toEqual({ value: 7, from: 'general' });
+    // Las reglas guardadas antes, sin pisos por capa, se leen igual.
+    expect(readRules({ recipes: {}, classify: {}, timing: {} }).floors).toEqual({ basePct: null, eventPct: null, peakPct: null });
+  });
+});
