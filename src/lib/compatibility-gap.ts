@@ -1,18 +1,24 @@
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
-import type { ChannelVehicle } from '@/channels/compatibilities';
-import { mergeLoaded } from '@/lib/compatibilities';
+import { norm } from '@/domain/compatibilities';
 
 // Las publicaciones que están en el canal sin ningún vehículo cargado aunque
 // la ficha de su producto tiene compatibilidades: el canal las puede frenar.
 // Sale de la última lectura de compatibilidades guardada, sin pedir nada al
-// canal. Recibe la base por parámetro para poder probarlo.
+// canal. Recibe la base por parámetro para poder probarlo. No trae nada del
+// servidor: lo usa el pipeline, que también se carga en la pantalla.
 
 type Db = PrismaClient | Prisma.TransactionClient;
 
 /** Cuántos vehículos tiene cargados en el canal, contando los de la publicación, los del producto del canal y los que cargó el canal. */
 export function loadedVehicleCount(vehicles: unknown): number {
-  const v = (vehicles ?? {}) as { listing?: ChannelVehicle[] | null; product?: ChannelVehicle[] | null };
-  return mergeLoaded(v.listing ?? [], v.product ?? null).reduce((n, x) => n + (x.byChannel ? Math.max(1, x.total ?? 1) : 1), 0);
+  type Vehicle = { vehicleId?: string | null; name: string; byChannel?: boolean; total?: number | null };
+  const v = (vehicles ?? {}) as { listing?: Vehicle[] | null; product?: Vehicle[] | null };
+  // Lo de la publicación y lo del producto del canal, sin repetir (como mergeLoaded).
+  const out: Vehicle[] = [];
+  for (const x of [...(v.listing ?? []), ...(v.product ?? [])]) {
+    if (!out.some((o) => (x.vehicleId && o.vehicleId ? o.vehicleId === x.vehicleId : norm(o.name) === norm(x.name) && Boolean(o.byChannel) === Boolean(x.byChannel)))) out.push(x);
+  }
+  return out.reduce((n, x) => n + (x.byChannel ? Math.max(1, x.total ?? 1) : 1), 0);
 }
 
 export type CompatibilityGap = {

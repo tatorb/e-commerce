@@ -1,4 +1,5 @@
 import type { Prisma } from '@/generated/prisma/client';
+import { compatibilityGaps, gapText } from '@/lib/compatibility-gap';
 import type { PipelineExit, PipelineRemoval, PipelineStatus, PipelineStep } from '@/generated/prisma/enums';
 import { lockFamily } from '@/domain/family-members';
 
@@ -328,7 +329,6 @@ export async function completePipeline(tx: Tx, args: MoveArgs): Promise<void> {
   // Cuenta lo último leído del canal; las que nunca se leyeron no frenan, se avisan aparte.
   const owner = await tx.publication.findFirst({ where: { id: args.publicationId }, select: { product: { select: { accountId: true } }, store: { select: { channel: { select: { name: true } } } } } });
   if (owner) {
-    const { compatibilityGaps, gapText } = await import('@/lib/compatibility-gap');
     const gaps = await compatibilityGaps(tx, { accountId: owner.product.accountId, publicationIds: members, includeUnread: false });
     if (gaps.length > 0) {
       const codes = gaps.map((g) => g.externalId).join(', ');
