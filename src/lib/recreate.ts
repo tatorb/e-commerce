@@ -1,4 +1,5 @@
 import { measureText, variantKey } from '@/domain/media';
+import { loadCompatibilitiesOnCreate, type CompatibilitiesOnCreate } from '@/lib/compatibility-on-create';
 import { productChannelCategories } from '@/lib/channel-category';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import type { ChannelStatus } from '@/generated/prisma/enums';
@@ -317,6 +318,8 @@ export type RecreateResult = {
   joined: boolean | null;
   // Las viejas que quedaron activas, sin finalizar.
   keptOld: string[];
+  // Los vehículos que quedaron cargados en el canal en la nueva, si la ficha tiene compatibilidades.
+  compatibilities?: CompatibilitiesOnCreate;
 };
 
 /** Copia en la app la principal vieja como una publicación nueva, sin publicar. */
@@ -398,6 +401,8 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
       now: args.now,
       recreate: true,
       familyRefId: args.joinFamilyOfId,
+      // Las compatibilidades van una sola vez, al final, cuando ya están todas sus formas de cobro.
+      compatibilities: false,
     });
     warnings.push(...made.warnings);
     joined = made.family?.joined ?? null;
@@ -409,7 +414,7 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
   // 3. Sus opciones de venta, con los mismos precios por forma de cobro. Al retomar, solo las que faltan.
   for (const t of plan.toCreate.filter((x) => !x.main)) {
     try {
-      const o = await createSaleOption(db, { accountId: args.accountId, publicationId: newMainId, sourceId: newMainId, plan: t.plan, price: t.price ?? undefined, userId: args.userId, now: args.now, recreate: true });
+      const o = await createSaleOption(db, { accountId: args.accountId, publicationId: newMainId, sourceId: newMainId, plan: t.plan, price: t.price ?? undefined, userId: args.userId, now: args.now, recreate: true, compatibilities: false });
       created.push({ plan: t.plan, label: t.label, externalId: o.externalId, confirmed: true, error: null });
       warnings.push(...(o.warnings ?? []));
     } catch (e) {
@@ -430,6 +435,9 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
       if (row) row.confirmed = false;
     }
   }
+  // Con la ficha con compatibilidades, se suben a la nueva antes de finalizar las viejas: sus formas de cobro las comparten.
+  const compatibilities = fresh.length > 0 ? await loadCompatibilitiesOnCreate(db, { accountId: args.accountId, publicationIds: [newMainId] }) : undefined;
+  if (compatibilities && compatibilities.fichaLines > 0 && !compatibilities.done) warnings.push(compatibilities.note);
   const unconfirmed = created.filter((c) => !c.confirmed || c.error);
   if (unconfirmed.length > 0) {
     // Sin todas las nuevas confirmadas, las viejas no se tocan: se sigue vendiendo con ellas.
@@ -471,7 +479,7 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
           ? `La nueva ${newCode} no quedó en la misma familia del canal que la otra medida: las viejas no se finalizaron.`
           : `No se pudo confirmar en el canal que la nueva ${newCode} quedó en la familia de la otra medida: las viejas no se finalizaron.`,
       );
-      return { plan, newMainId, created, closed: [], pending: [], warnings, joined, keptOld };
+      return { plan, newMainId, created, closed: [], pending: [], warnings, joined, keptOld, ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}) };
     }
   }
   // 6. Recién ahora, las viejas que siguen vivas se finalizan. Las que no se pueden quedan pendientes.
@@ -481,7 +489,7 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
   const pendingRows = plan.old.filter((o) => o.closeBlocked || failedIds.has(o.id));
   const pending = pendingRows.map((o) => ({ externalId: o.externalId, why: r.failed.find((f) => f.id === o.id)?.message ?? o.closeBlocked! }));
   if (pendingRows.length > 0) await markPendingClose(db, { accountId: args.accountId, publicationIds: pendingRows.map((o) => o.id), why, userId: args.userId, now: args.now });
-  return { plan, newMainId, created, closed: plan.old.filter((o) => r.done.some((d) => d.id === o.id)).map((o) => o.externalId), pending, warnings, joined, keptOld: [] };
+  return { plan, newMainId, created, closed: plan.old.filter((o) => r.done.some((d) => d.id === o.id)).map((o) => o.externalId), pending, warnings, joined, keptOld: [], ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}) };
 }
 
 /** Deja anotado que hay que finalizarlas, con una tarea que lo avisa. */

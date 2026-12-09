@@ -324,6 +324,17 @@ export async function completePipeline(tx: Tx, args: MoveArgs): Promise<void> {
         : 'Falta el ID de la publicación en el canal. Cargalo en este paso para marcarla como corregida.',
     );
   }
+  // Con compatibilidades en la ficha no se termina sin ningún vehículo cargado en el canal: el canal la puede frenar.
+  // Cuenta lo último leído del canal; las que nunca se leyeron no frenan, se avisan aparte.
+  const owner = await tx.publication.findFirst({ where: { id: args.publicationId }, select: { product: { select: { accountId: true } }, store: { select: { channel: { select: { name: true } } } } } });
+  if (owner) {
+    const { compatibilityGaps, gapText } = await import('@/lib/compatibility-gap');
+    const gaps = await compatibilityGaps(tx, { accountId: owner.product.accountId, publicationIds: members, includeUnread: false });
+    if (gaps.length > 0) {
+      const codes = gaps.map((g) => g.externalId).join(', ');
+      throw new PipelineError(`No se puede terminar el paso Publicación: ${gaps.length === 1 ? `a ${codes} le` : `a ${codes} les`} faltan las compatibilidades en el canal. ${gapText(gaps[0], owner.store.channel.name)}`);
+    }
+  }
   await closeOpen(tx, { publicationIds: members, at: args.now ?? new Date(), exitKind: 'COMPLETED', userId: args.userId });
   await tx.publication.updateMany({
     where: { id: { in: members } },

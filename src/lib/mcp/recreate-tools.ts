@@ -85,6 +85,13 @@ const recreateTool = defineTool({
             }
           : {}),
         quedan_por_finalizar: r.pending.map((p) => ({ codigo: p.externalId, motivo: p.why })),
+        ...(r.compatibilities ? { compatibilidades: {
+            lineas_en_la_ficha: r.compatibilities.fichaLines,
+            vehiculos_cargados: r.compatibilities.loaded.map((l) => ({ publicacion: l.externalId, vehiculos: l.vehicles ?? 'sin leer' })),
+            subidas: r.compatibilities.done,
+            ...(r.compatibilities.toReview > 0 ? { lineas_a_revisar: r.compatibilities.toReview } : {}),
+            nota: r.compatibilities.note,
+          } } : {}),
         ...(r.warnings.length > 0 ? { avisos_del_canal: r.warnings } : {}),
       };
     } catch (e) {

@@ -29,6 +29,7 @@ import {
   powerOf,
   similar,
   splitModelVersion,
+  sortEngineVersions,
   hasWords,
   type CompatibilityAudit,
   type FichaCompatibility,
@@ -413,6 +414,35 @@ export async function translateLine(cat: Catalog, rule: LineRule): Promise<Trans
                 continue;
               }
               versions = list;
+            }
+          }
+          // El motor: con la misma cilindrada y combustible el modelo puede tener más de uno (S10 2.8 diésel:
+          // MWM 12v y Duramax 16v). Las versiones de otro motor quedan afuera; y una línea sin años no se
+          // traduce a todos los años si el catálogo mezcla motores o no deja filtrar por el que nombra la ficha.
+          const marks = rule.engineMarks ?? { valves: null, names: [] };
+          const noYears = rule.from === null && rule.to === null;
+          if (noYears || marks.valves || marks.names.length > 0) {
+            const base = versions ?? (await cat.values('version', known));
+            const motor = marks.names.join(' ').toUpperCase();
+            if (base && base.length > 0) {
+              const sorted = sortEngineVersions(base, marks);
+              if (noYears && !sorted.named)
+                return review(
+                  `La línea nombra el motor ${motor} y no tiene años, y el catálogo del canal no deja filtrar ${what} por ese motor (ninguna versión lo nombra): cargá los años de ese motor en la ficha.`,
+                );
+              if (noYears && sorted.mixed.length > 1)
+                return review(
+                  `La línea no tiene años y ${what} ${FUEL_LABEL[fuel]}${rule.displacement ? ` ${rule.displacement}` : ''} tiene versiones de más de un motor en el catálogo del canal (${sorted.mixed.join(', ')}): cargá en la ficha los años o el motor que va.`,
+                );
+              if (sorted.kept.length === 0) {
+                lastWhy = `ninguna versión de ${what} es del motor de la ficha`;
+                continue;
+              }
+              if (sorted.kept.length < base.length) versions = sorted.kept;
+            } else if (noYears && marks.names.length > 0) {
+              return review(
+                `La línea nombra el motor ${motor} y no tiene años, y el catálogo del canal no tiene versiones de ${what} para filtrar por ese motor: cargá los años de ese motor en la ficha.`,
+              );
             }
           }
           const yearList = await cat.values('year', known);

@@ -194,6 +194,14 @@ const createInChannelTool = defineTool({
               },
             }
           : {}),
+        // Las compatibilidades de la ficha se suben al crear: cuántos vehículos quedaron cargados.
+        ...(created.compatibilities ? { compatibilidades: {
+            lineas_en_la_ficha: created.compatibilities.fichaLines,
+            vehiculos_cargados: created.compatibilities.loaded.map((l) => ({ publicacion: l.externalId, vehiculos: l.vehicles ?? 'sin leer' })),
+            subidas: created.compatibilities.done,
+            ...(created.compatibilities.toReview > 0 ? { lineas_a_revisar: created.compatibilities.toReview } : {}),
+            nota: created.compatibilities.note,
+          } } : {}),
         ...(created.warnings.length > 0 ? { avisos: created.warnings } : {}),
       };
     } catch (e) {

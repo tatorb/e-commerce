@@ -1,4 +1,5 @@
 import { packageState } from '@/lib/package-check';
+import { loadCompatibilitiesOnCreate, type CompatibilitiesOnCreate } from '@/lib/compatibility-on-create';
 import { clashText, productChannelCategories } from '@/lib/channel-category';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import type { ChannelStatus } from '@/generated/prisma/enums';
@@ -210,6 +211,8 @@ export type CreatedOption = {
   price: number;
   joined: boolean;
   warnings: string[];
+  // Los vehículos que quedaron cargados en el canal, si la ficha tiene compatibilidades.
+  compatibilities?: CompatibilitiesOnCreate;
 };
 
 /**
@@ -223,7 +226,7 @@ export async function createSaleOption(
   db: Db,
   // recreate: desde el flujo de recrear el producto en otra categoría, la opción va en la categoría de la principal
   // nueva aunque las viejas sigan en otra: se finalizan al terminar.
-  args: { accountId: string; publicationId: string; sourceId?: string; plan: number; price?: number; userId: string | null; now?: Date; recreate?: boolean },
+  args: { accountId: string; publicationId: string; sourceId?: string; plan: number; price?: number; userId: string | null; now?: Date; recreate?: boolean; compatibilities?: boolean },
 ): Promise<CreatedOption> {
   if (!isInstallmentPlan(args.plan)) throw new SaleOptionCopyError('La forma de cobro es sin cuotas, cuota promocionada, 3, 6, 9 o 12 cuotas.');
   const plan = args.plan;
@@ -351,6 +354,9 @@ export async function createSaleOption(
     warnings.push('Se creó, pero todavía no se pudo leer del canal para confirmar que quedó junto a las otras opciones.');
     console.error('No se pudo leer la opción recién creada', e instanceof Error ? e.message : e);
   }
+  // Con la ficha con compatibilidades, se suben en la misma operación. Si quedó junto a las otras opciones, comparte las de la medida.
+  const compatibilities = args.compatibilities === false ? undefined : await loadCompatibilitiesOnCreate(db, { accountId: args.accountId, publicationIds: [row.id] });
+  if (compatibilities && compatibilities.fichaLines > 0 && !compatibilities.done) warnings.push(compatibilities.note);
   return {
     id: row.id,
     externalId: made.externalId,
@@ -361,5 +367,6 @@ export async function createSaleOption(
     price: price!,
     joined,
     warnings,
+    ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}),
   };
 }

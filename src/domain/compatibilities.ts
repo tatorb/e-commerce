@@ -44,6 +44,8 @@ export type LineRule = {
   from: number | null;
   to: number | null;
   note: string | null;
+  // El motor que nombra la línea (Duramax, MWM, K7M, 16v), para no mezclarlo con otro de la misma cilindrada.
+  engineMarks?: EngineMarks;
 };
 
 /** Sin mayúsculas, acentos ni signos, para comparar nombres. */
@@ -102,6 +104,41 @@ export function excludedOf(c: Pick<FichaCompatibility, 'excludedVersions'>): str
   return out;
 }
 
+/** Lo que distingue un motor de otro de la misma cilindrada: las válvulas y el nombre o código del motor. */
+export type EngineMarks = { valves: string | null; names: string[] };
+
+// Familias de motores que se nombran en las fichas y en las versiones del catálogo. Las siglas de tecnología
+// (TDI, HDi, TSI) no van: no distinguen un motor de otro.
+const ENGINE_NAMES = ['duramax', 'mwm', 'maxion', 'cummins', 'sprint', 'puma', 'zetec', 'rocam', 'sigma', 'duratec', 'duratorq', 'fire', 'etorq', 'firefly', 'multijet', 'ecotec', 'vhc', 'perkins', 'indenor', 'tornado', 'powerstroke', 'lynx', 'endura', 'cht'];
+
+/** Las marcas de motor de un texto: "2.8 Duramax 16v" es Duramax de 16 válvulas, "1.6 8v K7M" es K7M de 8. */
+export function engineMarks(text: string | null | undefined): EngineMarks {
+  const words = norm(text).replace(/power stroke/g, 'powerstroke').replace(/e torq/g, 'etorq').split(' ');
+  const valves = words.find((w) => /^\d{1,2}v$/.test(w)) ?? null;
+  const names = [...new Set(words.filter((w) => ENGINE_NAMES.includes(w) || /^[a-z]\d[a-z]$/.test(w) || /^[a-z]{2}\d{2,3}$/.test(w)))];
+  return { valves, names };
+}
+
+/**
+ * Las versiones del catálogo frente al motor de la línea. kept: las que no son de otro motor (las que no dicen
+ * cuál es se quedan). named: si alguna versión nombra el motor de la ficha, o sea si el catálogo deja filtrar
+ * por él. mixed: los motores distintos que quedan mezclados cuando la ficha no dice cuál; vacío si hay uno solo.
+ */
+export function sortEngineVersions<T extends { name: string }>(list: T[], wanted: EngineMarks): { kept: T[]; named: boolean; mixed: string[] } {
+  const marked = list.map((v) => ({ v, m: engineMarks(v.name) }));
+  const kept = marked.filter(
+    ({ m }) => !(wanted.valves && m.valves && m.valves !== wanted.valves) && !(wanted.names.length > 0 && m.names.length > 0 && !m.names.some((n) => wanted.names.includes(n))),
+  );
+  const named = wanted.names.length === 0 || kept.some(({ m }) => m.names.some((n) => wanted.names.includes(n)));
+  const byName = wanted.names.length === 0 ? new Set(kept.filter(({ m }) => m.names.length > 0).map(({ m }) => m.names.join(' '))) : new Set<string>();
+  const byValves = wanted.valves ? new Set<string>() : new Set(kept.filter(({ m }) => m.valves).map(({ m }) => m.valves!));
+  const mixed =
+    byName.size > 1 || byValves.size > 1
+      ? [...new Set(kept.map(({ m }) => [...m.names, m.valves].filter(Boolean).join(' ')).filter(Boolean))]
+      : [];
+  return { kept: kept.map(({ v }) => v), named, mixed };
+}
+
 const yearsText = (from: number | null, to: number | null) =>
   from && to ? (from === to ? `${from}` : `${from} a ${to}`) : from ? `desde ${from}` : to ? `hasta ${to}` : 'todos los años';
 
@@ -141,6 +178,7 @@ export function lineRule(c: FichaCompatibility, index: number): LineRule {
     from: c.yearFrom,
     to: c.yearTo,
     note: c.note?.trim() || null,
+    engineMarks: engineMarks(c.engine),
   };
 }
 

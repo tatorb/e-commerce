@@ -29,6 +29,9 @@ import { auditAccountCompatibilities } from '@/lib/compatibilities';
 import { listCompatibilitiesToPush, pushCompatibilities } from '@/lib/compatibility-push';
 import { loadCompatibilityView, loadedCompatibilitiesData } from '@/lib/compatibility-view';
 import { encrypt } from '@/lib/crypto';
+import { compatibilityGaps } from '@/lib/compatibility-gap';
+import { loadCompatibilitiesOnCreate } from '@/lib/compatibility-on-create';
+import { completePipeline } from '@/domain/pipeline';
 
 // Las compatibilidades con vehículos: las reglas para traducir la ficha, la
 // comparación con lo cargado y la auditoría contra un Mercado Libre simulado.
@@ -351,6 +354,56 @@ describe('la ficha llevada al catálogo', () => {
   });
 });
 
+describe('un modelo con más de un motor para la misma cilindrada y combustible', () => {
+  // Inventado, con la forma del catálogo: la S10 2.8 diésel, MWM 12v hasta 2011 y Duramax 16v desde 2012.
+  const catOf = (versions: string[]) => {
+    const lists: Record<string, { id: string; name: string }[]> = {
+      brand: [{ id: 'c', name: 'Chevrolet' }],
+      model: [{ id: 's10', name: 'S10' }],
+      fuel: [{ id: 'd', name: 'Diésel' }],
+      engine: [{ id: 'e28', name: '2.8' }],
+      version: versions.map((name, i) => ({ id: `v${i}`, name })),
+      year: [{ id: 'y10', name: '2010' }, { id: 'y11', name: '2011' }, { id: 'y12', name: '2012' }, { id: 'y13', name: '2013' }],
+    };
+    return { values: async (field: string) => lists[field] ?? null, count: async () => null, known: async () => ({ intruders: [], unfilled: 0, sent: false }) };
+  };
+  const s10 = (c: Partial<FichaCompatibility>) => lineRule(ficha({ vehicleBrand: 'Chevrolet', model: 'S10', fuel: 'Diésel', ...c }), 0);
+
+  it('"S10 2.8 diésel Duramax" sin años queda a revisar si el catálogo no deja filtrar por ese motor', async () => {
+    const line = await translateLine(catOf(['2.8 TD LS 4x2', '2.8 TD LT 4x4']) as never, s10({ engine: '2.8 Duramax' }));
+    expect(line.status).toBe('review');
+    expect(line.groups).toEqual([]);
+    expect(line.reason).toContain('nombra el motor DURAMAX y no tiene años');
+    expect(line.reason).toContain('cargá los años de ese motor en la ficha');
+  });
+
+  it('"S10 2.8 diésel" sin años ni motor queda a revisar si el catálogo tiene versiones de dos motores', async () => {
+    const line = await translateLine(catOf(['2.8 TD MWM 12v DLX', '2.8 CTDI Duramax 16v LT']) as never, s10({ engine: '2.8' }));
+    expect(line.status).toBe('review');
+    expect(line.reason).toContain('tiene versiones de más de un motor');
+    expect(line.reason).toContain('mwm 12v, duramax 16v');
+  });
+
+  it('si el catálogo nombra el motor, la línea se traduce solo con las versiones de ese motor', async () => {
+    const line = await translateLine(catOf(['2.8 TD MWM 12v DLX', '2.8 CTDI Duramax 16v LT']) as never, s10({ engine: '2.8 Duramax' }));
+    expect(line.status).toBe('ok');
+    expect(new Set(line.groups.flatMap((g) => g.versions ?? []))).toEqual(new Set(['2.8 CTDI Duramax 16v LT']));
+  });
+
+  it('con años en la ficha se traduce como siempre, aunque el catálogo no nombre el motor', async () => {
+    const line = await translateLine(catOf(['2.8 TD LS 4x2', '2.8 TD LT 4x4']) as never, s10({ engine: '2.8 Duramax', yearFrom: 2012, yearTo: 2013 }));
+    expect(line.status).toBe('ok');
+    expect(line.groups.map((g) => g.year)).toEqual([2012, 2013]);
+    expect(line.groups[0].versions).toBeNull();
+  });
+
+  it('un solo motor en el catálogo y una línea sin años: se traduce a todos los años', async () => {
+    const line = await translateLine(catOf(['2.8 TD LS 4x2', '2.8 TD LT 4x4']) as never, s10({ engine: '2.8' }));
+    expect(line.status).toBe('ok');
+    expect(line.groups).toHaveLength(4);
+  });
+});
+
 describe('un motor que el catálogo solo distingue por potencia', () => {
   // Inventado, con la forma del catálogo: la Fiorino diésel 1.7 sin versiones, aspirada de 58 cv o turbo de 72 cv.
   const lists: Record<string, { id: string; name: string }[]> = {
@@ -628,6 +681,47 @@ describe.skipIf(!url)('auditar contra Mercado Libre simulado', () => {
     await db.channelCopy.create({ data: { publicationId: p.id, readAt: new Date(), status: 'ACTIVE', channelProductId: opts.up ?? null } });
     return p;
   }
+
+  it('una publicación recién creada con ficha con compatibilidades queda con los vehículos cargados', async () => {
+    const amarok = await product('Subconjunto de prueba Amarok', [{ vehicleBrand: 'Volkswagen', model: 'Amarok', engine: '2.0 TDI', yearFrom: 2010, yearTo: 2016 }]);
+    const nueva = await pub(amarok.id, 'MLA9000010');
+    const r = await loadCompatibilitiesOnCreate(db, { accountId, publicationIds: [nueva.id] });
+    expect(r.done).toBe(true);
+    expect(r.fichaLines).toBe(1);
+    expect(r.loaded).toHaveLength(1);
+    expect(r.loaded[0].externalId).toBe('MLA9000010');
+    expect(r.loaded[0].vehicles).toBeGreaterThan(0);
+    expect(r.note).toContain('Compatibilidades cargadas');
+    // Se mandó al canal, y ya no figura sin vehículos.
+    expect(writes.filter((w) => w.item === 'MLA9000010').length).toBeGreaterThan(0);
+    expect(await compatibilityGaps(db, { accountId })).toEqual([]);
+  });
+
+  it('una ficha sin compatibilidades no manda nada al crear', async () => {
+    const suelto = await product('Repuesto sin compatibilidades', []);
+    const nueva = await pub(suelto.id, 'MLA9000011');
+    const r = await loadCompatibilitiesOnCreate(db, { accountId, publicationIds: [nueva.id] });
+    expect(r).toMatchObject({ done: false, fichaLines: 0 });
+    expect(writes).toEqual([]);
+  });
+
+  it('con ficha con compatibilidades y 0 vehículos en el canal no se termina el paso Publicación; con los vehículos cargados, sí', async () => {
+    const amarok = await product('Subconjunto de prueba Amarok', [{ vehicleBrand: 'Volkswagen', model: 'Amarok', engine: '2.0 TDI', yearFrom: 2010, yearTo: 2016 }]);
+    const p = await pub(amarok.id, 'MLA9000012');
+    await db.publication.update({ where: { id: p.id }, data: { pipelineStatus: 'IN_PIPELINE', pipelineStep: 'PUBLISH' } });
+    await db.pipelineMovement.create({ data: { publicationId: p.id, step: 'PUBLISH' } });
+    // Leída del canal: no tiene ningún vehículo.
+    await auditAccountCompatibilities(db, { accountId, publicationIds: [p.id] });
+    const gaps = await compatibilityGaps(db, { accountId });
+    expect(gaps.map((g) => [g.externalId, g.loaded, g.fichaLines])).toEqual([['MLA9000012', 0, 1]]);
+    const complete = () => db.$transaction((tx) => completePipeline(tx, { publicationId: p.id, expected: 'PUBLISH', userId: null }));
+    await expect(complete()).rejects.toThrow('faltan las compatibilidades en el canal');
+    expect((await db.publication.findUniqueOrThrow({ where: { id: p.id } })).pipelineStatus).toBe('IN_PIPELINE');
+
+    await loadCompatibilitiesOnCreate(db, { accountId, publicationIds: [p.id] });
+    await complete();
+    expect((await db.publication.findUniqueOrThrow({ where: { id: p.id } })).pipelineStatus).toBe('CORRECTED');
+  });
 
   it('la Amarok con un Mustang y Toyotas de más: dice qué sale de la ficha, qué falta y qué sobra, y suma la otra opción de venta', async () => {
     const amarok = await product('Subconjunto de prueba Amarok', [{ vehicleBrand: 'Volkswagen', model: 'Amarok', engine: '2.0 TDI', yearFrom: 2010, yearTo: 2016 }]);

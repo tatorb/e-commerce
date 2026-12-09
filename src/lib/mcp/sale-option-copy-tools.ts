@@ -105,6 +105,13 @@ const createTool = defineTool({
       forma_de_cobro_confirmada_en_el_canal: r.planConfirmed,
       precio_publicado: r.price,
       junto_a_la_medida: r.joined,
+      ...(r.compatibilities ? { compatibilidades: {
+            lineas_en_la_ficha: r.compatibilities.fichaLines,
+            vehiculos_cargados: r.compatibilities.loaded.map((l) => ({ publicacion: l.externalId, vehiculos: l.vehicles ?? 'sin leer' })),
+            subidas: r.compatibilities.done,
+            ...(r.compatibilities.toReview > 0 ? { lineas_a_revisar: r.compatibilities.toReview } : {}),
+            nota: r.compatibilities.note,
+          } } : {}),
       ...(r.warnings.length > 0 ? { avisos: r.warnings } : {}),
     };
   },

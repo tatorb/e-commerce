@@ -2,7 +2,11 @@ import { z } from 'zod';
 import { logActivity } from '@/lib/activity';
 import { auditAccountCompatibilities } from '@/lib/compatibilities';
 import { pushCompatibilities } from '@/lib/compatibility-push';
-import { accountArg, defineTool, findPublication, McpToolError, resolveAccount } from './tool';
+import { compatibilityGaps, type CompatibilityGap } from '@/lib/compatibility-gap';
+import { CHANNEL_STATUS_LABEL } from '@/domain/channel-status';
+import { PIPELINE_STATUS_LABEL, PIPELINE_STEP_LABEL } from '@/domain/pipeline';
+import { brandKey } from '@/domain/promo/rules';
+import { accountArg, defineTool, findPublication, McpToolError, resolveAccount, when } from './tool';
 
 // Las compatibilidades con vehículos, para Claude: auditar contra la ficha sin
 // subir nada, y subir lo que mostró la auditoría.
@@ -171,4 +175,62 @@ const pushTool = defineTool({
   },
 });
 
-export const COMPATIBILITY_TOOLS = [auditTool, pushTool];
+const PAGE_OF_GAPS = 50;
+
+const gapsTool = defineTool({
+  name: 'list_publications_without_vehicles',
+  section: 'publicaciones',
+  title: 'Ver las publicaciones sin vehículos cargados en el canal',
+  description:
+    'Lista las publicaciones vivas (activas, pausadas, en revisión o inactivas) cuya ficha tiene compatibilidades y que en el canal tienen 0 vehículos cargados: son las que el canal puede frenar. Sale de la última lectura de compatibilidades guardada en la app, sin pedir nada al canal. Las que la app nunca leyó van aparte, en sin_leer, porque no se sabe cuántos vehículos tienen: se leen con audit_compatibilities. Agrupa por producto y dice el estado en el canal y en el pipeline. Para cargarlas: audit_compatibilities y después push_compatibilities. Solo lee, no cambia nada. De a 50 por página.',
+  input: z.object({
+    cuenta: accountArg,
+    marca: z.string().optional().describe('Solo las de esa marca del repuesto, sin importar mayúsculas ni acentos.'),
+    pagina: z.number().int().min(1).default(1),
+    solo_contar: z.boolean().optional().describe('true = solo los totales, sin la lista.'),
+  }),
+  readOnly: true,
+  async run(ctx, args) {
+    const account = await resolveAccount(ctx, args.cuenta);
+    const wanted = args.marca ? brandKey(args.marca) : null;
+    const all = (await compatibilityGaps(ctx.db, { accountId: account.id })).filter((g) => !wanted || brandKey(g.brand ?? '') === wanted);
+    const empty = all.filter((g) => g.loaded !== null);
+    const unread = all.filter((g) => g.loaded === null);
+    const row = (g: CompatibilityGap) => ({
+      codigo: g.externalId,
+      titulo: g.title,
+      estado_en_canal: CHANNEL_STATUS_LABEL[g.channelStatus as keyof typeof CHANNEL_STATUS_LABEL] ?? g.channelStatus,
+      pipeline:
+        g.pipelineStatus === 'IN_PIPELINE' && g.pipelineStep
+          ? `${PIPELINE_STATUS_LABEL[g.pipelineStatus]} · ${PIPELINE_STEP_LABEL[g.pipelineStep as keyof typeof PIPELINE_STEP_LABEL]}`
+          : (PIPELINE_STATUS_LABEL[g.pipelineStatus as keyof typeof PIPELINE_STATUS_LABEL] ?? g.pipelineStatus),
+      ...(g.readAt ? { leida_del_canal: when(g.readAt, account) } : {}),
+    });
+    const grouped = (list: CompatibilityGap[]) =>
+      [...Map.groupBy(list, (g) => g.productId).values()].map((rows) => ({
+        producto: rows[0].productName,
+        marca: rows[0].brand,
+        lineas_en_la_ficha: rows[0].fichaLines,
+        publicaciones: rows.map(row),
+      }));
+    const from = (args.pagina - 1) * PAGE_OF_GAPS;
+    const page = empty.slice(from, from + PAGE_OF_GAPS);
+    return {
+      cuenta: account.slug,
+      con_0_vehiculos: { publicaciones: empty.length, productos: new Set(empty.map((g) => g.productId)).size },
+      sin_leer: { publicaciones: unread.length, productos: new Set(unread.map((g) => g.productId)).size },
+      ...(args.solo_contar
+        ? {}
+        : {
+            pagina: args.pagina,
+            mostrando: page.length > 0 ? `${from + 1} a ${from + page.length} de ${empty.length}` : 'ninguna',
+            productos: grouped(page),
+            // Las sin leer, solo en la primera página y hasta 50: son para auditar, no para subir.
+            ...(args.pagina === 1 && unread.length > 0 ? { productos_sin_leer: grouped(unread.slice(0, PAGE_OF_GAPS)) } : {}),
+          }),
+      como_seguir: 'audit_compatibilities con esos códigos muestra qué vehículos salen de la ficha; push_compatibilities los sube cuando la persona confirma.',
+    };
+  },
+});
+
+export const COMPATIBILITY_TOOLS = [auditTool, pushTool, gapsTool];

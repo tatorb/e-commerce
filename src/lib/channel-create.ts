@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@/generated/prisma/client';
+import { loadCompatibilitiesOnCreate, type CompatibilitiesOnCreate } from '@/lib/compatibility-on-create';
 import { Prisma } from '@/generated/prisma/client';
 import { getChannelAdapter } from '@/channels';
 import { ConnectError } from '@/channels/connect';
@@ -327,6 +328,25 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
     detail: category ? category.name : 'Elegila en Datos de catálogo, en el paso Información o en la página de la publicación.',
     blocking: true,
   });
+  // Las compatibilidades con vehículos: si la ficha las tiene, se suben al crear. Si no las tiene y en esa categoría el
+  // canal las pide (otras publicaciones de la cuenta en la categoría las llevan o el canal se las reclama), se avisa
+  // antes de crear: sin vehículos, el canal la puede frenar. No impide crear.
+  const fichaLines = await db.compatibility.count({ where: { productId: p.product.id } });
+  if (fichaLines > 0) {
+    checks.push({ label: 'Compatibilidades', ok: true, detail: `La ficha tiene ${fichaLines} ${fichaLines === 1 ? 'línea' : 'líneas'}: se suben a ${channelName} al crear.`, blocking: false });
+  } else if (category) {
+    const asked = await db.publicationCompatibility.count({ where: { needed: true, publication: { product: { accountId: args.accountId }, channelCopy: { is: { categoryId: category.id } } } } });
+    const others = asked > 0 ? [] : await db.publicationCompatibility.findMany({ where: { publication: { product: { accountId: args.accountId }, channelCopy: { is: { categoryId: category.id } } } }, select: { vehicles: true }, take: 40 });
+    const { loadedVehicleCount } = await import('@/lib/compatibility-gap');
+    if (asked > 0 || others.some((o) => loadedVehicleCount(o.vehicles) > 0)) {
+      checks.push({
+        label: 'Compatibilidades',
+        ok: false,
+        detail: `La ficha no tiene compatibilidades y en la categoría ${category.name} ${channelName} las pide: ${asked > 0 ? 'se las reclama a otras publicaciones de la cuenta' : 'otras publicaciones de la cuenta las llevan'}. Cargalas en la ficha antes de crear, o el canal la puede frenar.`,
+        blocking: false,
+      });
+    }
+  }
   // La categoría que el canal ya eligió para el producto: las otras opciones y medidas activas. El canal
   // finaliza las que quedan en otra, así que se crea en esa, y con el producto en dos no se crea.
   const inChannel = catalog?.productInChannel ?? [];
@@ -452,12 +472,16 @@ type CreateArgs = {
   now?: Date;
   // Desde el flujo de recrear el producto en otra categoría.
   recreate?: boolean;
+  // false: no sube las compatibilidades acá, porque quien llama las sube al final.
+  compatibilities?: boolean;
   // La forma de cobro con que se crea, como en create_sale_option: se pone apenas se crea. Sin decirla, la del tipo.
   plan?: number;
   // La publicación de otra medida a cuya familia del canal hay que sumarla: se usan su característica y su nombre de familia.
   familyRefId?: string | null;
 };
 type Created = {
+  // Los vehículos que quedaron cargados en el canal, si la ficha tiene compatibilidades.
+  compatibilities?: CompatibilitiesOnCreate;
   // La primera que se creó.
   externalId: string;
   url: string | null;
@@ -729,9 +753,13 @@ async function create(db: Db, args: CreateArgs, info: CreateInfo): Promise<Creat
       warnings.push(`No se pudo confirmar en ${info.channelName} si quedó en la misma familia que ${refs}: revisá que la página muestre el selector de medida.`);
     }
   }
+  // Con la ficha con compatibilidades, se suben en la misma operación: una publicación sin vehículos la frena el canal.
+  const compatibilities = args.compatibilities === false ? undefined : await loadCompatibilitiesOnCreate(db, { accountId: args.accountId, publicationIds: done.map(({ t }) => t.id!) });
+  if (compatibilities && compatibilities.fichaLines > 0 && !compatibilities.done) warnings.push(compatibilities.note);
   const first = done[0].c;
   return {
     family,
+    ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}),
     externalId: first.externalId,
     url: first.url,
     warnings: [...new Set(warnings)],

@@ -66,6 +66,7 @@ import { listNotes, notesByCard, type NoteView } from '@/lib/publication-notes';
 import { titlesNotPushed, type TitleNotPushed } from '@/lib/title-push-state';
 import { packageState } from '@/lib/package-check';
 import { packageText } from '@/domain/package';
+import { compatibilityGaps, gapText } from '@/lib/compatibility-gap';
 
 // Las notas del equipo que se muestran en una publicación, las más nuevas.
 const NOTES_SHOWN = 30;
@@ -571,7 +572,20 @@ const getPipelineBoard = defineTool({
       }),
     ]);
     const items = kinds.length > 0 ? board.items.filter((i) => kinds.includes(i.kind)) : board.items;
+    // Las que tienen ficha con compatibilidades y 0 vehículos en el canal: no pueden terminar el paso Publicación.
+    const gaps = await compatibilityGaps(ctx.db, { accountId: account.id });
+    const gapById = new Map(gaps.filter((g) => g.loaded !== null).map((g) => [g.publicationId, g]));
+    const pending = items.filter((i) => gapById.has(i.id));
     return {
+      ...(pending.length > 0
+        ? {
+            compatibilidades_pendientes: {
+              cantidad: pending.length,
+              que_es: 'Publicaciones del pipeline con ficha con compatibilidades y sin vehículos cargados en el canal: no pueden terminar el paso Publicación. La lista completa de la cuenta, con list_publications_without_vehicles.',
+              codigos: pending.slice(0, 50).map((i) => i.externalId),
+            },
+          }
+        : {}),
       cuenta: account.slug,
       en_el_pipeline: items.length,
       terminadas_ultimos_30_dias: completed,
@@ -583,6 +597,7 @@ const getPipelineBoard = defineTool({
           cantidad: inStep.length,
           publicaciones: inStep.map((i) => ({
             ...summary(ctx, account, i),
+            ...(gapById.has(i.id) ? { compatibilidades_pendientes: gapText(gapById.get(i.id)!, i.channelName) } : {}),
             en_el_paso_desde: when(i.stepSince, account),
             dias_en_el_paso: daysSince(i.stepSince, now),
             ...(board.notes[i.id]
@@ -742,6 +757,8 @@ const getPublication = defineTool({
     const optionsOf = new Map(familyOptions);
     const notPushed = (await titlesNotPushed(ctx.db, { accountId: account.id, publicationIds: [id] })).get(id);
     const pack = await packageState(ctx.db, id);
+    const [vehicleGap] = await compatibilityGaps(ctx.db, { accountId: account.id, publicationIds: [id] });
+    const channelNameOfPub = scored.channelName;
     return {
       ...summary(ctx, account, scored),
       ...(pack.loaded || pack.factory
@@ -795,6 +812,7 @@ const getPublication = defineTool({
           ? { aviso_del_titulo: `El título del canal es «${inChannel}»: solo se diferencia del de la app en la medida que vende esta publicación. No es una diferencia: no queda por subir ni se trae del canal.` }
           : {};
       })(),
+      ...(vehicleGap ? { compatibilidades_pendientes: `${gapText(vehicleGap, channelNameOfPub)}${vehicleGap.loaded === null ? '' : ' Hasta entonces no se puede terminar el paso Publicación.'}` } : {}),
       descripcion: pub.description,
       // Lo último que se leyó del canal, con su fecha. Guardar datos de catálogo en la app no lo cambia: cambia cuando se suben y se vuelve a leer.
       atributos_en_el_canal: pub.channelCopy && !pub.channelCopy.missingSince ? safeList(parseNameValueList(pub.channelCopy.attributes)) : 'Sin leer del canal',
