@@ -457,7 +457,8 @@ const actionOut = (a: DueAction | AppliedAction) => ({
   casillero: a.itemId,
   producto: a.productName,
   publicacion: a.externalId ?? a.publicationId,
-  que: a.action === 'ON' ? 'prender' : 'apagar',
+  que: a.reprice ? 'reajustar el precio, sin sacarla de la campaña' : a.action === 'ON' ? 'prender' : 'apagar',
+  ...(a.reprice ? { precio_de_antes: a.repriceFrom ?? null } : {}),
   oferta: a.kind === 'OWN_DISCOUNT' ? `Descuento propio${a.action === 'ON' && a.discountPct !== null ? ` de ${a.discountPct} %` : ''}` : a.name,
   capa: LAYER_LABEL[a.layer as keyof typeof LAYER_LABEL] ?? a.layer,
   ...(a.action === 'ON' && a.price !== null ? { precio_para_el_comprador: a.price } : {}),
@@ -735,6 +736,9 @@ const generate = defineTool({
     reiniciar_base: z
       .preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() === 'true' : v), z.boolean().optional())
       .describe('true = si la franja base que ya está prendida quedaría con otra rentabilidad con las reglas de ahora, la corta y arranca otra desde este momento, para que el precio nuevo valga desde hoy. La app reemplaza el descuento en el canal en su próxima corrida. Sin esto, lo que ya empezó no se toca.'),
+    reajustar_eventos: z
+      .preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() === 'true' : v), z.boolean().optional())
+      .describe('true = mira también los eventos en curso: las formas de cobro que ya están adentro de una campaña del canal y que, con el piso de los eventos, el tope de descuento, el costo y las reglas de ahora, tendrían otro precio. En la campaña tradicional (DEAL) la app le cambia el precio sin sacarla, en su próxima corrida. En las co-fondeadas, las co-fondeadas automáticas y los precios competitivos el precio lo pone el canal y no se puede cambiar: no se tocan, y se dice cuánto dejan. La relámpago y la oferta del día tampoco se tocan. No toca lo armado o decidido a mano. Un reajuste que deja más de 20 % de descuento en un producto sin tope espera confirmación. Con solo_mostrar, devuelve en eventos_en_curso cada una con el precio de antes y el de después, sin guardar nada.'),
     desde: z.coerce.number().int().min(0).optional().describe('Cuántos productos saltear, para seguir cuando no entraron todos. Con solo_mostrar hace falta: sin guardar, la lista no avanza sola.'),
   }),
   readOnly: false,
@@ -752,12 +756,41 @@ const generate = defineTool({
           left.push(productId);
           continue;
         }
-        done.push(await generatePlan(ctx.db, { accountId: account.id, productId, preview: args.solo_mostrar === true, restartBase: args.reiniciar_base === true }));
+        done.push(await generatePlan(ctx.db, { accountId: account.id, productId, preview: args.solo_mostrar === true, restartBase: args.reiniciar_base === true, readjustEvents: args.reajustar_eventos === true }));
         if (args.solo_mostrar === true) previews.set(productId, previewOut(await previewPlan(ctx.db, { accountId: account.id, productId }), account));
       }
       const waiting = args.solo_mostrar === true ? [] : await pendingConfirmations(ctx.db, { accountId: account.id, productIds: done.map((d) => d.productId) });
+      // Los eventos en curso, de todos los productos: lo que cambia, lo que ya está bien y lo que no se toca.
+      const events = done.flatMap((r) => (r.readjust ?? []).map((x) => ({ product: r.name, ...x })));
+      const changing = events.filter((x) => x.result === 'change');
       return {
         guardado: args.solo_mostrar !== true,
+        ...(args.reajustar_eventos === true
+          ? {
+              eventos_en_curso: {
+                que_es: args.solo_mostrar === true ? 'Lo que se reajustaría. No se guardó ni se mandó nada.' : 'A las que cambian les quedó anotado el precio nuevo: la app lo manda al canal en su próxima corrida, o ahora con apply_promotion_changes, accion lo_que_toca.',
+                se_reajustan: changing.length,
+                productos_con_reajuste: new Set(changing.map((x) => x.product)).size,
+                ya_estan_bien: events.filter((x) => x.result === 'same').length,
+                no_se_tocan: events.filter((x) => x.result === 'untouched').length,
+                detalle: events
+                  .filter((x) => x.result !== 'same')
+                  .slice(0, 300)
+                  .map((x) => ({
+                    producto: x.product,
+                    publicacion: x.externalId ?? x.publicationId,
+                    campana: x.slot,
+                    tipo_de_campana: x.kind,
+                    que_pasa: x.result === 'change' ? 'se le cambia el precio, sin sacarla' : 'no se toca',
+                    precio_de_antes: x.before.price,
+                    rentabilidad_de_antes_pct: x.before.marginPct,
+                    ...(x.after ? { precio_de_despues: x.after.price, rentabilidad_de_despues_pct: x.after.marginPct } : {}),
+                    ...(x.confirm ? { espera_confirmacion: true } : {}),
+                    ...(x.why ? { motivo: x.why } : {}),
+                  })),
+              },
+            }
+          : {}),
         ...(waiting.length > 0 ? { por_confirmar: confirmOut(waiting, account) } : {}),
         productos: done.map((r) => ({ producto: r.name, ...(previews.has(r.productId) && !r.skipped ? { vista_previa: previews.get(r.productId) } : {}), ...(r.skipped ? { no_se_armo: r.skipped } : { franjas: r.slots, nuevas: r.created, cambiadas: r.updated, cambian_de_rentabilidad: r.repriced, sacadas: r.removed, ...(r.restarted ? { base_en_curso: args.solo_mostrar === true ? 'se cortaría y arrancaría otra desde ahora' : 'cortada: arranca otra desde ahora' } : {}) }) })),
         ...(left.length > 0 ? { quedan: left.length, seguir_desde: (args.desde ?? 0) + done.length, aviso: 'No entraron todos en esta vuelta: volvé a llamar con el mismo pedido y desde = seguir_desde.' } : {}),

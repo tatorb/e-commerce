@@ -2,11 +2,11 @@ import type { PrismaClient } from '@/generated/prisma/client';
 import { ConnectError } from '@/channels/connect';
 import { formatPrice } from '@/domain/money';
 import type { SlotKind } from '@/domain/promo/plan';
-import { CampaignError, sendCampaignNow } from '@/lib/channel-campaigns';
+import { CampaignError, repriceCampaignNow, sendCampaignNow } from '@/lib/channel-campaigns';
 import { pushDrafts, PushError } from '@/lib/channel-push';
 import { changeVolumeItems, VolumeError } from '@/lib/volume-campaigns';
 import { evaluateProduct, TAKE_DOWN_REASONS, type ItemState } from './plan';
-import type { OutReason } from '@/domain/promo/entry';
+import { marginAt, type OutReason } from '@/domain/promo/entry';
 import { loadProductPromo, type ProductPromo } from './product';
 import { LOW_DISCOUNT_TEXT } from '@/channels/publish-types';
 import { loadPromoSettings, PromoError } from './settings';
@@ -56,6 +56,9 @@ export type DueAction = {
   action: 'ON' | 'OFF';
   // Al apagar: por qué se saca antes de que termine la franja. Null: terminó la franja.
   why: string | null;
+  // Ya está adentro de la campaña: no se prende, se le cambia el precio a price. Antes tenía repriceFrom.
+  reprice?: boolean;
+  repriceFrom?: number | null;
   kind: SlotKind;
   layer: string;
   name: string;
@@ -165,6 +168,11 @@ export async function dueActions(
         if (deadline && deadline.getTime() - DAY < from.getTime()) from = new Date(deadline.getTime() - DAY);
       }
       if (args.force || from <= now) out.push(actionOf(i, 'ON', now));
+    } else if ((i.state === 'ON' || i.state === 'SCHEDULED') && i.repriceTo !== null && s.finish > now && !s.cancelled) {
+      // Un evento en curso al que hay que cambiarle el precio. Uno grande espera que una persona lo confirme.
+      if (i.confirmNeeded) continue;
+      if (i.nextTryAt && i.nextTryAt > now && !args.force) continue;
+      out.push({ ...actionOf(i, 'ON', now), current: true, reprice: true, price: num(i.repriceTo), repriceFrom: num(i.price) });
     } else if (takenDown(i) && s.finish > now) {
       // Quedó bajo el piso, pasando el tope o con precio lleno: se saca del canal sin esperar a que termine la franja.
       if (i.nextTryAt && i.nextTryAt > now && !args.force) continue;
@@ -270,6 +278,45 @@ export async function applyDue(
     const item = (await loadItems(db, { accountId: args.accountId, itemIds: [a.itemId] }))[0];
     if (!item) return;
     const act = actionOf(item, a.action, now);
+    if (a.reprice) {
+      // Sigue adentro de la campaña: solo se le cambia el precio, sin sacarla.
+      if (item.repriceTo === null || item.confirmNeeded || (item.state !== 'ON' && item.state !== 'SCHEDULED')) return;
+      const price = Number(item.repriceTo);
+      const before = num(item.price);
+      await sleep(pause);
+      let error: string | null;
+      try {
+        const r = item.ref ? await repriceCampaignNow(db, { accountId: args.accountId, publicationId: a.publicationId, ref: item.ref, name: a.name, price, userId: args.userId }) : { ok: false as const, error: 'No se reconoce la campaña: hay que volver a leer las invitaciones del canal.' };
+        error = r.ok ? null : r.error;
+      } catch (e) {
+        if (e instanceof CampaignError || e instanceof ConnectError || e instanceof PushError) error = e.message;
+        else throw e;
+      }
+      if (error !== null && TRANSIENT.test(error)) {
+        pause = Math.min(pause * 2, MAX_PAUSE_MS);
+        result.transient++;
+        await db.promotionSlotItem.update({ where: { id: item.id }, data: { lastError: error, nextTryAt: new Date(now.getTime() + TRANSIENT_RETRY_MS) } });
+        result.done.push({ ...act, reprice: true, price, repriceFrom: before, ok: false, message: error, state: item.state as ItemState });
+        return;
+      }
+      pause = PAUSE_MS;
+      if (error === null) {
+        const option = promo?.options.find((o) => o.publicationId === a.publicationId);
+        const invite = promo?.campaigns.find((c) => c.group === item.slot.group && c.publicationId === a.publicationId);
+        const margin = option ? marginAt(option.eco, price, invite?.channelPct ?? null, invite?.listPrice ?? option.eco.listPrice) : null;
+        await db.promotionSlotItem.update({ where: { id: item.id }, data: { price, marginPct: margin === null ? item.marginPct : Math.round(margin * 100) / 100, repriceTo: null, lastError: null, nextTryAt: null, capped: false, reasonText: null } });
+        // La copia de la campaña queda con el precio nuevo hasta la próxima lectura del canal.
+        if (item.slot.group) await db.channelPromotionItem.updateMany({ where: { publicationId: a.publicationId, group: item.slot.group }, data: { price } });
+        await log(db, { ...ctx, publicationId: a.publicationId, slotItemId: item.id, kind: 'ON', text: `Se reajustó ${a.name}: el comprador pasa de pagar ${before === null ? 'el precio anterior' : formatPrice(before)} a ${formatPrice(price)}${margin === null ? '' : `, deja ${pctText(Math.round(margin * 100) / 100)}`}.`, auto: args.auto, data: { price, before } });
+        result.done.push({ ...act, reprice: true, price, repriceFrom: before, marginPct: margin === null ? act.marginPct : Math.round(margin * 100) / 100, ok: true, message: null, state: item.state as ItemState });
+        return;
+      }
+      // El canal no aceptó el cambio: sigue adentro al precio anterior, y no se insiste.
+      await db.promotionSlotItem.update({ where: { id: item.id }, data: { repriceTo: null, lastError: error, nextTryAt: null } });
+      await log(db, { ...ctx, publicationId: a.publicationId, slotItemId: item.id, kind: 'ERROR', text: `No se pudo reajustar ${a.name} a ${formatPrice(price)}: ${error} Sigue adentro al precio anterior.`, auto: args.auto });
+      result.done.push({ ...act, reprice: true, price, repriceFrom: before, ok: false, message: error, state: item.state as ItemState });
+      return;
+    }
     if (a.action === 'ON' && item.state !== 'PLANNED') {
       // Al volver a mirar, quedó afuera o ya está en el canal.
       const inside = item.state === 'ON' || item.state === 'SCHEDULED';
@@ -497,13 +544,14 @@ export async function putBack(db: Db, args: { accountId: string; itemIds: string
 export async function pendingConfirmations(db: Db, args: { accountId: string; productIds?: string[]; now?: Date }) {
   const now = args.now ?? new Date();
   const items = await db.promotionSlotItem.findMany({
-    where: { confirmNeeded: true, state: 'PLANNED', slot: { accountId: args.accountId, cancelled: false, finish: { gt: now }, ...(args.productIds ? { productId: { in: args.productIds } } : {}) } },
+    // Por entrar, o ya adentro de un evento con un precio nuevo por mandar.
+    where: { confirmNeeded: true, OR: [{ state: 'PLANNED' }, { state: { in: ['ON', 'SCHEDULED'] }, repriceTo: { not: null } }], slot: { accountId: args.accountId, cancelled: false, finish: { gt: now }, ...(args.productIds ? { productId: { in: args.productIds } } : {}) } },
     orderBy: [{ slot: { start: 'asc' } }],
-    select: { id: true, price: true, discountPct: true, marginPct: true, publication: { select: { externalId: true, price: true, channelCopy: { select: { price: true } } } }, slot: { select: { id: true, name: true, start: true, finish: true, productId: true, product: { select: { name: true } } } } },
+    select: { id: true, price: true, repriceTo: true, discountPct: true, marginPct: true, publication: { select: { externalId: true, price: true, channelCopy: { select: { price: true } } } }, slot: { select: { id: true, name: true, start: true, finish: true, productId: true, product: { select: { name: true } } } } },
   });
   return items.map((i) => {
     const list = Number(i.publication.channelCopy?.price ?? i.publication.price ?? 0);
-    const price = i.price === null ? null : Number(i.price);
+    const price = i.repriceTo !== null ? Number(i.repriceTo) : i.price === null ? null : Number(i.price);
     return {
       itemId: i.id,
       productId: i.slot.productId,

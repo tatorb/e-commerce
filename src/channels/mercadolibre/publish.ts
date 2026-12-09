@@ -790,6 +790,31 @@ export const mercadolibrePublisher: ChannelPublisher = {
     }
   },
 
+  // Solo la campaña tradicional (DEAL): es la única en la que Mercado Libre documenta cambiar el precio de un ítem que
+  // ya participa, con PUT. En las co-fondeadas el precio lo pone Mercado Libre y no se edita; la relámpago y la oferta
+  // del día no se tocan una vez empezadas.
+  canUpdateCampaignPrice(ref) {
+    return readRef(ref)?.type === 'DEAL';
+  },
+
+  async updateCampaignPrice(accessToken, externalId, ref, price) {
+    const campaign = readRef(ref);
+    if (!campaign) throw new PublishError('No se reconoce la campaña: volvé a consultar las promociones.');
+    if (campaign.type !== 'DEAL') throw new PublishError('En este tipo de campaña Mercado Libre no deja cambiar el precio de una publicación que ya participa.');
+    if (!(price > 0)) throw new PublishError('Falta el precio para el comprador en la campaña.');
+    try {
+      await mlSend('PUT', `/seller-promotions/items/${encodeURIComponent(externalId)}?app_version=v2`, accessToken, {
+        deal_price: campaignPrice(price),
+        promotion_id: campaign.promotion,
+        promotion_type: campaign.type,
+      });
+    } catch (e) {
+      if (notCredible(e)) throw new PublishError(`Mercado Libre no acepta ese precio en la campaña porque ${LOW_DISCOUNT_TEXT}.`);
+      console.error(`[ml] cambio de precio en la campaña ${campaign.promotion} de ${externalId} rechazado: ${e instanceof MercadoLibreRequestError ? `${e.status} ${JSON.stringify(e.body).slice(0, 600)}` : e instanceof Error ? e.message : e}`);
+      throw rejectedAs('el cambio de precio en la campaña', e, { raw: true });
+    }
+  },
+
   async leaveCampaign(accessToken, externalId, ref) {
     const campaign = readRef(ref);
     if (!campaign) throw new PublishError('No se reconoce la campaña: volvé a consultar las promociones.');

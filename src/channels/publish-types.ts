@@ -225,6 +225,13 @@ export interface ChannelPublisher {
    * comprador, en las que lo elige la tienda. Lanza PublishError si el canal no lo acepta.
    */
   joinCampaign?(accessToken: string, externalId: string, ref: string, price: number | null, stock?: number | null): Promise<void>;
+  /**
+   * Si a una publicación que ya está adentro de esa campaña se le puede cambiar el precio sin sacarla. Depende del
+   * tipo de campaña: solo donde el canal lo documenta.
+   */
+  canUpdateCampaignPrice?(ref: string): boolean;
+  /** Cambia el precio de una publicación que ya está adentro de una campaña, sin sacarla. Lanza PublishError si el canal no lo acepta. */
+  updateCampaignPrice?(accessToken: string, externalId: string, ref: string, price: number): Promise<void>;
   /** Saca la publicación de una campaña. Si ya no estaba, no hace nada. Lanza PublishError si el canal no lo acepta. */
   leaveCampaign?(accessToken: string, externalId: string, ref: string): Promise<void>;
   /**

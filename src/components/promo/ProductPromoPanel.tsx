@@ -577,7 +577,7 @@ function ActionList({ actions }: { actions: (DueAction | AppliedAction)[] }) {
     <ul className="mt-2 max-h-72 divide-y overflow-y-auto rounded-lg border text-sm">
       {actions.map((a) => (
         <li key={`${a.itemId}:${a.action}`} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-1.5">
-          <Badge variant={a.action === 'ON' ? 'success' : 'secondary'}>{a.action === 'ON' ? 'Prender' : 'Apagar'}</Badge>
+          <Badge variant={a.action === 'ON' ? 'success' : 'secondary'}>{a.reprice ? 'Reajustar' : a.action === 'ON' ? 'Prender' : 'Apagar'}</Badge>
           <span className="font-mono text-xs">{a.externalId ?? ''}</span>
           <span className="min-w-0 flex-1">
             {a.kind === 'OWN_DISCOUNT' ? `Descuento propio${a.action === 'ON' ? ` de ${pct(a.discountPct)}` : ''}` : a.name}

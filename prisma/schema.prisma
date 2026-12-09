@@ -3317,6 +3317,8 @@ model PromotionSlotItem {
   // Un descuento grande: no se manda hasta que una persona lo confirme. confirmedPrice: el precio que confirmó.
   confirmNeeded  Boolean       @default(false)
   confirmedPrice Decimal?      @db.Decimal(14, 2)
+  // Ya está adentro de la campaña y hay que cambiarle el precio a este: lo manda la próxima corrida.
+  repriceTo      Decimal?      @db.Decimal(14, 2)
 
   @@unique([slotId, publicationId])
   @@index([publicationId])

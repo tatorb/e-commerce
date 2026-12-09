@@ -9,6 +9,7 @@ import { loadProductPromo, type ProductPromo, type PromoOption, type StoredCampa
 import { loadPromoSettings, PromoError, type PromoSettings } from './settings';
 import { BIG_DISCOUNT_PCT, capPrice, discountOf } from '@/domain/promo/params';
 import { settingsFor } from './params';
+import type { Readjust } from './readjust';
 
 // El almanaque de un producto en la base: arma las franjas de hoy en adelante
 // con sus etiquetas, el calendario y las invitaciones del canal, y decide para
@@ -291,7 +292,8 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
       ref: d.ref,
       stock: d.stock,
       // Un descuento grande espera la confirmación de una persona, salvo que ya haya confirmado ese precio o uno más bajo.
-      confirmNeeded: Boolean(d.big) && !(prev?.confirmedPrice != null && d.price !== null && d.price >= Number(prev.confirmedPrice)),
+      // Con un precio nuevo por mandar a un evento en curso, la confirmación que pide ese reajuste no se pisa.
+      confirmNeeded: prev?.repriceTo != null ? prev.confirmNeeded : Boolean(d.big) && !(prev?.confirmedPrice != null && d.price !== null && d.price >= Number(prev.confirmedPrice)),
       // Al rearmar, lo rechazado arranca de cero.
       ...(rejected ? { attempts: 0, lastError: null, nextTryAt: null } : {}),
       // Si ya estaba en el canal sin que la app lo mandara, cuenta desde que se vio.
@@ -332,6 +334,8 @@ export type PlanResult = {
   slots: number;
   // Si se cortó la franja base en curso para que la rentabilidad nueva valga desde ahora.
   restarted: boolean;
+  // Con readjustEvents: las formas de cobro adentro de un evento en curso, con el precio de antes y el de después.
+  readjust?: Readjust[];
 };
 
 /**
@@ -339,7 +343,7 @@ export type PlanResult = {
  * cada forma de cobro en cada franja vigente. preview: solo cuenta lo que
  * cambiaría, sin guardar.
  */
-export async function generatePlan(db: Db, args: { accountId: string; productId: string; now?: Date; preview?: boolean; restartBase?: boolean }): Promise<PlanResult> {
+export async function generatePlan(db: Db, args: { accountId: string; productId: string; now?: Date; preview?: boolean; restartBase?: boolean; readjustEvents?: boolean }): Promise<PlanResult> {
   const now = args.now ?? new Date();
   const account = await db.account.findUnique({ where: { id: args.accountId }, select: { timezone: true } });
   if (!account) throw new PromoError('La cuenta no existe.');
@@ -395,7 +399,16 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   }).length;
   result.repriced = diff.update.filter((u) => Number(rows.find((r) => r.id === u.id)!.targetMarginPct) !== u.slot.targetMarginPct).length;
   result.slots = existing.length - diff.remove.length + diff.create.length;
-  if (args.preview) return result;
+  // Los eventos en curso que con las reglas de ahora tendrían otro precio: solo se cuentan.
+  const readjust = async (preview: boolean) => {
+    if (!args.readjustEvents) return;
+    const { readjustEvents } = await import('./readjust');
+    result.readjust = await readjustEvents(db, { accountId: args.accountId, productId: promo.productId, preview, now });
+  };
+  if (args.preview) {
+    await readjust(true);
+    return result;
+  }
 
   if (diff.remove.length > 0) await db.promotionSlot.deleteMany({ where: { id: { in: diff.remove } } });
   const fields = (s: PlannedSlot) => ({ layer: s.layer, kind: s.kind, group: s.group, name: s.name, eventId: s.eventId, start: s.start, finish: s.finish, targetMarginPct: s.targetMarginPct });
@@ -403,6 +416,8 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   for (const s of diff.create) await db.promotionSlot.create({ data: { accountId: args.accountId, productId: promo.productId, ...fields(s) } });
   await db.productPromotion.upsert({ where: { productId: promo.productId }, create: { productId: promo.productId, plannedAt: now }, update: { plannedAt: now, replanAt: null } });
   await evaluateProduct(db, { promo, settings, now, reset: true });
+  // Con el almanaque ya armado: a los eventos en curso que cambian les queda anotado el precio nuevo, para la corrida.
+  await readjust(false);
   return result;
 }
 

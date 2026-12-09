@@ -30,6 +30,14 @@ vi.mock('@/lib/channel-campaigns', () => ({
     sent.push({ what: args.choice.action, publicationId: args.publicationId, value: args.choice.stock ? { price: args.choice.price, stock: args.choice.stock } : args.choice.price });
     return { ok: true };
   },
+  // Solo la campaña tradicional deja cambiar el precio sin salir.
+  canRepriceCampaign: (_kind: string, ref: string) => (JSON.parse(ref) as string[])[0] === 'DEAL',
+  repriceCampaignNow: async (_db: PrismaClient, args: { publicationId: string; price: number }) => {
+    const why = reject?.('reprice', args.publicationId, args.price) ?? null;
+    if (why) return { ok: false, error: why };
+    sent.push({ what: 'reprice', publicationId: args.publicationId, value: args.price });
+    return { ok: true };
+  },
 }));
 
 const url = process.env.TEST_DATABASE_URL;
@@ -464,6 +472,107 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: inPeak.id } })).state).toBe('ENDED');
     expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).state).toBe('ON');
   });
+
+  it('reajustar los eventos en curso: la tradicional cambia de precio sin salir, la co-fondeada y la relámpago no se tocan', async () => {
+    const { generatePlan } = await import('@/lib/promo/plan');
+    const { applyDue, dueActions } = await import('@/lib/promo/apply');
+    const { savePromoSettings } = await import('@/lib/promo/settings');
+    const { saveAccountParams } = await import('@/lib/promo/params');
+    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 20, floorMarginPct: 10, rules: { recipes: { GROWING: { eventMarginPct: 10 } } } });
+    await saveAccountParams(db, { accountId, patch: { maxDiscountPct: 45 }, userId: null });
+    // NAVIDAD, tradicional, ya empezó: la forma sin cuotas entra al 10 %.
+    await db.channelPromotionItem.create({
+      data: { publicationId: flat, group: 'DEAL:NAV', ref: JSON.stringify(['DEAL', 'NAV', null]), type: 'DEAL', name: 'NAVIDAD', kind: 'Campaña tradicional', status: 'invited', join: 'price', start: day(-1), finish: day(10), maxPrice: listOf(0) - 1, minPrice: 1000, listPrice: listOf(0), seenAt: now },
+    });
+    await generatePlan(db, { accountId, productId, now });
+    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    const navidad = await db.promotionSlot.findFirstOrThrow({ where: { productId, group: 'DEAL:NAV' } });
+    const joined = await db.promotionSlotItem.findFirstOrThrow({ where: { slotId: navidad.id, publicationId: flat } });
+    const at10 = priceForMargin(eco(0, listOf(0)), 10)!;
+    expect(Number(joined.price)).toBe(at10);
+    await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV' }, data: { status: 'active', price: joined.price } });
+    // La forma en 12 cuotas está adentro de una co-fondeada, y la sin cuotas además en una relámpago que ya corre.
+    await db.channelPromotionItem.create({
+      data: { publicationId: twelve, group: 'MARKETPLACE_CAMPAIGN:CO', ref: JSON.stringify(['MARKETPLACE_CAMPAIGN', 'CO', 'OFFER-1']), type: 'MARKETPLACE_CAMPAIGN', name: 'CO-FONDEADA', kind: 'Co-fondeada', status: 'active', join: null, start: day(-1), finish: day(10), price: priceForMargin(eco(12, listOf(12)), 10), listPrice: listOf(12), canLeave: true, seenAt: now },
+    });
+    await db.channelPromotionItem.create({
+      data: { publicationId: flat, group: 'LIGHTNING:R-2', ref: JSON.stringify(['LIGHTNING', 'R-2', null]), type: 'LIGHTNING', name: 'Relámpago', kind: 'Oferta relámpago', status: 'active', join: null, start: new Date(now.getTime() - 3_600_000), finish: new Date(now.getTime() + 5 * 3_600_000), price: Math.floor(at10 * 0.94), listPrice: listOf(0), seenAt: now },
+    });
+    await generatePlan(db, { accountId, productId, now });
+
+    // Sube el piso de los eventos a 11 %. Primero, solo mostrar: cuenta qué cambiaría y no guarda nada.
+    await savePromoSettings(db, { accountId, userId: null, rules: { floors: { eventPct: 11 } } });
+    sent.length = 0;
+    const preview = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
+    const at11 = priceForMargin(eco(0, listOf(0)), 11)!;
+    const change = preview.readjust!.find((r) => r.publicationId === flat)!;
+    expect(change).toMatchObject({ result: 'change', type: 'DEAL', before: { price: at10 }, after: { price: at11 }, confirm: false });
+    expect(change.before.marginPct).toBeLessThan(11);
+    expect(change.after!.marginPct).toBeGreaterThanOrEqual(11);
+    // La co-fondeada no se toca, y dice por qué y que quedó bajo el piso. La relámpago no aparece: los picos no se miran.
+    const cofunded = preview.readjust!.find((r) => r.publicationId === twelve)!;
+    expect(cofunded).toMatchObject({ result: 'untouched', type: 'MARKETPLACE_CAMPAIGN', after: null });
+    expect(cofunded.why).toContain('no deja cambiar el precio');
+    expect(cofunded.why).toContain('menos que el piso de 11 %');
+    expect(preview.readjust!.some((r) => r.type === 'LIGHTNING')).toBe(false);
+    expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).repriceTo).toBeNull();
+    expect(await dueActions(db, { accountId, joinLeadDays: 3, now })).toEqual([]);
+
+    // Ahora de verdad: queda anotado el precio nuevo y la corrida lo manda como cambio de precio, sin sacarla.
+    await generatePlan(db, { accountId, productId, now, readjustEvents: true });
+    expect(Number((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).repriceTo)).toBe(at11);
+    const due = await dueActions(db, { accountId, joinLeadDays: 3, now });
+    expect(due.map((d) => [d.reprice, d.price, d.repriceFrom])).toEqual([[true, at11, at10]]);
+    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    expect(sent).toEqual([{ what: 'reprice', publicationId: flat, value: at11 }]);
+    const after = await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } });
+    expect(after).toMatchObject({ state: 'ON', repriceTo: null });
+    expect(Number(after.price)).toBe(at11);
+    expect(Number(after.marginPct)).toBeGreaterThanOrEqual(11);
+    // Ya quedó en regla: otra vez no hay nada que reajustar.
+    const again = await generatePlan(db, { accountId, productId, now, readjustEvents: true });
+    expect(again.readjust!.find((r) => r.publicationId === flat)!.result).toBe('same');
+    expect(await dueActions(db, { accountId, joinLeadDays: 3, now })).toEqual([]);
+
+    // Si el canal rechaza el cambio, sigue adentro al precio anterior, con el motivo, y no se insiste.
+    await savePromoSettings(db, { accountId, userId: null, rules: { floors: { eventPct: 12 } } });
+    await generatePlan(db, { accountId, productId, now, readjustEvents: true });
+    reject = (what) => (what === 'reprice' ? 'New deal_price must be lower than current deal_price' : null);
+    sent.length = 0;
+    const r = await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    expect(r.done.map((d) => [d.reprice, d.ok])).toEqual([[true, false]]);
+    const kept = await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } });
+    expect(kept).toMatchObject({ state: 'ON', repriceTo: null, lastError: expect.stringContaining('deal_price') });
+    expect(Number(kept.price)).toBe(at11);
+  }, 60_000);
+
+  it('un reajuste que deja más de 20 % de descuento en un producto sin tope espera confirmación', async () => {
+    const { generatePlan } = await import('@/lib/promo/plan');
+    const { applyDue, confirmBigDiscounts, dueActions, pendingConfirmations } = await import('@/lib/promo/apply');
+    const { savePromoSettings } = await import('@/lib/promo/settings');
+    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 12, floorMarginPct: 10 });
+    // Ya está adentro de NAVIDAD con un precio que deja 30 %; la receta busca 12 %, y eso es más de 20 % de descuento.
+    const high = priceForMargin(eco(0, listOf(0)), 30)!;
+    await db.channelPromotionItem.create({
+      data: { publicationId: flat, group: 'DEAL:NAV', ref: JSON.stringify(['DEAL', 'NAV', null]), type: 'DEAL', name: 'NAVIDAD', kind: 'Campaña tradicional', status: 'active', join: null, start: day(-1), finish: day(10), price: high, maxPrice: listOf(0) - 1, minPrice: 1000, listPrice: listOf(0), canLeave: true, seenAt: now },
+    });
+    await db.productPromotion.update({ where: { productId }, data: { lifecycle: 'MATURE' } });
+    await generatePlan(db, { accountId, productId, now, readjustEvents: true });
+    const waiting = await pendingConfirmations(db, { accountId, now });
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0].price).toBe(priceForMargin(eco(0, listOf(0)), 12));
+    expect(waiting[0].discountPct!).toBeGreaterThan(20);
+    // Sin confirmar no toca nada; ni la corrida que vuelve a mirar el producto le saca la espera.
+    expect(await dueActions(db, { accountId, joinLeadDays: 3, now })).toEqual([]);
+    await generatePlan(db, { accountId, productId, now });
+    expect(await pendingConfirmations(db, { accountId, now })).toHaveLength(1);
+    // Confirmado, queda para mandar.
+    expect(await confirmBigDiscounts(db, { accountId, itemIds: [waiting[0].itemId], now })).toBe(1);
+    expect((await dueActions(db, { accountId, joinLeadDays: 3, now })).map((d) => d.reprice)).toEqual([true]);
+    sent.length = 0;
+    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    expect(sent.map((x) => x.what)).toEqual(['reprice']);
+  }, 30_000);
 
   it('cada corrida automática queda anotada, haya hecho algo o no, y mientras una está en curso no arranca otra', async () => {
     const { promotionsPass, lastRuns } = await import('@/lib/promo/run');

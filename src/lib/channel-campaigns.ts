@@ -178,6 +178,37 @@ export async function sendCampaignNow(
 }
 
 /**
+ * Cambia el precio de una publicación que ya está adentro de una campaña, sin sacarla, donde el canal lo permite.
+ * Queda en el Registro. Devuelve el motivo si no se pudo.
+ */
+export async function repriceCampaignNow(
+  db: PrismaClient,
+  args: { accountId: string; publicationId: string; ref: string; name: string; price: number; userId: string | null },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const p = await loadPublication(db, args.accountId, args.publicationId);
+  const publisher = checkPublisher(p);
+  const text = `${args.name}: cambio de precio a ${formatPrice(args.price)}`;
+  const record = (kind: 'SENT' | 'REJECTED', message: string | null) => db.channelSyncChange.create({ data: { publicationId: p.id, field: 'campaign', kind, before: undefined, after: text, message, userId: args.userId } });
+  if (!publisher.updateCampaignPrice || !publisher.canUpdateCampaignPrice?.(args.ref)) return { ok: false, error: `En este tipo de campaña ${p.channelName} no deja cambiar el precio de una publicación que ya participa.` };
+  try {
+    await withAccessToken(db, p.store.id, (token) => publisher.updateCampaignPrice!(token, p.externalId, args.ref, args.price));
+  } catch (e) {
+    if (e instanceof PublishError || e instanceof ConnectError) {
+      await record('REJECTED', e.message);
+      return { ok: false, error: e.message };
+    }
+    throw e;
+  }
+  await record('SENT', null);
+  return { ok: true };
+}
+
+/** Si a una publicación que ya está adentro de esa campaña se le puede cambiar el precio sin sacarla. */
+export function canRepriceCampaign(channelKind: Parameters<typeof getChannelPublisher>[0], ref: string): boolean {
+  return getChannelPublisher(channelKind)?.canUpdateCampaignPrice?.(ref) ?? false;
+}
+
+/**
  * Desde Por subir: manda lo pedido de la publicación, en el orden en que se
  * pidió. Lo que sale bien deja de estar pendiente; lo que el canal no acepta
  * queda con su motivo. Una conexión cortada corta el resto.
