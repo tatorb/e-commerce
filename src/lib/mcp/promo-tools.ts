@@ -738,7 +738,7 @@ const generate = defineTool({
       .describe('true = si la franja base que ya está prendida quedaría con otra rentabilidad con las reglas de ahora, la corta y arranca otra desde este momento, para que el precio nuevo valga desde hoy. La app reemplaza el descuento en el canal en su próxima corrida. Sin esto, lo que ya empezó no se toca.'),
     reajustar_eventos: z
       .preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() === 'true' : v), z.boolean().optional())
-      .describe('true = mira también los eventos en curso: las formas de cobro que ya están adentro de una campaña del canal y que, con el piso de los eventos, el tope de descuento, el costo y las reglas de ahora, tendrían otro precio. En la campaña tradicional (DEAL) la app le cambia el precio sin sacarla, en su próxima corrida. En las co-fondeadas, las co-fondeadas automáticas y los precios competitivos el precio lo pone el canal y no se puede cambiar: no se tocan, y se dice cuánto dejan. La relámpago y la oferta del día tampoco se tocan. No toca lo armado o decidido a mano. Un reajuste que deja más de 20 % de descuento en un producto sin tope espera confirmación. Con solo_mostrar, devuelve en eventos_en_curso cada una con el precio de antes y el de después, sin guardar nada.'),
+      .describe('true = mira también los eventos en curso: las formas de cobro que ya están adentro de una campaña del canal y que, con el piso de los eventos, el tope de descuento, el costo y las reglas de ahora, tendrían otro precio. En la campaña tradicional (DEAL) la app le cambia el precio sin sacarla, en su próxima corrida. En las co-fondeadas, las co-fondeadas automáticas y los precios competitivos el precio lo pone el canal y no se puede cambiar: no se tocan, y se dice cuánto dejan. La relámpago y la oferta del día tampoco se tocan. No toca lo armado o decidido a mano. Adentro de la campaña el canal deja de informar entre qué precios acepta: la app usa el rango de la invitación de esa publicación o el de otra publicación del producto en la misma campaña. Si no hay ninguno, solo manda el reajuste cuando sube el precio para el comprador y deja por lo menos 5 % de descuento (sin_rango_informado en el detalle): nunca baja el precio sin conocer el rango. El reajuste corre solo cuando se pide acá: ni la corrida automática ni lo_que_toca lo calculan por su cuenta, solo mandan lo que este pedido dejó anotado. Un reajuste que deja más de 20 % de descuento en un producto sin tope espera confirmación. Con solo_mostrar, devuelve en eventos_en_curso cada una con el precio de antes y el de después, sin guardar nada.'),
     desde: z.coerce.number().int().min(0).optional().describe('Cuántos productos saltear, para seguir cuando no entraron todos. Con solo_mostrar hace falta: sin guardar, la lista no avanza sola.'),
   }),
   readOnly: false,
@@ -770,6 +770,8 @@ const generate = defineTool({
               eventos_en_curso: {
                 que_es: args.solo_mostrar === true ? 'Lo que se reajustaría. No se guardó ni se mandó nada.' : 'A las que cambian les quedó anotado el precio nuevo: la app lo manda al canal en su próxima corrida, o ahora con apply_promotion_changes, accion lo_que_toca.',
                 se_reajustan: changing.length,
+                // De esas, las que el canal no informa entre qué precios acepta: se mandan igual porque suben el precio.
+                de_esas_sin_rango_informado: changing.filter((x) => x.range === 'sin rango').length,
                 productos_con_reajuste: new Set(changing.map((x) => x.product)).size,
                 ya_estan_bien: events.filter((x) => x.result === 'same').length,
                 no_se_tocan: events.filter((x) => x.result === 'untouched').length,
@@ -786,6 +788,7 @@ const generate = defineTool({
                     rentabilidad_de_antes_pct: x.before.marginPct,
                     ...(x.after ? { precio_de_despues: x.after.price, rentabilidad_de_despues_pct: x.after.marginPct } : {}),
                     ...(x.confirm ? { espera_confirmacion: true } : {}),
+                    ...(x.result === 'change' ? (x.range === 'sin rango' ? { sin_rango_informado: true } : x.range !== 'canal' ? { rango_tomado_de: x.range === 'invitación' ? 'la invitación de esta publicación' : 'otra publicación del producto en la misma campaña' } : {}) : {}),
                     ...(x.why ? { motivo: x.why } : {}),
                   })),
               },

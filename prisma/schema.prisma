@@ -3319,6 +3319,9 @@ model PromotionSlotItem {
   confirmedPrice Decimal?      @db.Decimal(14, 2)
   // Ya está adentro de la campaña y hay que cambiarle el precio a este: lo manda la próxima corrida.
   repriceTo      Decimal?      @db.Decimal(14, 2)
+  // Entre qué precios aceptaba el canal esta publicación en la invitación a la campaña. Una vez adentro deja de informarlo.
+  inviteMinPrice Decimal?      @db.Decimal(14, 2)
+  inviteMaxPrice Decimal?      @db.Decimal(14, 2)
 
   @@unique([slotId, publicationId])
   @@index([publicationId])

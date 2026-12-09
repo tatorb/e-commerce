@@ -277,6 +277,8 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
       }
       continue;
     }
+    const invited = slot.group ? promo.campaigns.find((c) => c.group === slot.group && c.publicationId === o.publicationId) : undefined;
+    const window = invited && invited.status === 'invited' && (invited.minPrice !== null || invited.maxPrice !== null) ? { min: invited.minPrice, max: invited.maxPrice } : null;
     // Lo que la app ya mandó sigue como quedó, salvo que el canal ya lo muestre adentro o anotado.
     const applied = prev?.appliedAt != null;
     if (applied && d.state !== 'ON' && d.state !== 'SCHEDULED') continue;
@@ -298,6 +300,9 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
       ...(rejected ? { attempts: 0, lastError: null, nextTryAt: null } : {}),
       // Si ya estaba en el canal sin que la app lo mandara, cuenta desde que se vio.
       ...(inChannel && !applied ? { appliedAt: now, measureAt: new Date(now.getTime() + settings.rules.timing.measureDays * DAY) } : {}),
+      // El rango de precios de la invitación se guarda: una vez adentro el canal deja de informarlo, y hace falta
+      // para reajustar el precio del evento en curso.
+      ...(window && !(prev && sameNumber(prev.inviteMinPrice, window.min) && sameNumber(prev.inviteMaxPrice, window.max)) ? { inviteMinPrice: window.min, inviteMaxPrice: window.max } : {}),
     };
     if (prev) {
       // Si quedó decidido igual que antes no se escribe nada: un producto con muchas publicaciones y muchas franjas
@@ -305,6 +310,7 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
       const same =
         !rejected &&
         !('appliedAt' in data) &&
+        !('inviteMinPrice' in data) &&
         prev.state === data.state &&
         prev.capped === data.capped &&
         prev.reason === data.reason &&

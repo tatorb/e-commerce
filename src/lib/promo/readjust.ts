@@ -1,6 +1,6 @@
 import type { PrismaClient } from '@/generated/prisma/client';
-import { decideCampaign, marginAt } from '@/domain/promo/entry';
-import { BIG_DISCOUNT_PCT, discountOf } from '@/domain/promo/params';
+import { decideCampaign, marginAt, OWN_DISCOUNT_RANGE, priceForMargin } from '@/domain/promo/entry';
+import { BIG_DISCOUNT_PCT, capPrice, discountOf } from '@/domain/promo/params';
 import { targetMargin } from '@/domain/promo/plan';
 import { layerFloor } from '@/domain/promo/rules';
 import { canRepriceCampaign } from '@/lib/channel-campaigns';
@@ -33,6 +33,9 @@ export type Readjust = {
   after: { price: number; marginPct: number } | null;
   // Un descuento grande sin tope: no se manda hasta que una persona lo confirme.
   confirm: boolean;
+  // De dónde sale el rango de precios que acepta el canal: lo informa ahora, lo informó en la invitación de esta
+  // publicación, se tomó de otra publicación del producto en la misma campaña, o no hay ninguno.
+  range: 'canal' | 'invitación' | 'familia' | 'sin rango';
 };
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -72,14 +75,73 @@ export async function readjustEvents(db: Db, args: { accountId: string; productI
       const list = row.listPrice ?? o.eco.listPrice;
       const priceNow = row.price ?? (item.price === null ? null : Number(item.price));
       const marginNow = priceNow === null ? null : marginAt(o.eco, priceNow, row.channelPct, list);
-      const base = { itemId: item.id, slotId: slot.id, slot: slot.name, publicationId: item.publicationId, externalId: item.publication.externalId, type: row.type, kind: row.kind, before: { price: priceNow, marginPct: marginNow === null ? null : round2(marginNow) }, confirm: false };
+      // El rango de precios que acepta el canal. Adentro de la campaña deja de informarlo: se busca el de la
+      // invitación de esta publicación y, si no, el de otra publicación del producto en la misma campaña, en
+      // proporción a su precio publicado.
+      let window: { min: number | null; max: number | null } | null = row.minPrice !== null || row.maxPrice !== null ? { min: row.minPrice, max: row.maxPrice } : null;
+      let range: Readjust['range'] = window ? 'canal' : 'sin rango';
+      if (!window && (item.inviteMinPrice !== null || item.inviteMaxPrice !== null)) {
+        window = { min: item.inviteMinPrice === null ? null : Number(item.inviteMinPrice), max: item.inviteMaxPrice === null ? null : Number(item.inviteMaxPrice) };
+        range = 'invitación';
+      }
+      if (!window && list !== null && list > 0) {
+        const scaled = (min: number | null, max: number | null, theirList: number | null) =>
+          theirList !== null && theirList > 0 ? { min: min === null ? null : Math.ceil((min / theirList) * list), max: max === null ? null : Math.floor((max / theirList) * list) } : null;
+        for (const other of slot.items) {
+          if (other.id === item.id) continue;
+          const theirs = promo.campaigns.find((c) => c.group === slot.group && c.publicationId === other.publicationId);
+          const theirList = theirs?.listPrice ?? promo.options.find((x) => x.publicationId === other.publicationId)?.eco.listPrice ?? null;
+          const found =
+            theirs && (theirs.minPrice !== null || theirs.maxPrice !== null)
+              ? scaled(theirs.minPrice, theirs.maxPrice, theirList)
+              : other.inviteMinPrice !== null || other.inviteMaxPrice !== null
+                ? scaled(other.inviteMinPrice === null ? null : Number(other.inviteMinPrice), other.inviteMaxPrice === null ? null : Number(other.inviteMaxPrice), theirList)
+                : null;
+          if (found) {
+            window = found;
+            range = 'familia';
+            break;
+          }
+        }
+      }
+      const base = { itemId: item.id, slotId: slot.id, slot: slot.name, publicationId: item.publicationId, externalId: item.publication.externalId, type: row.type, kind: row.kind, before: { price: priceNow, marginPct: marginNow === null ? null : round2(marginNow) }, confirm: false, range };
       const under = marginNow !== null && marginNow < floor ? ` Hoy deja ${pct(marginNow)}, menos que el piso de ${pct(floor)} de los eventos: si no la querés ahí, sacala a mano.` : '';
       if (!canRepriceCampaign(item.publication.store.channel.kind, row.ref)) {
         out.push({ ...base, result: 'untouched', after: null, why: `${row.kind}: en este tipo de campaña ${promo.channelName} no deja cambiar el precio de una publicación que ya participa (el precio lo pone el canal). No se toca.${under}` });
         continue;
       }
+      if (!window) {
+        // Sin ningún rango: solo se sube el precio para el comprador, nunca se baja a ciegas, y dejando por lo menos
+        // el descuento mínimo que pide el canal. Se manda igual y, si el canal lo rechaza, sigue como estaba.
+        const wanted = priceNow === null || list === null ? null : priceForMargin(o.eco, Math.max(target, floor), row.channelPct, list);
+        const price = wanted === null ? null : Math.max(wanted, capPrice(list, cap) ?? 0);
+        if (price === null || priceNow === null) {
+          out.push({ ...base, result: 'untouched', after: null, why: `${promo.channelName} no informa entre qué precios acepta y falta el costo o el precio para calcular el nuevo. No se toca.${under}` });
+          continue;
+        }
+        if (Math.abs(price - priceNow) < 1) {
+          out.push({ ...base, result: 'same', after: null, why: null });
+          continue;
+        }
+        if (price < priceNow) {
+          out.push({ ...base, result: 'untouched', after: null, why: `El reajuste bajaría el precio para el comprador y ${promo.channelName} no informa entre qué precios acepta: sin conocer el rango no se baja. No se toca.` });
+          continue;
+        }
+        const discount = discountOf(list, price);
+        if (discount === null || discount < OWN_DISCOUNT_RANGE.min) {
+          out.push({ ...base, result: 'untouched', after: null, why: `Al precio que toca quedaría con ${discount === null ? 'menos' : pct(discount)} de descuento sobre el precio publicado, menos del ${pct(OWN_DISCOUNT_RANGE.min)} que pide una campaña, y ${promo.channelName} no informa el rango. No se manda.${under}` });
+          continue;
+        }
+        const margin = marginAt(o.eco, price, row.channelPct, list);
+        out.push({ ...base, result: 'change', after: { price, marginPct: margin === null ? 0 : round2(margin) }, why: `${promo.channelName} no informa entre qué precios acepta esta publicación ni hay un rango de la invitación: se manda igual porque sube el precio y deja ${pct(discount)} de descuento. Si el canal lo rechaza, sigue adentro al precio anterior.`, confirm: false });
+        if (!args.preview) {
+          await db.promotionSlotItem.update({ where: { id: item.id }, data: { repriceTo: price, confirmNeeded: false, lastError: null, nextTryAt: null } });
+          changes = true;
+        }
+        continue;
+      }
       // Como si la invitaran de nuevo: el precio que deja la rentabilidad del evento, dentro de lo que acepta el canal.
-      const d = decideCampaign({ eco: o.eco, invite: { ...row, status: 'invited', join: 'price' }, targetMarginPct: target, floorMarginPct: floor, maxDiscountPct: cap });
+      const d = decideCampaign({ eco: o.eco, invite: { ...row, minPrice: window.min, maxPrice: window.max, status: 'invited', join: 'price' }, targetMarginPct: target, floorMarginPct: floor, maxDiscountPct: cap });
       if (!d.in) {
         out.push({ ...base, result: 'untouched', after: null, why: `No hay un precio que la deje en regla: ${d.text} Sigue adentro como está: la app no la saca sola.` });
         continue;
