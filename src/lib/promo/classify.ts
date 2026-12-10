@@ -1,3 +1,4 @@
+import { buyerPieces, priceForPieces } from '@/domain/pieces';
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { finalPriceOf } from '@/domain/pricing';
 import { proposeCompetition, proposeLifecycle, type ProductFacts } from '@/domain/promo/classify';
@@ -87,13 +88,14 @@ export async function classifyAccount(
       name: true,
       brand: true,
       stockSince: true,
+      piecesPerUnit: true,
       promotion: true,
       ...COST_SELECT,
       stock: { select: { quantity: true } },
       publications: {
         where: live,
         orderBy: { createdAt: 'asc' },
-        select: { id: true, createdAt: true, recreatedFromId: true, mainOptionId: true, installments: true, channelCopy: { select: { installments: true, price: true, discount: true } }, store: { select: { saleReader: { select: { historyDoneAt: true } } } } },
+        select: { id: true, createdAt: true, recreatedFromId: true, mainOptionId: true, installments: true, unitsPerSale: true, channelCopy: { select: { installments: true, price: true, discount: true } }, store: { select: { saleReader: { select: { historyDoneAt: true } } } } },
       },
     },
   });
@@ -115,17 +117,22 @@ export async function classifyAccount(
   // La competencia de todos, en una sola consulta: la guardada en el producto y la guardada en sus publicaciones.
   const competitors = await db.competitorListing.findMany({
     where: { listPrice: { not: null }, OR: [{ productId: { in: products.map((p) => p.id) } }, { publicationId: { in: ids } }] },
-    select: { productId: true, publicationId: true, listPrice: true, discountPct: true, brand: true },
+    select: { productId: true, publicationId: true, listPrice: true, discountPct: true, brand: true, pieces: true },
   });
   const productOf = new Map(products.flatMap((p) => p.publications.map((x) => [x.id, p.id] as const)));
+  // Las piezas que recibe el comprador en la forma sin cuotas de cada producto: la competencia se compara por pieza.
+  const flatOf = (p: (typeof products)[number]) => p.publications.find((x) => (x.channelCopy?.installments ?? x.installments) === 0 && x.channelCopy?.price != null);
+  const ourPieces = new Map(products.map((p) => [p.id, buyerPieces(p.piecesPerUnit, flatOf(p)?.unitsPerSale ?? p.publications[0]?.unitsPerSale ?? 1)] as const));
   const cheapest = new Map<string, number>();
   // Las marcas de la competencia que cuentan para la marca de cada producto, si su marca tiene lista.
   const counted = new Map(products.map((p) => [p.id, countedBrands(rules, p.brand)] as const));
   const others = new Set<string>();
   for (const c of competitors) {
     const owner = c.productId ?? (c.publicationId ? productOf.get(c.publicationId) : undefined);
-    const price = Math.round(finalPriceOf(Number(c.listPrice), Number(c.discountPct ?? 0)));
-    if (!owner || !(price > 0)) continue;
+    if (!owner) continue;
+    // El precio del competidor, llevado a las piezas que vende la nuestra.
+    const price = Math.round(priceForPieces(finalPriceOf(Number(c.listPrice), Number(c.discountPct ?? 0)), c.pieces, ourPieces.get(owner) ?? 1));
+    if (!(price > 0)) continue;
     const list = counted.get(owner);
     if (list && !list.keys.has(brandKey(c.brand))) {
       others.add(owner);
@@ -153,7 +160,7 @@ export async function classifyAccount(
     }
     const complete = p.publications.every((x) => x.store.saleReader?.historyDoneAt != null);
     // El precio sin cuotas de hoy, para comparar con el competidor.
-    const flat = p.publications.find((x) => (x.channelCopy?.installments ?? x.installments) === 0 && x.channelCopy?.price != null);
+    const flat = flatOf(p);
     const facts: ProductFacts = {
       ageDays: known.length > 0 ? Math.floor((now.getTime() - Math.min(...known)) / DAY) : null,
       units90: complete ? (u90.get(p.id) ?? 0) : null,

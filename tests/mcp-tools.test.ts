@@ -68,6 +68,7 @@ describe('lista de herramientas', () => {
       'get_promotion_settings',
       'review_invitations',
       'refresh_competitors',
+      'list_piece_differences',
     ]);
     for (const t of tools) {
       expect(t.inputSchema.type).toBe('object');

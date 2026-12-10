@@ -26,6 +26,7 @@ const row = (title: string, link: string | null, surveyedAt: string | null, list
   title,
   url: link,
   soldQuantity: null,
+  pieces: null,
   sellerName: 'VENDEDOR',
   brand: 'Persan',
   listPrice,

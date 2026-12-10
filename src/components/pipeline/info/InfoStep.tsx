@@ -36,6 +36,7 @@ function competitorRow(c: TitleContext['competitors'][number]): CompetitorRow {
     discountPct: r.discountPct === 0 ? '' : decimal(r.discountPct),
     installments: String(r.installments),
     freeShipping: r.freeShipping,
+    pieces: r.pieces?.toString() ?? '',
     surveyedAt: r.surveyedAt ?? '',
     notes: r.notes ?? '',
   };

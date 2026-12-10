@@ -307,6 +307,20 @@ const getPriceStep = defineTool({
           }
         : {}),
       ...(data.discountRange ? { descuento_que_acepta_el_canal: { minimo_pct: data.discountRange.min, maximo_pct: data.discountRange.max } } : {}),
+      // Lo que recibe el comprador, y la competencia con su precio llevado a esas mismas piezas.
+      piezas: { piezas_por_unidad: data.pieces.perUnit ?? 'sin cargar (se toma 1)', unidades_por_venta: data.pieces.unitsPerSale, piezas_que_recibe_el_comprador: data.pieces.buyer },
+      ...(data.competitors.length > 0
+        ? {
+            competencia_por_pieza: data.competitors.map((c) => ({
+              vendedor: c.sellerName ?? c.title,
+              marca: c.brand,
+              piezas_que_vende: c.pieces ?? 'sin cargar (se toma que vende las mismas)',
+              precio_de_lista_para_las_mismas_piezas: Math.round(c.offer.listPrice),
+              descuento_pct: c.offer.discountPct,
+              ...(c.piecesNote ? { aclaracion: c.piecesNote } : {}),
+            })),
+          }
+        : {}),
       pestanas: data.groups.map((g) => ({
         ...groupForClaude(g, params, (x) => codes.get(x) ?? x),
         lo_que_acepta_el_canal: promotionsForClaude(promotions, g.publicationIds, g.price, data.discountRange),

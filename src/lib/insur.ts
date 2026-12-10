@@ -21,9 +21,10 @@ import {
   type SlotRef,
 } from '@/domain/insur';
 import { MAX_QUANTITY } from '@/domain/quantities';
-import { StockError, stockSlots, type StockSlot } from '@/domain/stock';
+import { StockError, stockSlots, unitsOf, type StockSlot } from '@/domain/stock';
 import { accountBranches } from '@/lib/branches';
 import { CostError, costMap, setProductCosts } from '@/lib/costs';
+import { fillPiecesFromInsur, insurPieceIssues, insurPieceWarnings } from '@/lib/pieces';
 import { closeSettledBranchTasks, settleSaleBranchTask } from '@/lib/sale-branch';
 import { affectedPublications, setProductStock, syncStock } from '@/lib/stock';
 
@@ -164,6 +165,10 @@ type SoldRow = { sold: number; assigned: Record<string, number>; pending: number
  * registró. Las canceladas y las devueltas no cuentan, ni lo que despacha el
  * canal desde su depósito. De cada medida: cuánto, de qué sucursal salió lo
  * que ya se sabe, y cuánto espera que una persona elija la sucursal.
+ *
+ * Cada venta resta las unidades por venta que tiene hoy la publicación que
+ * vendió, también las ventas anteriores al cambio de ese valor: si la
+ * publicación vendía el juego de 4 y decía 1, del depósito salieron 4.
  */
 export async function soldSince(db: Db, accountId: string, cutoff: Date): Promise<{ sales: number; units: number; byKey: Map<string, SoldRow> }> {
   const sales = await db.channelSale.findMany({
@@ -192,16 +197,37 @@ export async function soldSince(db: Db, accountId: string, cutoff: Date): Promis
   let count = 0;
   let units = 0;
   const counted: string[] = [];
+  type StoredLine = { publicationId?: unknown; quantity?: unknown; parts?: unknown };
+  const linesOf = (raw: unknown): StoredLine[] => (Array.isArray(raw) ? raw.filter((l): l is StoredLine => Boolean(l) && typeof l === 'object' && !Array.isArray(l)) : []);
+  // Las unidades por venta de hoy de cada publicación que vendió, y lo que lleva de cada pieza si es un combo.
+  const soldIds = [...new Set(sales.flatMap((s) => linesOf(s.lines).flatMap((l) => (typeof l.publicationId === 'string' ? [l.publicationId] : []))))];
+  const pubs = new Map(
+    (soldIds.length === 0
+      ? []
+      : await db.publication.findMany({
+          where: { id: { in: soldIds } },
+          select: { id: true, unitsPerSale: true, product: { select: { id: true, kind: true, comboItems: { select: { productId: true, quantity: true } } } } },
+        })
+    ).map((p) => [p.id, p]),
+  );
   for (const sale of sales) {
     if (cancelled.has(`${sale.storeId}|${sale.orderId}`)) continue;
     let any = false;
-    for (const line of Array.isArray(sale.lines) ? sale.lines : []) {
-      const parts = line && typeof line === 'object' && !Array.isArray(line) && Array.isArray((line as { parts?: unknown }).parts) ? ((line as { parts: unknown[] }).parts as unknown[]) : [];
+    for (const line of linesOf(sale.lines)) {
+      const parts = Array.isArray(line.parts) ? (line.parts as unknown[]) : [];
+      const pub = typeof line.publicationId === 'string' ? pubs.get(line.publicationId) : undefined;
+      const lineQuantity = typeof line.quantity === 'number' && line.quantity > 0 ? line.quantity : null;
       for (const part of parts) {
         const p = part as { productId?: unknown; key?: unknown; quantity?: unknown };
         if (typeof p?.productId !== 'string' || typeof p.key !== 'string' || typeof p.quantity !== 'number' || p.quantity <= 0) continue;
-        row(p.productId, p.key).sold += p.quantity;
-        units += p.quantity;
+        // Lo que salió del depósito, con las unidades por venta de hoy. Si no se puede saber, lo anotado al vender.
+        let quantity = p.quantity;
+        if (pub && lineQuantity !== null) {
+          const each = pub.product.kind === 'COMBO' ? (pub.product.comboItems.find((i) => i.productId === p.productId)?.quantity ?? null) : pub.product.id === p.productId ? 1 : null;
+          if (each !== null) quantity = each * unitsOf(pub.unitsPerSale) * lineQuantity;
+        }
+        row(p.productId, p.key).sold += quantity;
+        units += quantity;
         any = true;
       }
     }
@@ -338,6 +364,8 @@ export type RunSummary = {
   sync: { sent: number; failed: number; pending: boolean } | null;
   // Ventas que esperaban sucursal y la corrida resolvió, cerrando su tarea.
   settledSales?: number;
+  // Productos a los que la corrida les completó las piezas por unidad con las bocas de Insur.
+  piecesFilled?: number;
 };
 
 const emptySummary = (): RunSummary => ({
@@ -510,6 +538,8 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
 
   // ── El stock y el costo de los cruzados.
   const productIds = [...byProduct.keys()];
+  // Las piezas por unidad de los que no las tienen cargadas salen de las bocas, con el cruce seguro. No pisa nada.
+  if (!run.preview) summary.piecesFilled = (summary.piecesFilled ?? 0) + (await fillPiecesFromInsur(db, args.accountId, productIds));
   const branches = await accountBranches(db, args.accountId);
   const cordoba = branches.find((b) => depositOf(b.name) === 'cordoba') ?? null;
   const santaFe = branches.find((b) => depositOf(b.name) === 'santaFe') ?? null;
@@ -847,12 +877,13 @@ export async function doubtfulLinks(db: Db, accountId: string, limit = 300): Pro
 /** Lo que muestra la pantalla Sistema de Insur. */
 export async function loadInsurScreen(db: Db, accountId: string) {
   const settings = await insurSettings(db, accountId);
-  const [last, lastDone, counts, sales, doubt] = await Promise.all([
+  const [last, lastDone, counts, sales, doubt, pieces] = await Promise.all([
     db.insurSyncRun.findFirst({ where: { accountId }, orderBy: { startedAt: 'desc' } }),
     db.insurSyncRun.findFirst({ where: { accountId, status: 'DONE' }, orderBy: { startedAt: 'desc' } }),
     db.insurArticleLink.groupBy({ by: ['status'], where: { accountId }, _count: { _all: true } }),
     soldSince(db, accountId, settings.cutoffAt),
     doubtfulLinks(db, accountId),
+    insurPieceIssues(db, accountId),
   ]);
   const count = (s: InsurLinkStatus) => counts.find((c) => c.status === s)?._count._all ?? 0;
   return {
@@ -862,6 +893,8 @@ export async function loadInsurScreen(db: Db, accountId: string) {
     last: last ? runView(last) : null,
     lastDone: lastDone && lastDone.id !== last?.id ? runView(lastDone) : null,
     doubtful: doubt,
+    // Los productos cuyas piezas por unidad no coinciden con las bocas de Insur, o cuyas bocas no se leen como número.
+    pieces,
   };
 }
 
@@ -1006,6 +1039,7 @@ export async function insurProductData(db: Db, args: { accountId: string; produc
       warnings.push(`En ${r.code} cambió ${FIELD_LABEL[c.field]} desde la lectura anterior. Antes: "${c.before ?? 'vacío'}". Ahora: "${c.after ?? 'vacío'}".`);
     }
   }
+  warnings.push(...(await insurPieceWarnings(db, args.accountId, args.productId)));
   return { rows, warnings };
 }
 

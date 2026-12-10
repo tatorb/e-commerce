@@ -1,3 +1,4 @@
+import { piecesForClaude } from './piece-tools';
 import { insurDataForClaude } from './insur-tools';
 import { flexLabel } from '@/domain/flex';
 import { branchStockText } from '@/lib/branches';
@@ -136,6 +137,7 @@ function competitorOut(c: Parameters<typeof storedCompetitor>[0]) {
     descuento_pct: row.discountPct,
     cuotas_sin_interes: row.installments,
     envio_gratis: row.freeShipping,
+    piezas_que_vende: row.pieces,
     relevado: row.surveyedAt,
     notas: row.notes,
     precio_final: prices ? Math.round(prices.finalPrice * 100) / 100 : null,
@@ -737,6 +739,8 @@ const getPublication = defineTool({
     ]);
     // Lo que dice el sistema de Insur de este producto, solo de referencia.
     const insurData = await insurDataForClaude(ctx.db, { accountId: account.id, productId: product.id });
+    // Las piezas: lo que recibe el comprador contra lo que dicen el catálogo, el kit y el título.
+    const pieces = await piecesForClaude(ctx.db, account.id, id);
     const plan = plans.get(id) ?? null;
     const planRow = pub.unitsPerSale > 1 ? await ctx.db.publication.findUnique({ where: { id }, select: PLAN_SELECT }) : null;
     const r = research.research;
@@ -857,6 +861,7 @@ const getPublication = defineTool({
       },
       // De a cuántas unidades del stock vende. Se cambia con set_units_per_sale.
       unidades_por_venta: pub.unitsPerSale,
+      ...(pieces ? { piezas: pieces } : {}),
       cantidad_disponible: {
         actualizacion_automatica: pub.followsStock ? 'prendida' : 'apagada',
         ...(pub.unitsPerSale > 1 ? { vende_de_a: pub.unitsPerSale, stock_del_producto_en_unidades: planRow ? productStockUnits(planRow) : null, cantidad_para_el_canal: planRow ? productStockOf(planRow) : null } : {}),

@@ -29,6 +29,8 @@ export type CompetitorRow = {
   // "0" es sin cuotas.
   installments: string;
   freeShipping: boolean;
+  // Cuántas piezas vende, para comparar el precio por pieza. Vacío: las mismas que la nuestra.
+  pieces: string;
   // El día, como 2026-10-23.
   surveyedAt: string;
   notes: string;
@@ -44,6 +46,7 @@ export const EMPTY_COMPETITOR: CompetitorRow = {
   discountPct: '',
   installments: '0',
   freeShipping: false,
+  pieces: '',
   surveyedAt: '',
   notes: '',
 };
@@ -51,7 +54,7 @@ export const EMPTY_COMPETITOR: CompetitorRow = {
 const MIN = 3;
 
 // Al cambiar el precio, el descuento, las cuotas o el envío, el relevamiento es de hoy.
-const PRICE_FIELDS: (keyof CompetitorRow)[] = ['listPrice', 'discountPct', 'installments', 'freeShipping'];
+const PRICE_FIELDS: (keyof CompetitorRow)[] = ['listPrice', 'discountPct', 'installments', 'freeShipping', 'pieces'];
 
 export const installmentsLabel = (n: number) => (n === 0 ? 'Sin cuotas' : `${n} cuotas`);
 
@@ -97,7 +100,7 @@ export function CompetitorsForm({
       {rows.map((row, index) => {
         const id = (key: string) => `competitor-${index}-${key}`;
         const prices = calculated(row, shippingCost);
-        const field = (key: 'url' | 'title' | 'sellerName' | 'brand' | 'soldQuantity' | 'listPrice' | 'discountPct' | 'notes', label: string, extra: { placeholder?: string; numeric?: boolean; className?: string } = {}) => (
+        const field = (key: 'url' | 'title' | 'sellerName' | 'brand' | 'soldQuantity' | 'listPrice' | 'discountPct' | 'pieces' | 'notes', label: string, extra: { placeholder?: string; numeric?: boolean; className?: string } = {}) => (
           <div className={extra.className ?? 'col-span-1'}>
             <Label htmlFor={id(key)} className="mb-1 block text-xs text-muted-foreground">
               {label}
@@ -199,6 +202,7 @@ export function CompetitorsForm({
                   disabled={disabled}
                 />
               </div>
+              {field('pieces', 'Piezas que vende', { placeholder: 'Por ejemplo 4', numeric: true, className: 'col-span-1 sm:col-span-3' })}
               {field('notes', 'Notas', { placeholder: 'Otras promociones, combos…', className: 'col-span-2 sm:col-span-12' })}
             </div>
             {prices ? (

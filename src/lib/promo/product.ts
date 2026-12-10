@@ -10,6 +10,8 @@ import { loadPromoSettings } from './settings';
 import { resolveParams, type ResolvedParams } from '@/domain/promo/params';
 import { loadParamLevels, type ParamLevels } from './params';
 import { loadOptionTable } from '@/lib/option-table';
+import { setsOf } from '@/domain/stock';
+import { buyerPieces, priceForPieces } from '@/domain/pieces';
 
 // Lo que hace falta de un producto para sus promociones: sus etiquetas, cada
 // forma de cobro de cada medida con su costo y su precio de hoy, lo que el
@@ -82,7 +84,8 @@ export type ProductPromo = {
   options: PromoOption[];
   campaigns: StoredCampaign[];
   // El precio para el comprador del competidor más barato, y de quién es.
-  competitor: { price: number; seller: string | null; surveyedAt: Date | null } | null;  // Los parámetros de promoción que valen para el producto, con el nivel de donde sale cada uno, y lo guardado en cada nivel.
+  // price: el precio a igualar, ya llevado a las piezas que vende la nuestra (ourPieces). pieces: las que vende el competidor, si se cargó.
+  competitor: { price: number; seller: string | null; surveyedAt: Date | null; pieces?: number | null; ourPieces?: number } | null;  // Los parámetros de promoción que valen para el producto, con el nivel de donde sale cada uno, y lo guardado en cada nivel.
   params: ResolvedParams;
   paramLevels: ParamLevels;
 };
@@ -159,11 +162,13 @@ export function campaignOfRow(r: {
 export async function loadProductPromo(db: Db, accountId: string, productId: string): Promise<ProductPromo | null> {
   const product = await db.product.findFirst({
     where: { id: productId, accountId },
-    select: { id: true, name: true, brand: true, stockSince: true, promotion: true, stock: { select: { key: true, label: true, quantity: true } } },
+    select: { id: true, name: true, brand: true, piecesPerUnit: true, stockSince: true, promotion: true, stock: { select: { key: true, label: true, quantity: true } } },
   });
   if (!product) return null;
   const heads = await productHeads(db, productId);
   const options: PromoOption[] = [];
+  // De a cuántas unidades vende cada publicación.
+  const flatUnitsOf = new Map<string, number>();
   let channelName = '';
   for (const head of heads) {
     const table = await loadOptionTable(db, { accountId, publicationId: head, campaigns: false });
@@ -173,9 +178,11 @@ export async function loadProductPromo(db: Db, accountId: string, productId: str
       for (const m of g.measures) {
         // El stock de la medida, si la app lo lleva: por el nombre de la medida, o el único que hay.
         const stockRow = product.stock.length === 1 && !m.measure ? product.stock[0] : product.stock.find((s) => norm(s.label) === norm(m.measure) && norm(s.label) !== '');
-        const stock = product.stockSince && stockRow ? stockRow.quantity : null;
+        // Lo que alcanza para vender: con unidades por venta, los juegos enteros, no las unidades sueltas.
+        const stock = product.stockSince && stockRow ? Math.max(setsOf(stockRow.quantity, g.unitsPerSale), 0) : null;
         const push = (plan: InstallmentPlan | null, o: (typeof m.modes)[number]['options'][number]) => {
           if (options.some((x) => x.publicationId === o.id)) return;
+          flatUnitsOf.set(o.id, g.unitsPerSale);
           const eco: OptionEconomics = { cost: g.cost, params: table.params, plan, listPrice: o.priceNow };
           // Una publicación entra una sola vez, aunque la tabla la traiga por dos lados.
           if (options.some((x) => x.publicationId === o.id)) return;
@@ -236,14 +243,17 @@ export async function loadProductPromo(db: Db, accountId: string, productId: str
   let competitor: ProductPromo['competitor'] = null;
   if (heads.length > 0) {
     const owner = await competitorOwner(db, heads[0]);
-    const listed = owner ? await loadCompetitors(db, owner, { sellerName: true, title: true, listPrice: true, discountPct: true, surveyedAt: true, brand: true }) : [];
+    const listed = owner ? await loadCompetitors(db, owner, { sellerName: true, title: true, listPrice: true, discountPct: true, surveyedAt: true, brand: true, pieces: true }) : [];
+    // Se compara por pieza, contra la forma sin cuotas: el precio del competidor se lleva a las piezas que vende la nuestra.
+    const flatUnits = flatUnitsOf.get(options.find((o) => o.plan === 0)?.publicationId ?? '') ?? flatUnitsOf.get(heads[0]) ?? 1;
+    const ourPieces = buyerPieces(product.piecesPerUnit, flatUnits);
     // Si la marca del producto tiene su lista de marcas que cuentan, el precio a igualar sale solo de esas.
     const counted = countedBrands((await loadPromoSettings(db, accountId)).rules.classify, product.brand);
     for (const c of listed) {
       if (c.listPrice === null) continue;
       if (counted && !counted.keys.has(brandKey(c.brand))) continue;
-      const price = Math.round(finalPriceOf(Number(c.listPrice), Number(c.discountPct ?? 0)));
-      if (price > 0 && (!competitor || price < competitor.price)) competitor = { price, seller: c.sellerName?.trim() || c.title, surveyedAt: c.surveyedAt };
+      const price = Math.round(priceForPieces(finalPriceOf(Number(c.listPrice), Number(c.discountPct ?? 0)), c.pieces, ourPieces));
+      if (price > 0 && (!competitor || price < competitor.price)) competitor = { price, seller: c.sellerName?.trim() || c.title, surveyedAt: c.surveyedAt, pieces: c.pieces, ourPieces };
     }
   }
   const paramLevels = await loadParamLevels(db, accountId, product);

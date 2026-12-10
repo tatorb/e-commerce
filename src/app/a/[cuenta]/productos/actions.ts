@@ -7,6 +7,7 @@ import { prisma } from '@/lib/db';
 import { requireUser } from '@/lib/auth/session';
 import { getChannelAdapter } from '@/channels';
 import { parsePrice } from '@/domain/money';
+import { parsePiecesPerUnit } from '@/domain/pieces';
 import { dropEmptyRows, productInputSchema, saveProduct, type ProductInput } from '@/domain/products';
 import { assertNotInCombos, ComboError } from '@/domain/combos';
 import {
@@ -30,7 +31,8 @@ async function accountIdFor(slug: string): Promise<string | null> {
 export async function saveProductAction(
   accountSlug: string,
   productId: string | null,
-  input: ProductInput,
+  // piecesPerUnit: las piezas por unidad, aparte de la ficha. Sin mandar, quedan como están.
+  input: ProductInput & { piecesPerUnit?: string | null },
 ): Promise<SaveResult> {
   return act(accountSlug, { section: 'productos', does: (productId ? 'Guardó la ficha del producto' : 'Creó un producto'), productId }, async () => {
     await requireUser();
@@ -39,9 +41,12 @@ export async function saveProductAction(
 
     const parsed = productInputSchema.safeParse(dropEmptyRows(input));
     if (!parsed.success) return { ok: false, error: parsed.error.issues[0]?.message ?? 'Revisá los datos.' };
+    const pieces = input.piecesPerUnit === undefined ? undefined : parsePiecesPerUnit(input.piecesPerUnit);
+    if (pieces === 'invalid') return { ok: false, error: 'Las piezas por unidad tienen que ser un número entero de 1 en adelante, por ejemplo 4.' };
 
     try {
       const { id } = await saveProduct(prisma, { accountId, productId, data: parsed.data });
+      if (pieces !== undefined) await prisma.product.updateMany({ where: { id, accountId, kind: 'INDIVIDUAL' }, data: { piecesPerUnit: pieces } });
       revalidatePath(`/a/${accountSlug}`, 'layout');
       return { ok: true, id };
     } catch (e) {

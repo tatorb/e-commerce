@@ -1,3 +1,4 @@
+import { setPiecesPerUnit } from '@/lib/pieces';
 import { CatalogError } from '@/domain/catalog-data';
 import { z } from 'zod';
 import { noteTitleNotPushed } from '@/lib/title-push-state';
@@ -435,6 +436,16 @@ const updateProductInfoTool = defineTool({
       .describe(
         'La garantía del producto, en texto, por ejemplo "15 días de garantía de fábrica". Es de la ficha: se usa al crear una publicación que no tiene garantía propia ni de la cuenta. La garantía de cada publicación en el canal (tipo y tiempo) se carga con set_warranty. Vacío la borra; sin mandar, queda como está.',
       ),
+    piezas_por_unidad: z
+      .number()
+      .int()
+      .min(1)
+      .max(1000)
+      .nullable()
+      .optional()
+      .describe(
+        'Cuántas piezas trae una unidad del producto, la unidad en que están su stock y su costo: 1 si el stock es por pieza suelta, 4 si cada unidad del stock es un juego de 4. Con el sistema de Insur tiene que ser igual a las bocas del artículo cruzado. Lo que recibe el comprador es esto por las unidades por venta de la publicación (set_units_per_sale). null lo borra; sin mandar, queda como está.',
+      ),
     medidas: z
       .array(z.object({ medida: z.string().optional(), sku: z.string().optional() }))
       .max(100)
@@ -568,6 +579,7 @@ const updateProductInfoTool = defineTool({
     await ctx.db.$transaction(async (tx) => {
       await updateProductInfo(tx, { accountId: account.id, productId: pub.productId, data: parsed.data });
       if (args.garantia !== undefined) await tx.product.update({ where: { id: pub.productId }, data: { warranty: args.garantia.trim() || null } });
+      if (args.piezas_por_unidad !== undefined) await setPiecesPerUnit(tx, { accountId: account.id, productId: pub.productId, pieces: args.piezas_por_unidad });
       if (args.nombre !== undefined && args.nombre !== p.name) await tx.product.update({ where: { id: pub.productId }, data: { name: args.nombre } });
       if (args.individual_o_combo) {
         await setProductKind(tx, { accountId: account.id, productId: pub.productId, kind: args.individual_o_combo === 'combo' ? 'COMBO' : 'INDIVIDUAL' });
@@ -632,6 +644,14 @@ const saveCompetitorsTool = defineTool({
             .optional()
             .describe(`Cuántas cuotas sin interés ofrece: ${INSTALLMENT_OPTIONS.join(', ')}. 0 es sin cuotas.`),
           envio_gratis: z.boolean().optional(),
+          piezas_que_vende: z
+            .number()
+            .int()
+            .min(1)
+            .max(1000)
+            .nullable()
+            .optional()
+            .describe('Cuántas piezas vende esa publicación: 1 si vende la pieza suelta, 4 o 6 si vende el juego. Con este dato el precio se compara por pieza con el nuestro (piezas por unidad del producto por unidades por venta). Sin mandar, se toma que vende las mismas que la nuestra.'),
           relevado: z.string().optional().describe('El día en que se miró el precio, como 2026-10-23.'),
           notas: z.string().optional().describe('Otras promociones, combos u observaciones.'),
         }),
@@ -653,6 +673,7 @@ const saveCompetitorsTool = defineTool({
         discountPct: c.descuento_pct,
         installments: c.cuotas_sin_interes,
         freeShipping: c.envio_gratis,
+        pieces: c.piezas_que_vende,
         surveyedAt: c.relevado,
         notes: c.notas,
       })),

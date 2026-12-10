@@ -93,6 +93,11 @@ const getInsurSyncTool = defineTool({
         cantidad: waiting.length,
         costos: waiting.slice(0, max).map((w) => ({ codigo_insur: w.code, producto: w.product, ...(w.measure ? { medida: w.measure } : {}), motivo: w.reason })),
       },
+      piezas_por_unidad_distintas_de_las_bocas: {
+        que_son: 'Productos cruzados cuyas piezas por unidad no coinciden con las bocas del artículo de Insur, o cuyas bocas no se leen como número (por ejemplo "4Ltrs"). No se pisa nada: se corrige con update_product_info (piezas_por_unidad). Sin cargar y con las bocas claras, las completa sola la lectura.',
+        cantidad: screen.pieces.length,
+        productos: screen.pieces.slice(0, max).map((p) => ({ producto: p.product, piezas_por_unidad: p.piecesPerUnit, bocas: p.bocas.map((b) => ({ codigo_insur: b.code, bocas: b.bocas })), avisos: p.warnings })),
+      },
       ultima_corrida: screen.last ? runForClaude(screen.last, lists, max) : null,
       ...(screen.lastDone ? { ultima_corrida_terminada: runForClaude(screen.lastDone, lists, max) } : {}),
       ...(lists.includes('dudosos')

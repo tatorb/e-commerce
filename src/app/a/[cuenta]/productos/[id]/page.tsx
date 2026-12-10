@@ -9,6 +9,7 @@ import { loadProductStock } from '@/lib/stock';
 import { loadProductCosts } from '@/lib/costs';
 import { PageHeader } from '@/components/dashboard/PageHeader';
 import { PageBody } from '@/components/dashboard/PageBody';
+import { insurPieceWarnings } from '@/lib/pieces';
 import { Breadcrumb } from '@/components/navigation/Breadcrumb';
 import { EntityLabel } from '@/components/navigation/EntityLabel';
 import type { ProductFormValues } from '@/components/products/ProductForm';
@@ -61,6 +62,7 @@ function toFormValues(p: ProductDetail): ProductFormValues {
     origin: s(p.origin),
     warranty: s(p.warranty),
     kitContents: s(p.kitContents),
+    piecesPerUnit: p.piecesPerUnit?.toString() ?? '',
     notes: s(p.notes),
     specs: parseNameValueList(p.specs),
     variants: p.variants.map((v) => ({ measure: s(v.measure), sku: s(v.sku) })),
@@ -115,11 +117,13 @@ export default async function ProductPage({
   // Lo que le toca a cada publicación del stock del producto, para su cantidad.
   // El historial de ventas, solo para quien ve Ventas.
   const seesSales = can(user.access, 'ventas', 'read');
-  const [plans, units, options, sales] = await Promise.all([
+  const [plans, units, options, sales, pieceWarnings] = await Promise.all([
     plansFor(prisma, product.publications.map((p) => p.id)),
     unitsLast90(prisma, product.publications.map((p) => p.id)),
     loadProductOptions(prisma, account.id),
     seesSales ? salesHistory(prisma, account.id, product.publications.map((p) => p.id)) : null,
+    // Las piezas por unidad contra las bocas de los artículos de Insur cruzados.
+    insurPieceWarnings(prisma, account.id, id),
   ]);
 
   const base = `/a/${account.slug}/productos`;
@@ -187,6 +191,13 @@ export default async function ProductPage({
         </div>
       </PageHeader>
       <PageBody>
+        {pieceWarnings.length > 0 ? (
+          <ul className="space-y-1 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100">
+            {pieceWarnings.map((w) => (
+              <li key={w}>{w}</li>
+            ))}
+          </ul>
+        ) : null}
         <ProductTabs
           tabs={tabs}
           initial={initial}

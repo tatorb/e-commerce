@@ -53,6 +53,8 @@ export type TableGroup = {
   anchorId: string;
   cost: number | null;
   costNote: string;
+  // De a cuántas unidades del producto vende cada publicación de la pestaña.
+  unitsPerSale: number;
   // El precio sin cuotas del que sale todo, y de dónde salió.
   flatPrice: number | null;
   flatSource: 'pedido' | 'ultimo_precio_guardado' | 'margen_objetivo' | null;
@@ -181,6 +183,7 @@ export async function loadOptionTable(
       anchorId: g.anchorId,
       cost,
       costNote: g.costNote,
+      unitsPerSale: g.unitsPerSale,
       flatPrice,
       flatSource,
       rows: flatPrice !== null && cost !== null ? modeRows({ flatPrice, cost, params }) : [],

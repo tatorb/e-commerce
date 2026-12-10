@@ -110,6 +110,38 @@ export default async function InsurSystemPage({ params }: { params: Promise<{ cu
           </SectionBody>
         </SectionCard>
 
+        <SectionCard
+          title="Piezas por unidad distintas de las bocas"
+          count={screen.pieces.length}
+          description="Las piezas por unidad del producto tienen que ser las bocas del artículo de Insur: el stock y el costo que trae Insur están en esa unidad. Acá no se pisa nada: se corrige en la ficha del producto."
+          collapsible
+          defaultOpen={screen.pieces.length > 0}
+        >
+          <SectionBody>
+            {screen.pieces.length === 0 ? (
+              <p className="text-sm text-muted-foreground">Todos los productos cruzados coinciden con sus bocas.</p>
+            ) : (
+              <ul className="divide-y text-sm">
+                {screen.pieces.slice(0, 200).map((p) => (
+                  <li key={p.productId} className="space-y-1 py-2">
+                    <Link href={`/a/${account.slug}/productos/${p.productId}?seccion=ficha`} className="font-medium hover:underline">
+                      {p.product}
+                    </Link>
+                    <span className="ml-2 text-xs text-muted-foreground">
+                      Piezas por unidad: {p.piecesPerUnit ?? 'sin cargar'} · Bocas: {p.bocas.map((b) => `${b.code}: ${b.bocas ?? 'vacío'}`).join(', ')}
+                    </span>
+                    {p.warnings.map((w) => (
+                      <p key={w} className="text-xs text-amber-800 dark:text-amber-200">
+                        {w}
+                      </p>
+                    ))}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </SectionBody>
+        </SectionCard>
+
         {done ? <RunLists run={done} accountSlug={account.slug} /> : null}
       </PageBody>
     </>

@@ -90,6 +90,19 @@ export const competitorsSchema = z
           return n;
         }),
       freeShipping: z.boolean().optional().default(false),
+      // Cuántas piezas vende (1, 4, 6): para comparar el precio por pieza. Vacío: las mismas que la nuestra.
+      pieces: z
+        .union([z.string(), z.number(), z.null()])
+        .optional()
+        .transform((v, ctx) => {
+          if (v === undefined || v === null || v === '') return null;
+          const n = typeof v === 'number' ? v : Number(String(v).trim());
+          if (!Number.isInteger(n) || n < 1 || n > 1000) {
+            ctx.addIssue({ code: 'custom', message: 'Las piezas que vende el competidor tienen que ser un número entero, por ejemplo 4.' });
+            return z.NEVER;
+          }
+          return n;
+        }),
       // El día, como 2026-10-23.
       surveyedAt: z
         .union([z.string(), z.null()])
@@ -129,6 +142,7 @@ export const COMPETITOR_SELECT = {
   discountPct: true,
   installments: true,
   freeShipping: true,
+  pieces: true,
   surveyedAt: true,
   notes: true,
 } as const;
@@ -143,6 +157,7 @@ type StoredCompetitor = {
   discountPct: { toString(): string };
   installments: number;
   freeShipping: boolean;
+  pieces?: number | null;
   surveyedAt: Date | null;
   notes: string | null;
 };
@@ -159,6 +174,7 @@ export function storedCompetitor(c: StoredCompetitor): CompetitorsOutput[number]
     discountPct: Number(c.discountPct.toString()),
     installments: c.installments,
     freeShipping: c.freeShipping,
+    pieces: c.pieces ?? null,
     surveyedAt: dayOf(c.surveyedAt),
     notes: c.notes,
   };

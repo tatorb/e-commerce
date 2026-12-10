@@ -4,6 +4,8 @@
 // que se restan acá desde la fecha de corte. Sin la base de datos, para poder
 // probarlo solo.
 
+import { costFactor, costFactorText } from './pieces';
+
 // ───────────────────────────── Códigos y medidas ─────────────────────────────
 
 /** Un número de pieza para comparar: mayúsculas, sin espacios, puntos, guiones ni barras ("10070/4" y "10070-4" son el mismo). */
@@ -245,7 +247,8 @@ export const COST_JUMP = 0.3;
 export type CostCheck =
   // No se aplica solo. Sin pending: Insur no tiene un costo que sirva (vacío, 0 o negativo). Con pending: el costo
   // difiere más de 30 % del que ya tiene la app y espera que alguien lo apruebe. against dice hacia dónde, sin montos.
-  | { apply: false; reason: string; against?: CostAgainst; pending?: number }
+  // factor: el costo de un lado es casi exactamente un número entero de veces el del otro.
+  | { apply: false; reason: string; against?: CostAgainst; pending?: number; factor?: { factor: number; bigger: 'app' | 'insur' } }
   // Se aplica. changed: es distinto del que tenía.
   | { apply: true; cost: number; changed: boolean; big: boolean };
 
@@ -277,7 +280,12 @@ export function checkCost(args: { cost: unknown; current: number | null }): Cost
   const current = args.current !== null && args.current > 0 ? args.current : null;
   if (current === null) return { apply: true, cost, changed: true, big: false };
   const against = costAgainst(cost, current);
-  if (against === 'lower' || against === 'higher') return { apply: false, reason: `El costo de Insur es más de 30 % ${against === 'lower' ? 'menor' : 'mayor'} que el que ya tiene la app: hay que aprobarlo.`, against, pending: cost };
+  if (against === 'lower' || against === 'higher') {
+    // Si uno es casi exactamente un número entero de veces el otro, no es un aumento: es otra unidad.
+    const factor = costFactor(cost, current);
+    const reason = `El costo de Insur es más de 30 % ${against === 'lower' ? 'menor' : 'mayor'} que el que ya tiene la app: hay que aprobarlo.${factor ? ` ${costFactorText(factor)}` : ''}`;
+    return { apply: false, reason, against, pending: cost, ...(factor ? { factor } : {}) };
+  }
   return { apply: true, cost, changed: Math.round(current * 100) !== Math.round(cost * 100), big: false };
 }
 

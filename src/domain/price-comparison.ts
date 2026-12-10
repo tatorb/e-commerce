@@ -14,7 +14,11 @@ export type CompetitorPrice = {
   url: string | null;
   // El día del relevamiento, como 2026-10-23.
   surveyedAt: string | null;
+  // El precio ya viene llevado a las piezas que vende la nuestra, para comparar por pieza.
   offer: CompetitorOffer;
+  // Cuántas piezas vende, si se cargó, y la aclaración cuando su precio se llevó a las nuestras.
+  pieces?: number | null;
+  piecesNote?: string | null;
 };
 
 export type ComparedRow = {
@@ -34,6 +38,8 @@ export type ComparedRow = {
   installmentValue: number | null;
   // En mi fila, la promoción con que vendo: su nombre. Null sin promoción y en los competidores.
   promo: string | null;
+  // En un competidor que vende otra cantidad de piezas: su precio ya está llevado a las nuestras, y acá dice desde cuál.
+  piecesNote?: string | null;
   // Cuánto más caro (positivo) o más barato (negativo) estoy yo, en %. Null en mi fila.
   diffPct: number | null;
   // El margen sobre el costo que me quedaría vendiendo a su precio y en sus
@@ -125,6 +131,7 @@ export function compare(args: {
       effectivePrice: prices.effectivePrice,
       installmentValue: prices.installmentValue,
       promo: null,
+      piecesNote: c.piecesNote ?? null,
       diffPct: prices.effectivePrice > 0 ? (myFinal / prices.effectivePrice - 1) * 100 : null,
       estimate: estimateAt({ finalPrice: prices.finalPrice, plan: c.offer.installments, freeShipping: c.offer.freeShipping, cost, params }),
     };

@@ -8,6 +8,7 @@ import { costGroups, highestCost, measuresText } from '@/domain/costs';
 import { matchSlot, stockSlots, unitsOf } from '@/domain/stock';
 import { discountText, fingerprint, installmentsText, priceText, storedPrints } from '@/domain/channel-sync';
 import type { CompetitorPrice } from '@/domain/price-comparison';
+import { buyerPieces, priceForPieces } from '@/domain/pieces';
 import {
   finalPriceOf,
   installmentCostPct,
@@ -165,7 +166,8 @@ export async function loadPriceStep(db: Db, accountId: string, publicationId: st
     select: {
       id: true,
       store: { select: { channel: { select: { kind: true, name: true } } } },
-      product: { select: { id: true, name: true, brand: true, pricingOverrides: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } },
+      unitsPerSale: true,
+      product: { select: { id: true, name: true, brand: true, piecesPerUnit: true, pricingOverrides: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } },
     },
   });
   if (!p) return null;
@@ -181,12 +183,21 @@ export async function loadPriceStep(db: Db, accountId: string, publicationId: st
     discountPct: true,
     installments: true,
     freeShipping: true,
+    pieces: true,
   });
+  // Las piezas que recibe el comprador de esta publicación: el precio de cada competidor se compara por pieza.
+  const ourPieces = buyerPieces(p.product.piecesPerUnit, p.unitsPerSale);
   const settings = await loadPricingSettings(db, accountId);
   const overrides = parsePricingValues(p.product.pricingOverrides);
   const competitors: CompetitorPrice[] = listed.flatMap((c) => {
     const offer = offerOf(c);
-    return offer ? [{ title: c.title, sellerName: c.sellerName, brand: c.brand, url: c.url, surveyedAt: dayOf(c.surveyedAt), offer }] : [];
+    if (!offer) return [];
+    const listPrice = priceForPieces(offer.listPrice, c.pieces, ourPieces);
+    const piecesNote =
+      listPrice === offer.listPrice
+        ? null
+        : `Vende ${c.pieces} ${c.pieces === 1 ? 'pieza' : 'piezas'} a ${Math.round(offer.listPrice).toLocaleString('es-AR')} de lista: el precio se llevó a las ${ourPieces} que vende esta publicación.`;
+    return [{ title: c.title, sellerName: c.sellerName, brand: c.brand, url: c.url, surveyedAt: dayOf(c.surveyedAt), offer: { ...offer, listPrice }, pieces: c.pieces, piecesNote }];
   });
   const groups = await priceGroups(db, p.id);
   // Cada publicación de las pestañas, la principal de cada medida y sus otras opciones de venta: el simulador muestra la que se elige.
@@ -221,6 +232,8 @@ export async function loadPriceStep(db: Db, accountId: string, publicationId: st
     overrides,
     competitors,
     competitorsWithoutPrice: listed.length - competitors.length,
+    // Las piezas que recibe el comprador: las de una unidad del producto por las unidades por venta.
+    pieces: { perUnit: p.product.piecesPerUnit, unitsPerSale: p.unitsPerSale, buyer: ourPieces },
     // "Compartida por las 6 publicaciones de este producto", o null si es solo de esta.
     competitorsShared: sharedText(owner),
     groups: groups.map((g) => ({

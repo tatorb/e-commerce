@@ -360,6 +360,9 @@ model Product {
   origin           String? // país de origen
   warranty         String?
   kitContents      String?
+  // Cuántas piezas trae una unidad del producto: la unidad en que están su stock y su costo.
+  // Con Insur, tiene que ser igual a las bocas del artículo cruzado. Sin cargar, no se sabe.
+  piecesPerUnit    Int?
   // Lo que cuesta reponerlo, sin IVA, para todo el producto: es el de antes
   // de cargarlo por medida (ProductCost). Vale para las medidas sin el suyo
   // hasta que se guarda el costo en la pestaña Costo y Stock.
@@ -1030,6 +1033,8 @@ model CompetitorListing {
   // Cuotas sin interés: 0 es sin cuotas; si no, 3, 6, 9 o 12.
   installments  Int         @default(0)
   freeShipping  Boolean     @default(false)
+  // Cuántas piezas vende (1, 4, 6): para comparar el precio por pieza. Sin cargar, las mismas que la nuestra.
+  pieces        Int?
   // El día en que se miró el precio: cambia seguido.
   surveyedAt    DateTime?   @db.Date
   notes         String?

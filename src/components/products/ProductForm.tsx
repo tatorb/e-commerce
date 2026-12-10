@@ -25,6 +25,8 @@ export type ProductFormValues = {
   origin: string;
   warranty: string;
   kitContents: string;
+  // Cuántas piezas trae una unidad del producto. Vacío: sin cargar.
+  piecesPerUnit?: string;
   notes: string;
   specs: { name: string; value: string }[];
   variants: { measure: string; sku: string }[];
@@ -116,8 +118,10 @@ export function ProductForm({
     setStatus({ kind: 'idle' });
     // "Individual o Combo" va solo si se cambió acá: así una ficha abierta hace
     // rato no deshace un combo armado en otra pestaña o desde Claude.
-    const { kind, ...rest } = values;
-    const input = isNew || kind !== saved.kind ? values : rest;
+    // Las piezas por unidad van solo si se cambiaron acá: así no se pisa lo que completó la lectura de Insur mientras tanto.
+    const { kind, piecesPerUnit, ...plain } = values;
+    const rest = { ...plain, ...((piecesPerUnit ?? '') !== (saved.piecesPerUnit ?? '') ? { piecesPerUnit: piecesPerUnit ?? '' } : {}) };
+    const input = isNew || kind !== saved.kind ? { ...rest, kind } : rest;
     startTransition(async () => {
       const result = await saveProductAction(accountSlug, productId, input);
       if (!result.ok) {
@@ -327,6 +331,24 @@ export function ProductForm({
                 rows={3}
               />
             </div>
+            {values.kind !== 'COMBO' ? (
+              <div className="space-y-1.5">
+                <Label htmlFor="piecesPerUnit">Piezas por unidad</Label>
+                <Input
+                  id="piecesPerUnit"
+                  inputMode="numeric"
+                  className="max-w-32"
+                  value={values.piecesPerUnit ?? ''}
+                  onChange={(e) => set('piecesPerUnit', e.target.value)}
+                  placeholder="Por ejemplo 4"
+                  disabled={pending}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Cuántas piezas trae una unidad del producto, la unidad en que están su stock y su costo. Con el sistema de Insur tiene que ser igual a las bocas del artículo. Lo que recibe el comprador es esto por las
+                  unidades por venta de la publicación.
+                </p>
+              </div>
+            ) : null}
             <div className="space-y-1.5">
               <Label htmlFor="warranty">Garantía</Label>
               <Input
