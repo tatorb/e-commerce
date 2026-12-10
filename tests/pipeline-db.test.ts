@@ -114,11 +114,22 @@ describe.skipIf(!url)('pipeline de una publicación', () => {
     expect(await db.$transaction((tx) => jumpToStep(tx, { publicationId: a.id, expected: 'INFO', to: 'PRICE', userId, now: t1 }))).toEqual({ step: 'PRICE' });
     await db.$transaction((tx) => jumpToStep(tx, { publicationId: a.id, expected: 'PRICE', to: 'TITLE', userId, now: t2 }));
     const all = await db.pipelineMovement.findMany({ where: { publicationId: a.id }, orderBy: { enteredAt: 'asc' } });
+    // Los pasos del medio quedan anotados como salteados, con fecha y quién. Al volver para atrás no se saltea nada.
     expect(all.map((m) => [m.step, m.exitKind])).toEqual([
       ['INFO', 'ADVANCED'],
+      ['TITLE', 'SKIPPED'],
+      ['COMPATIBILITIES', 'SKIPPED'],
+      ['DESCRIPTION', 'SKIPPED'],
+      ['QA', 'SKIPPED'],
       ['PRICE', 'BACK'],
       ['TITLE', null],
     ]);
+    const skipped = all.filter((m) => m.exitKind === 'SKIPPED');
+    expect(skipped.every((m) => m.userId === userId && m.exitedById === userId && m.exitedAt?.getTime() === m.enteredAt.getTime())).toBe(true);
+    expect(skipped[0].enteredAt.getTime()).toBeGreaterThan(t1.getTime());
+    expect(skipped[3].enteredAt.getTime()).toBeLessThan(all[5].enteredAt.getTime());
+    // Una sola fila abierta, como siempre.
+    expect(all.filter((m) => m.exitedAt === null)).toHaveLength(1);
     // Si mientras tanto se movió, o ya está ahí, no hace nada.
     await expect(db.$transaction((tx) => jumpToStep(tx, { publicationId: a.id, expected: 'PRICE', to: 'PUBLISH', userId }))).rejects.toThrow('cambió de paso');
     await expect(db.$transaction((tx) => jumpToStep(tx, { publicationId: a.id, expected: 'TITLE', to: 'TITLE', userId }))).rejects.toThrow('Ya está en Título');

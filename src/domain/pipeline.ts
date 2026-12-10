@@ -70,6 +70,7 @@ export const PIPELINE_EXIT_LABEL: Record<PipelineExit, string> = {
   BACK: 'Volvió',
   REMOVED: 'Se sacó del pipeline',
   COMPLETED: 'Terminó',
+  SKIPPED: 'Salteado',
 };
 
 export type PipelineState = {
@@ -276,7 +277,19 @@ type MoveArgs = { publicationId: string; expected: PipelineStep; userId: string 
 async function moveTo(tx: Tx, args: MoveArgs, members: string[], to: PipelineStep, exitKind: 'ADVANCED' | 'BACK'): Promise<{ step: PipelineStep }> {
   const at = args.now ?? new Date();
   await closeOpen(tx, { publicationIds: members, at, exitKind, userId: args.userId });
-  await tx.pipelineMovement.createMany({ data: members.map((publicationId) => ({ publicationId, step: to, enteredAt: at, userId: args.userId })) });
+  // Al saltar para adelante, cada paso del medio queda anotado como salteado, con fecha y quién:
+  // así no se confunde con uno hecho. Van un milisegundo después del otro, para que el historial quede en orden.
+  const from = PIPELINE_STEPS.indexOf(args.expected);
+  const skipped = exitKind === 'ADVANCED' ? PIPELINE_STEPS.slice(from + 1, PIPELINE_STEPS.indexOf(to)) : [];
+  const stamp = (n: number) => new Date(at.getTime() + n);
+  if (skipped.length > 0) {
+    await tx.pipelineMovement.createMany({
+      data: members.flatMap((publicationId) =>
+        skipped.map((step, i) => ({ publicationId, step, enteredAt: stamp(i + 1), userId: args.userId, exitedAt: stamp(i + 1), exitKind: 'SKIPPED' as const, exitedById: args.userId })),
+      ),
+    });
+  }
+  await tx.pipelineMovement.createMany({ data: members.map((publicationId) => ({ publicationId, step: to, enteredAt: stamp(skipped.length + (skipped.length > 0 ? 1 : 0)), userId: args.userId })) });
   await tx.publication.updateMany({ where: { id: { in: members } }, data: { pipelineStatus: 'IN_PIPELINE', pipelineStep: to, pipelineRemoval: null } });
   return { step: to };
 }

@@ -976,6 +976,8 @@ enum PipelineExit {
   BACK
   REMOVED
   COMPLETED
+  // No pasó por el paso: se saltó al ir directo a uno de más adelante. Entra y sale en el mismo momento.
+  SKIPPED
 }
 
 // Motivo al sacarla del pipeline.
