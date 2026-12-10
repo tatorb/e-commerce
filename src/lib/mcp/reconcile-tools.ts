@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CHANNEL_STATUS_LABEL } from '@/domain/channel-status';
+import { CHANNEL_STATUS_LABEL, channelStatusLabel } from '@/domain/channel-status';
 import type { ChannelStatus } from '@/generated/prisma/enums';
 import { reconcile } from '@/lib/reconcile';
 import { accountArg, defineTool, McpToolError, resolveAccount, resolvePublication } from './tool';
@@ -15,6 +15,7 @@ const FINDING_LABEL = {
   needs_fix: 'inactiva para corregir',
   under_review: 'en revisión',
   same_plan_live: 'misma forma de cobro repetida',
+  closed_by_channel: 'finalizada por el canal',
 } as const;
 
 const reconcileTool = defineTool({
@@ -45,7 +46,7 @@ const reconcileTool = defineTool({
         medida: m.measure,
         opciones: m.options.map((o) => ({
           codigo: o.externalId,
-          estado: CHANNEL_STATUS_LABEL[o.status as ChannelStatus] ?? o.status,
+          estado: o.closedByChannel ? channelStatusLabel(o.status as ChannelStatus, true) : (CHANNEL_STATUS_LABEL[o.status as ChannelStatus] ?? o.status),
           ...(o.statusReason ? { motivo_del_estado: o.statusReason } : {}),
           forma_de_cobro: o.plan,
           precio: o.price,

@@ -6,7 +6,7 @@ import { flexPlans } from '@/lib/branch-flex';
 import { competitorOwner, loadCompetitors } from '@/lib/competitors';
 import { z } from 'zod';
 import { parseWarranty, warrantyLabel } from '@/domain/warranty';
-import { CHANNEL_STATUS_LABEL } from '@/domain/channel-status';
+import { CHANNEL_STATUS_LABEL, channelStatusLabel } from '@/domain/channel-status';
 import { COMPETITOR_SELECT, offerOf, offerPrices, storedCompetitor } from '@/domain/competitors';
 import { LATEST_MEASUREMENTS, METRICS, formatMetric, isMetricKey, latestMetrics, type Metrics } from '@/domain/measurements';
 import { parseNameValueList, type NameValue } from '@/domain/name-value';
@@ -167,7 +167,8 @@ function summary(ctx: McpContext, account: AccountRef, p: ScoredPublication) {
     ventas_90d: p.sales,
     titulo_bloqueado: lockValue(p.titleLock).bloqueado,
     pipeline: pipelineLabel(p),
-    estado_en_canal: CHANNEL_STATUS_LABEL[p.channelStatus],
+    estado_en_canal: channelStatusLabel(p.channelStatus, p.closedByChannel, p.channelName),
+    ...(p.statusReason && p.channelStatus !== 'ACTIVE' ? { motivo_del_estado: p.statusReason } : {}),
     link_canal: p.url,
     link_app: appLink(ctx, account, p.id),
   };

@@ -23,6 +23,18 @@ describe('qué encuentra en una medida', () => {
     expect(reconcileMeasure([opt('A', { main: true }), opt('B', { plan: 1 })])).toEqual([]);
   });
 
+  it('la que finalizó el canal por sus políticas no cuenta como viva, y se avisa para eliminarla', () => {
+    const closed = opt('B', { plan: 3, status: 'CLOSED', blocked: true, closedByChannel: true, statusReason: 'Mercado Libre la finalizó por no cumplir sus políticas.' });
+    // No es la principal: solo el aviso. Y no choca con la otra de 3 cuotas, porque no está viva.
+    const f = reconcileMeasure([opt('A', { main: true, plan: 0 }), closed, opt('C', { plan: 3 })]);
+    expect(f.map((x) => x.kind)).toEqual(['closed_by_channel']);
+    expect(f[0].text).toContain('B (3 cuotas) la finalizó el canal por sus políticas: no cuenta como opción a la venta de esta medida.');
+    // Si era la principal, la principal pasa a una viva.
+    expect(reconcileMeasure([{ ...closed, main: true }, opt('C', { plan: 0 })]).map((x) => x.kind)).toEqual(['switch_main', 'closed_by_channel']);
+    // Sin otra viva: la tarea dice que no se republica igual.
+    expect(reconcileMeasure([{ ...closed, main: true }])[0]).toMatchObject({ kind: 'no_replacement', text: expect.stringContaining('no se puede republicar igual') });
+  });
+
   it('la principal finalizada con otra viva: pasa a la viva, primero la de la misma forma de cobro', () => {
     const f = reconcileMeasure([opt('A', { main: true, status: 'CLOSED', statusReason: 'Categoría incorrecta.' }), opt('B', { plan: 1 }), opt('C', { status: 'PAUSED' })]);
     expect(f).toEqual([expect.objectContaining({ kind: 'switch_main', codes: ['A'], to: 'C' })]);

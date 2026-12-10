@@ -70,12 +70,24 @@ function attributeValue(a: Obj): string | null {
   return names.length > 0 ? names.join(', ') : null;
 }
 
-/** El estado como lo maneja la app. Una finalizada que se eliminó sigue apareciendo como finalizada, con "deleted". */
-function statusOf(raw: unknown, sub: unknown): ChannelStatus {
+/** Si Mercado Libre la finalizó por sus políticas: sigue "en revisión" para siempre, con el motivo "forbidden", y en su panel dice "Finalizada por Mercado Libre". */
+export function closedByChannelOf(raw: unknown, sub: unknown): boolean {
+  const codes = arr(sub);
+  return raw === 'under_review' && codes.includes('forbidden') && !codes.includes('deleted') && !codes.some((c) => typeof c === 'string' && NEEDS_FIX.includes(c));
+}
+
+/**
+ * El estado como lo maneja la app. Una eliminada sigue apareciendo con su
+ * estado de antes (finalizada, inactiva o en revisión) y el motivo "deleted":
+ * es eliminada en cualquiera de ellos. La que Mercado Libre finalizó por sus
+ * políticas es una finalizada, no una en revisión.
+ */
+export function statusOf(raw: unknown, sub: unknown): ChannelStatus {
+  if (arr(sub).includes('deleted')) return 'DELETED';
   if (raw === 'active') return 'ACTIVE';
   if (raw === 'paused') return 'PAUSED';
-  if (raw === 'closed') return arr(sub).includes('deleted') ? 'DELETED' : 'CLOSED';
-  if (raw === 'under_review') return 'UNDER_REVIEW';
+  if (raw === 'closed') return 'CLOSED';
+  if (raw === 'under_review') return closedByChannelOf(raw, sub) ? 'CLOSED' : 'UNDER_REVIEW';
   return 'INACTIVE';
 }
 
@@ -109,7 +121,43 @@ const subStatus = (item: Obj) => arr(item.sub_status).filter((c): c is string =>
 export function statusReasonOf(item: Obj): string | null {
   const codes = arr(item.sub_status).filter((c): c is string => typeof c === 'string' && c.length > 0);
   if (codes.length === 0) return null;
+  if (closedByChannelOf(item.status, item.sub_status)) {
+    const rest = codes.filter((c) => c !== 'forbidden').map((c) => SUB_STATUS_TEXT[c] ?? `Motivo de Mercado Libre: ${c}.`);
+    return ['Mercado Libre la finalizó por no cumplir sus políticas.', ...rest].join(' ');
+  }
   return codes.map((c) => SUB_STATUS_TEXT[c] ?? `Motivo de Mercado Libre: ${c}.`).join(' ');
+}
+
+/**
+ * El motivo de una moderación, en palabras de Mercado Libre: lo que pasó y,
+ * si lo dice, cómo se resuelve. Acepta la lista de infracciones de la tienda
+ * (se toma la más nueva de esa publicación) o una sola moderación. Null si la
+ * respuesta no trae un motivo.
+ */
+export function moderationReasonOf(body: unknown, itemId?: string): string | null {
+  if (!isObj(body)) return null;
+  const list = arr(body.infractions).filter(isObj);
+  // Las de esa publicación; una que no dice de cuál es vale, porque la lista ya se pidió por publicación.
+  const mine = list.filter((i) => {
+    const ids = [i.related_item_id, i.element_id, i.item_id].filter((id) => id !== undefined && id !== null).map(String);
+    return !itemId || ids.length === 0 || ids.includes(itemId);
+  });
+  const newest = [...mine].sort((a, b) => String(b.date_created ?? '').localeCompare(String(a.date_created ?? '')))[0];
+  const source = newest ?? (list.length === 0 ? body : null);
+  if (!source) return null;
+  const clean = (v: unknown) => str(typeof v === 'string' ? v.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ') : v);
+  const reason = clean(source.reason);
+  if (!reason) return null;
+  const remedy = clean(source.remedy);
+  const dot = (s: string) => (/[.!?]$/.test(s) ? s : `${s}.`);
+  return (remedy && remedy !== reason ? `${dot(reason)} Cómo se resuelve, según Mercado Libre: ${dot(remedy)}` : dot(reason)).slice(0, 1000);
+}
+
+/** El motivo de la moderación de una publicación frenada. Null si Mercado Libre no lo da. */
+async function moderationOf(accessToken: string, userId: string, itemId: string): Promise<string | null> {
+  const id = encodeURIComponent(itemId);
+  const infractions = await optional(() => mlGet(`/moderations/infractions/${encodeURIComponent(userId)}?related_item_id=${id}`, accessToken));
+  return moderationReasonOf(infractions, itemId) ?? moderationReasonOf(await optional(() => mlGet(`/moderations/last_moderation/${id}`, accessToken)), itemId);
 }
 
 /** Las variantes de una publicación: su código, su SKU, su medida y el código de sus fotos. */
@@ -255,6 +303,7 @@ export function parseItem(item: Obj): ChannelListing {
     statusReason: statusReasonOf(item),
     statusNeedsFix: subStatus(item).some((c) => NEEDS_FIX.includes(c)),
     statusBlocked: subStatus(item).some((c) => BLOCKED.includes(c)),
+    closedByChannel: closedByChannelOf(item.status, item.sub_status),
     sold: num(item.sold_quantity),
     quantity: num(item.available_quantity),
     stockInChannel: inFull(item),
@@ -534,6 +583,14 @@ export const mercadolibreListings: ChannelListings = {
     const tasks: (() => Promise<void>)[] = [];
     for (const l of listings) {
       l.visits90d = visits.get(l.externalId) ?? null;
+      // De las que Mercado Libre frenó, el motivo de la moderación en sus palabras.
+      if (l.statusBlocked || l.closedByChannel) {
+        tasks.push(async () => {
+          l.moderationReason = await moderationOf(accessToken, userId, l.externalId);
+          // El motivo va también con el estado, para que se vea en todos lados donde se muestra.
+          if (l.moderationReason) l.statusReason = `${l.statusReason ?? ''} Motivo de la moderación: ${l.moderationReason}`.trim();
+        });
+      } else l.moderationReason = null;
       if (opts?.description && !opts.description(l)) continue;
       const id = encodeURIComponent(l.externalId);
       tasks.push(async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { needsReactivation, statusActions, statusConfirm, statusHelp } from '@/domain/channel-status';
-import { parseItem } from '@/channels/mercadolibre/listings';
+import { channelStatusLabel, needsReactivation, statusActions, statusConfirm, statusHelp } from '@/domain/channel-status';
+import { moderationReasonOf, parseItem } from '@/channels/mercadolibre/listings';
 
 // Los estados de una publicación en el canal y lo que se puede hacer en cada uno.
 
@@ -40,6 +40,46 @@ describe('los estados en el canal', () => {
     expect(status({ status: 'closed', sub_status: ['deleted'] })).toBe('DELETED');
     expect(status({ status: 'under_review' })).toBe('UNDER_REVIEW');
     expect(status({ status: 'payment_required' })).toBe('INACTIVE');
+  });
+
+  it('en revisión, finalizada por Mercado Libre y eliminada no son lo mismo', () => {
+    const read = (raw: Record<string, unknown>) => {
+      const l = parseItem({ id: 'MLA1', pictures: [], attributes: [], ...raw });
+      return [l.status, l.closedByChannel, l.statusBlocked, l.statusReason];
+    };
+    // En revisión de verdad: todavía no decidió.
+    expect(read({ status: 'under_review', sub_status: [] })).toEqual(['UNDER_REVIEW', false, false, null]);
+    // Pide corregirla: sigue en revisión, y al corregirla se reactiva.
+    expect(read({ status: 'under_review', sub_status: ['waiting_for_patch'] })).toEqual(['UNDER_REVIEW', false, false, 'Mercado Libre pide corregir datos para volver a activarla.']);
+    expect(read({ status: 'under_review', sub_status: ['forbidden', 'waiting_for_patch'] })[0]).toBe('UNDER_REVIEW');
+    // La finalizó por sus políticas: en su panel dice "Finalizada por Mercado Libre".
+    expect(read({ status: 'under_review', sub_status: ['forbidden'] })).toEqual(['CLOSED', true, true, 'Mercado Libre la finalizó por no cumplir sus políticas.']);
+    expect(channelStatusLabel('CLOSED', true, 'Mercado Libre')).toBe('Finalizada por Mercado Libre');
+    expect(channelStatusLabel('CLOSED', false, 'Mercado Libre')).toBe('Finalizada');
+    expect(channelStatusLabel('UNDER_REVIEW', false)).toBe('En revisión');
+    // Ya no existe allá: eliminada, venga con el estado que venga.
+    expect(read({ status: 'inactive', sub_status: ['forbidden', 'deleted'] }).slice(0, 2)).toEqual(['DELETED', false]);
+    expect(read({ status: 'under_review', sub_status: ['forbidden', 'deleted'] })[0]).toBe('DELETED');
+    expect(read({ status: 'closed', sub_status: ['deleted'] })[0]).toBe('DELETED');
+    // Inactiva y frenada, pero sigue existiendo.
+    expect(read({ status: 'inactive', sub_status: ['forbidden'] }).slice(0, 3)).toEqual(['INACTIVE', false, true]);
+  });
+
+  it('el motivo de la moderación, en palabras de Mercado Libre', () => {
+    const list = {
+      infractions: [
+        { related_item_id: 'MLA1', date_created: '2026-10-01T00:00:00Z', reason: 'Motivo viejo' },
+        { related_item_id: 'MLA1', date_created: '2026-11-05T00:00:00Z', reason: 'Es igual a otra opción de venta', remedy: '<p>Eliminá  la que sobra</p>' },
+        { related_item_id: 'MLA2', date_created: '2026-12-01T00:00:00Z', reason: 'De otra publicación' },
+      ],
+    };
+    expect(moderationReasonOf(list, 'MLA1')).toBe('Es igual a otra opción de venta. Cómo se resuelve, según Mercado Libre: Eliminá la que sobra.');
+    expect(moderationReasonOf({ reason: 'Estaba en una categoría incorrecta.' }, 'MLA1')).toBe('Estaba en una categoría incorrecta.');
+    // Sin motivo, o con otra forma de respuesta, no inventa nada.
+    expect(moderationReasonOf({ infractions: [] }, 'MLA1')).toBeNull();
+    expect(moderationReasonOf({ infractions: [{ related_item_id: 'MLA2', reason: 'De otra' }] }, 'MLA1')).toBeNull();
+    expect(moderationReasonOf(null, 'MLA1')).toBeNull();
+    expect(moderationReasonOf({ message: 'not found' }, 'MLA1')).toBeNull();
   });
 });
 

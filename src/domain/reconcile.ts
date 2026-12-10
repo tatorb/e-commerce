@@ -22,6 +22,8 @@ export type ReconcileOption = {
   needsFix?: boolean;
   // El canal la frenó por sus políticas: no cuenta como viva.
   blocked?: boolean;
+  // La finalizó el canal por sus políticas, no la tienda.
+  closedByChannel?: boolean;
 };
 
 export type FindingKind =
@@ -32,7 +34,8 @@ export type FindingKind =
   | 'duplicate_off' // el canal la apagó por repetida: se propone finalizarla
   | 'needs_fix' // la principal está inactiva para corregir: tarea y vuelve a Información
   | 'under_review' // la principal está en revisión: no se sube nada
-  | 'same_plan_live'; // dos opciones vivas con la misma forma de cobro: el canal va a apagar una
+  | 'same_plan_live' // dos opciones vivas con la misma forma de cobro: el canal va a apagar una
+  | 'closed_by_channel'; // el canal la finalizó por sus políticas: no cuenta como viva y se puede eliminar
 
 export type Finding = {
   kind: FindingKind;
@@ -116,7 +119,9 @@ export function reconcileMeasure(options: ReconcileOption[]): Finding[] {
       out.push({
         kind: 'no_replacement',
         codes: [main.externalId],
-        text: `La principal ${main.externalId} está finalizada y no hay otra opción a la venta en esta medida. Se crea una tarea: ¿volver a publicar?${why(main)}`,
+        text: main.closedByChannel
+          ? `La principal ${main.externalId} la finalizó el canal por sus políticas y no hay otra opción a la venta en esta medida. Se crea una tarea: no se puede republicar igual, hay que corregir lo que marcó el canal y crearla de nuevo.${why(main)}`
+          : `La principal ${main.externalId} está finalizada y no hay otra opción a la venta en esta medida. Se crea una tarea: ¿volver a publicar?${why(main)}`,
       });
     } else {
       out.push({
@@ -155,6 +160,16 @@ export function reconcileMeasure(options: ReconcileOption[]): Finding[] {
   const switched = out.find((f) => f.kind === 'switch_main');
   if (switched && main && main.status === 'INACTIVE' && twinOf(main)) {
     out.push({ kind: 'duplicate_off', codes: [main.externalId], text: `${main.externalId} quedó apagada por repetida. Conviene finalizarla.` });
+  }
+
+  // Las que finalizó el canal por sus políticas: no cuentan como vivas, y quedan en su panel hasta que se eliminan.
+  for (const o of options) {
+    if (!o.closedByChannel || o.id === null) continue;
+    out.push({
+      kind: 'closed_by_channel',
+      codes: [o.externalId],
+      text: `${o.externalId} (${planText(o.plan)}) la finalizó el canal por sus políticas: no cuenta como opción a la venta de esta medida. Se puede eliminar del canal con delete_publication_in_channel.${why(o)}`,
+    });
   }
 
   // Dos vivas con la misma forma de cobro: el canal va a apagar una.

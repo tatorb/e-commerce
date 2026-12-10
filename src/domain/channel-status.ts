@@ -12,6 +12,10 @@ export const CHANNEL_STATUS_LABEL: Record<ChannelStatus, string> = {
   UNPUBLISHED: 'Sin publicar',
 };
 
+/** El estado en palabras, distinguiendo la que finalizó el canal por sus políticas de la que finalizó la tienda. */
+export const channelStatusLabel = (status: ChannelStatus, closedByChannel: boolean | null | undefined, channelName = 'el canal'): string =>
+  status === 'CLOSED' && closedByChannel ? `Finalizada por ${channelName}` : CHANNEL_STATUS_LABEL[status];
+
 /**
  * Qué quiere decir cada estado, en pocas palabras. needsFix: el canal la
  * frenó y pide corregirla; al subir la corrección, se reactiva.

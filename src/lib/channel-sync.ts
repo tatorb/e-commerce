@@ -480,6 +480,9 @@ async function applyListing(
     statusReason: listing.statusReason ?? null,
     statusNeedsFix: listing.statusNeedsFix ?? false,
     statusBlocked: listing.statusBlocked ?? false,
+    closedByChannel: listing.closedByChannel ?? false,
+    // Sin consultar, queda el que había; si la consulta no trajo ninguno y sigue frenada, también.
+    ...(listing.moderationReason !== undefined && (listing.moderationReason !== null || !(listing.statusBlocked || listing.closedByChannel)) ? { moderationReason: listing.moderationReason } : {}),
     channelProductId: listing.channelProductId ?? null,
     url: listing.url,
     photos: listing.photos,

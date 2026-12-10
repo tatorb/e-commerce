@@ -97,6 +97,8 @@ export async function listScoredPublications(
             warranty: true,
             variations: true,
             stockInChannel: true,
+            closedByChannel: true,
+            statusReason: true,
             flex: true,
           },
         },
@@ -172,6 +174,9 @@ export async function listScoredPublications(
       channelName: channel.name,
       channelAccent: channel.accent,
       channelStatus: p.channelStatus,
+      // Si la finalizó el canal por sus políticas, y el motivo del estado que da el canal.
+      closedByChannel: copy?.closedByChannel ?? false,
+      statusReason: copy?.statusReason ?? null,
       stage: p.stage,
       pipelineStatus: p.pipelineStatus,
       pipelineStep: p.pipelineStep,

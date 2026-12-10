@@ -35,6 +35,10 @@ export type ChannelListing = {
   statusNeedsFix?: boolean;
   // El canal la frenó por sus políticas.
   statusBlocked?: boolean;
+  // La finalizó el canal por sus políticas, no la tienda.
+  closedByChannel?: boolean;
+  // El motivo de la moderación en palabras del canal. Sin el campo, no se consultó: queda el que había.
+  moderationReason?: string | null;
   // Vendidos desde que se publicó.
   sold: number | null;
   // La cantidad disponible, en total; la de cada medida va en variations.

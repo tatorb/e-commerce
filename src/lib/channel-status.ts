@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@/generated/prisma/client';
+import type { ChannelStatus } from '@/generated/prisma/enums';
 import { getChannelAdapter } from '@/channels';
 import { ConnectError } from '@/channels/connect';
 import { getChannelPublisher, PublishError } from '@/channels/publish';
@@ -29,7 +30,7 @@ async function load(db: Db, accountId: string, publicationId: string) {
       variantListings: true,
       price: true,
       store: { select: { id: true, channel: { select: { kind: true, name: true } }, connection: { select: { status: true } } } },
-      channelCopy: { select: { variations: true } },
+      channelCopy: { select: { variations: true, closedByChannel: true, statusReason: true } },
     },
   });
   if (!p) throw new StatusError('La publicación no está en la cuenta.');
@@ -47,6 +48,10 @@ function blockedReason(p: Loaded, action: StatusAction): string | null {
   if (!getChannelPublisher(p.store.channel.kind)) return `Todavía no se puede cambiar el estado en ${channelName} desde la app.`;
   if (p.store.connection?.status !== 'ACTIVE') return `La tienda no está conectada con ${channelName}, conectala en Conexión.`;
   const step = STATUS_ACTIONS[action];
+  // La que finalizó el canal por sus políticas no se republica: volvería a caer por lo mismo.
+  if (action === 'relist' && p.channelCopy?.closedByChannel) {
+    return `${channelName} la finalizó por sus políticas: no se puede republicar. ${p.channelCopy.statusReason ?? ''}`.trim();
+  }
   if (!step.from.includes(p.channelStatus)) {
     return `Está ${CHANNEL_STATUS_LABEL[p.channelStatus].toLowerCase()}, no se puede ${step.label.toLowerCase()}.`;
   }
@@ -241,4 +246,85 @@ export async function relistInChannel(
     console.error('No se pudo leer la publicación republicada', e instanceof Error ? e.message : e);
   }
   return { externalId: created.externalId, warnings };
+}
+
+// ───────────────────────────── Eliminar del canal ─────────────────────────────
+
+export type DeletePlan = {
+  id: string;
+  externalId: string | null;
+  title: string | null;
+  status: ChannelStatus;
+  closedByChannel: boolean;
+  statusReason: string | null;
+  // Lo que se haría, en orden. Vacío si no se puede.
+  steps: ('close' | 'delete')[];
+  // Por qué no se puede, o null.
+  blocked: string | null;
+  // La opción viva con la misma forma de cobro, si está inactiva por repetida.
+  twin: string | null;
+};
+
+/**
+ * Qué haría falta para eliminar una publicación del canal. Se puede con una
+ * finalizada, por la tienda o por el canal, y con una inactiva que el canal
+ * apagó por repetida: tiene otra opción a la venta de la misma medida con la
+ * misma forma de cobro. Esa primero se finaliza. No cambia nada.
+ */
+export async function deletePlan(db: Db, args: { accountId: string; publicationId: string; refresh?: boolean }): Promise<DeletePlan> {
+  if (args.refresh !== false) {
+    try {
+      await readOne(db, { accountId: args.accountId, publicationId: args.publicationId });
+    } catch (e) {
+      // Sin poder leerla, se decide con lo que se sabe.
+      console.error('No se pudo leer el estado en el canal', e instanceof Error ? e.message : e);
+    }
+  }
+  const p = await db.publication.findFirst({
+    where: { id: args.publicationId, product: { accountId: args.accountId } },
+    select: {
+      id: true,
+      externalId: true,
+      title: true,
+      channelStatus: true,
+      installments: true,
+      mainOptionId: true,
+      store: { select: { channel: { select: { kind: true, name: true } } } },
+      channelCopy: { select: { installments: true, closedByChannel: true, statusReason: true } },
+    },
+  });
+  if (!p) throw new StatusError('La publicación no está en la cuenta.');
+  const channelName = getChannelAdapter(p.store.channel.kind, p.store.channel.name).name;
+  const base = { id: p.id, externalId: p.externalId, title: p.title, status: p.channelStatus, closedByChannel: p.channelCopy?.closedByChannel ?? false, statusReason: p.channelCopy?.statusReason ?? null };
+  const no = (blocked: string): DeletePlan => ({ ...base, steps: [], blocked, twin: null });
+  if (!p.externalId) return no(`Todavía no está publicada en ${channelName}.`);
+  if (p.channelStatus === 'DELETED') return no(`Ya está eliminada en ${channelName}.`);
+  if (p.channelStatus === 'CLOSED') return { ...base, steps: ['delete'], blocked: null, twin: null };
+  if (p.channelStatus !== 'INACTIVE') {
+    return no(`Está ${CHANNEL_STATUS_LABEL[p.channelStatus].toLowerCase()}: solo se elimina una finalizada o una inactiva por repetida. Para sacar de la venta una que está viva, primero finalizala con set_publication_status.`);
+  }
+  // Inactiva: solo si el canal la apagó por repetida, o sea que la medida tiene otra opción a la venta con la misma forma de cobro.
+  const mainId = p.mainOptionId ?? p.id;
+  const plan = p.channelCopy?.installments ?? p.installments;
+  const siblings = await db.publication.findMany({
+    where: { id: { not: p.id }, OR: [{ id: mainId }, { mainOptionId: mainId }], channelStatus: { in: ['ACTIVE', 'PAUSED'] } },
+    select: { externalId: true, installments: true, channelCopy: { select: { installments: true, statusBlocked: true } } },
+  });
+  const twin = plan === null ? null : (siblings.find((s) => !s.channelCopy?.statusBlocked && (s.channelCopy?.installments ?? s.installments) === plan) ?? null);
+  if (!twin) return no('Está inactiva, pero su medida no tiene otra opción a la venta con la misma forma de cobro: no es una repetida. Si de verdad sobra, finalizala con set_publication_status y después eliminala.');
+  return { ...base, steps: ['close', 'delete'], blocked: null, twin: twin.externalId };
+}
+
+/** Elimina del canal una finalizada o una inactiva por repetida. En la app queda archivada, con su historial. */
+export async function deleteInChannel(db: Db, args: { accountId: string; publicationId: string; userId: string | null }): Promise<DeletePlan & { done: boolean; failed: string | null }> {
+  const plan = await deletePlan(db, args);
+  if (plan.blocked) return { ...plan, done: false, failed: plan.blocked };
+  for (const action of plan.steps) {
+    const r = await changeStatus(db, { accountId: args.accountId, publicationIds: [args.publicationId], action, userId: args.userId });
+    if (r.failed[0]) {
+      const panel = plan.closedByChannel && action === 'delete' ? ' El canal no dejó eliminarla desde la app, quizá porque la finalizó él: hay que eliminarla en su panel.' : '';
+      return { ...plan, done: false, failed: `No se pudo ${STATUS_ACTIONS[action].label.toLowerCase()}: ${r.failed[0].message}${panel}` };
+    }
+  }
+  return { ...plan, done: true, failed: null, status: 'DELETED' };
 }

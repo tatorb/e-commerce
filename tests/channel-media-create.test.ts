@@ -159,8 +159,13 @@ type Item = {
   category_id: string;
   attributes: object[];
   variations?: Variation[];
-  status?: 'active' | 'paused' | 'closed';
+  status?: 'active' | 'paused' | 'closed' | 'under_review' | 'inactive';
   deleted?: boolean;
+  // Los motivos del estado, y si Mercado Libre deja eliminarla aunque no esté finalizada por la tienda.
+  sub?: string[];
+  deletable?: boolean;
+  // Lo que responde la consulta de moderaciones.
+  infractions?: object[];
   quantity?: number;
   // Sin variantes: el SKU de la publicación y el producto de usuario al que pertenece.
   sku?: string;
@@ -281,7 +286,7 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
         const it = items[item[1]];
         if (!it) return json(404, {});
         if (body.deleted) {
-          if (it.status !== 'closed') return json(400, { message: 'Validation error', cause: [{ code: 'item.deleted.invalid', message: 'Only closed items can be deleted' }] });
+          if (it.status !== 'closed' && !it.deletable) return json(400, { message: 'Validation error', cause: [{ code: 'item.deleted.invalid', message: 'Only closed items can be deleted' }] });
           it.deleted = true;
         } else {
           if (body.status === 'active' && it.quantity === 0) {
@@ -321,6 +326,10 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
         }
         return json(200, { id: item[1], pictures: it.pictures.map((p) => ({ id: p.id })) });
       }
+      if (u.pathname.startsWith('/moderations/infractions/')) {
+        const it = items[u.searchParams.get('related_item_id') ?? ''];
+        return it?.infractions ? json(200, { infractions: it.infractions }) : json(404, {});
+      }
       if (u.pathname === '/items/bulk') {
         const wanted = (u.searchParams.get('ids') ?? '').split(',');
         return json(
@@ -335,7 +344,7 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
                 seller_id: 7,
                 title: it.title,
                 status: it.status ?? 'active',
-                sub_status: it.deleted ? ['deleted'] : [],
+                sub_status: [...(it.sub ?? []), ...(it.deleted ? ['deleted'] : [])],
                 price: it.price,
                 sold_quantity: it.sold,
                 category_id: it.category_id,
@@ -1279,6 +1288,61 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       expect((await db.publication.findUniqueOrThrow({ where: { id: pub.id } })).channelStatus).toBe('DELETED');
       const run = await startSync(db, { storeId, trigger: 'MANUAL' });
       expect((await db.channelSync.findUniqueOrThrow({ where: { id: run!.id } })).ids).toEqual([]);
+    });
+
+    it('la que Mercado Libre finalizó por sus políticas se lee como finalizada por el canal, con su motivo; no se republica y se puede eliminar', async () => {
+      const { deleteInChannel, deletePlan } = await import('@/lib/channel-status');
+      const pub = await db.publication.create({ data: { productId, storeId, externalId: 'MLA1', title: 'Kit Embrague Ford Ka' } });
+      Object.assign(items.MLA1, { status: 'under_review', sub: ['forbidden'], infractions: [{ related_item_id: 'MLA1', date_created: '2026-11-05T10:00:00Z', reason: 'Estaba en una categoría incorrecta', remedy: 'Publicala de nuevo en la categoría que corresponde' }] });
+      await readAll();
+      const read = await db.publication.findUniqueOrThrow({ where: { id: pub.id }, include: { channelCopy: true } });
+      expect(read.channelStatus).toBe('CLOSED');
+      expect(read.channelCopy).toMatchObject({
+        status: 'CLOSED',
+        closedByChannel: true,
+        statusBlocked: true,
+        moderationReason: 'Estaba en una categoría incorrecta. Cómo se resuelve, según Mercado Libre: Publicala de nuevo en la categoría que corresponde.',
+        statusReason: expect.stringContaining('Mercado Libre la finalizó por no cumplir sus políticas. Motivo de la moderación: Estaba en una categoría incorrecta.'),
+      });
+      // No se republica: volvería a caer por lo mismo.
+      expect((await relistInfo(db, { accountId, publicationId: pub.id })).blocked).toContain('Mercado Libre la finalizó por sus políticas: no se puede republicar.');
+      // La vista previa no cambia nada.
+      const plan = await deletePlan(db, { accountId, publicationId: pub.id });
+      expect(plan).toMatchObject({ status: 'CLOSED', closedByChannel: true, steps: ['delete'], blocked: null });
+      expect(calls.filter((c) => c.method === 'PUT')).toEqual([]);
+      // Si Mercado Libre no deja, no cambia nada y dice por qué.
+      const refused = await deleteInChannel(db, { accountId, publicationId: pub.id, userId: null });
+      expect(refused).toMatchObject({ done: false, failed: expect.stringContaining('hay que eliminarla en su panel') });
+      expect((await db.publication.findUniqueOrThrow({ where: { id: pub.id } })).channelStatus).toBe('CLOSED');
+      // Si deja, queda eliminada.
+      items.MLA1.deletable = true;
+      expect(await deleteInChannel(db, { accountId, publicationId: pub.id, userId: null })).toMatchObject({ done: true, status: 'DELETED' });
+      expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([{ deleted: 'true' }, { deleted: 'true' }]);
+      expect((await db.publication.findUniqueOrThrow({ where: { id: pub.id } })).channelStatus).toBe('DELETED');
+    });
+
+    it('la que ya no existe en Mercado Libre se lee como eliminada aunque venga inactiva; y una inactiva solo se elimina si es repetida', async () => {
+      const { deleteInChannel, deletePlan } = await import('@/lib/channel-status');
+      const gone = await db.publication.create({ data: { productId, storeId, externalId: 'MLA1', title: 'Kit Embrague Ford Ka' } });
+      Object.assign(items.MLA1, { status: 'inactive', sub: ['forbidden'], deleted: true });
+      await readAll();
+      expect((await db.publication.findUniqueOrThrow({ where: { id: gone.id } })).channelStatus).toBe('DELETED');
+      expect(await deletePlan(db, { accountId, publicationId: gone.id })).toMatchObject({ steps: [], blocked: 'Ya está eliminada en Mercado Libre.' });
+
+      // Una inactiva sin otra opción a la venta con la misma forma de cobro no es una repetida.
+      Object.assign(items.MLA1, { status: 'inactive', sub: [], deleted: false });
+      await db.publication.update({ where: { id: gone.id }, data: { channelStatus: 'INACTIVE', installments: 3 } });
+      await db.channelCopy.update({ where: { publicationId: gone.id }, data: { status: 'INACTIVE', installments: 3 } });
+      expect((await deletePlan(db, { accountId, publicationId: gone.id, refresh: false })).blocked).toContain('no es una repetida');
+      // Con una melliza activa de 3 cuotas en la misma medida: se finaliza y se elimina.
+      await db.publication.create({ data: { productId, storeId, externalId: 'MLA77', title: 'Kit Embrague Ford Ka', mainOptionId: gone.id, installments: 3, channelStatus: 'ACTIVE' } });
+      expect(await deletePlan(db, { accountId, publicationId: gone.id, refresh: false })).toMatchObject({ steps: ['close', 'delete'], twin: 'MLA77', blocked: null });
+      calls.length = 0;
+      expect(await deleteInChannel(db, { accountId, publicationId: gone.id, userId: null })).toMatchObject({ done: true });
+      expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([{ status: 'closed' }, { deleted: 'true' }]);
+      // Una activa no se elimina con esto.
+      const live = await db.publication.findFirstOrThrow({ where: { externalId: 'MLA77' } });
+      expect((await deletePlan(db, { accountId, publicationId: live.id, refresh: false })).blocked).toContain('solo se elimina una finalizada o una inactiva por repetida');
     });
 
     it('republicar deja la misma publicación con el código nuevo', async () => {

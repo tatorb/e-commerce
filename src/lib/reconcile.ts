@@ -33,6 +33,7 @@ export type ReconcileOptionView = {
   price: number | null;
   main: boolean;
   inApp: boolean;
+  closedByChannel: boolean;
 };
 
 export type MeasureReport = {
@@ -120,6 +121,7 @@ export async function reconcile(
             main: r.id === mainId,
             needsFix: r.needsFix,
             blocked: r.blocked,
+            closedByChannel: r.closedByChannel,
           })),
           ...fresh.map((l) => ({
             id: null,
@@ -131,6 +133,7 @@ export async function reconcile(
             main: false,
             needsFix: l.statusNeedsFix ?? false,
             blocked: l.statusBlocked ?? false,
+            closedByChannel: l.closedByChannel ?? false,
           })),
         ];
         const findings = reconcileMeasure(options).map((f) => {
@@ -157,6 +160,7 @@ export async function reconcile(
             statusReason: o.statusReason,
             plan: optionPlan(o.plan),
             price: o.price,
+            closedByChannel: o.closedByChannel ?? false,
             main: o.main,
             inApp: o.id !== null,
           })),
@@ -192,7 +196,7 @@ async function loadRows(db: Db, storeId: string) {
       price: true,
       installments: true,
       product: { select: { name: true, variants: { select: { sku: true, measure: true } } } },
-      channelCopy: { select: { channelProductId: true, status: true, statusReason: true, statusNeedsFix: true, statusBlocked: true, installments: true, price: true } },
+      channelCopy: { select: { channelProductId: true, status: true, statusReason: true, statusNeedsFix: true, statusBlocked: true, closedByChannel: true, installments: true, price: true } },
     },
   });
   return rows.map((r) => ({
@@ -211,6 +215,7 @@ async function loadRows(db: Db, storeId: string) {
     statusReason: r.channelCopy?.statusReason ?? null,
     needsFix: r.channelCopy?.statusNeedsFix ?? false,
     blocked: r.channelCopy?.statusBlocked ?? false,
+    closedByChannel: r.channelCopy?.closedByChannel ?? false,
     plan: r.channelCopy?.installments ?? r.installments ?? null,
     price: r.channelCopy?.price != null ? Number(r.channelCopy.price) : r.price != null ? Number(r.price) : null,
   }));
