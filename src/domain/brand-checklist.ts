@@ -1,5 +1,5 @@
 import type { Warranty } from './warranty';
-import { sameWarranty, warrantyFromText, warrantyLabel } from './warranty';
+import { sameWarranty } from './warranty';
 
 // El checklist de una marca: por cada producto y medida publicada, si cada
 // cosa está hecha (ok), falta, o no corresponde (no_aplica). Decide solo con
@@ -30,8 +30,8 @@ export type ChecklistFacts = {
   minPhotos: number;
   textImages: number;
   clip: boolean;
-  // La garantía de la ficha, en texto, y la leída del canal.
-  fichaWarranty: string | null;
+  // La garantía cargada a propósito en la publicación (null: nadie la eligió, sigue a la del canal) y la leída del canal.
+  appWarranty: Warranty | null;
   channelWarranty: Warranty | null;
   corrected: boolean;
 };
@@ -61,27 +61,14 @@ export type ChecklistRow = {
 const check = (ok: boolean): Check => (ok ? 'ok' : 'falta');
 
 /**
- * La garantía de la ficha como se compara con la del canal: "15 días de
- * garantía de fábrica" es de fábrica, 15 días. Sin decir de quién, del vendedor.
+ * La garantía está bien si alguien la definió a propósito en la publicación,
+ * con tiempo o "Sin garantía", y el canal tiene esa misma. Falta si nadie la
+ * eligió (la publicación quedó con la que le puso el canal o la de la cuenta
+ * al crearse), o si el canal tiene otra.
  */
-export function fichaWarrantyOf(text: string | null | undefined): Warranty | null {
-  const t = (text ?? '').trim().toLowerCase();
-  if (!t) return null;
-  if (/^sin garant/.test(t)) return { type: 'none', amount: null, unit: null };
-  const m = t.match(/(\d{1,4})\s*(d[ií]as?|mes(?:es)?|a[ñn]os?)/);
-  const time = m ? warrantyFromText(`${m[1]} ${m[2]}`) : null;
-  if (!time) return null;
-  return { ...time, type: /f[aá]brica/.test(t) ? 'factory' : 'seller' };
+export function warrantyCheck(app: Warranty | null, channel: Warranty | null): Check {
+  return check(app !== null && channel !== null && sameWarranty(app, channel));
 }
-
-/** Si la garantía del canal es la de la ficha, y no es "Sin garantía". */
-export function warrantyCheck(ficha: string | null, channel: Warranty | null): Check {
-  const wanted = fichaWarrantyOf(ficha);
-  if (!channel || channel.type === 'none' || !wanted || wanted.type === 'none') return 'falta';
-  return check(sameWarranty(wanted, channel));
-}
-
-export const warrantyText = (w: Warranty | null) => warrantyLabel(w);
 
 export function checklistRow(f: ChecklistFacts): ChecklistRow {
   const plans = PAYMENT_PLANS.filter((p) => f.livePlans.includes(p)).length;
@@ -102,7 +89,7 @@ export function checklistRow(f: ChecklistFacts): ChecklistRow {
     imagenes_con_texto_n: f.textImages,
     videos: check(f.clip),
     multimedia: check(f.media),
-    garantia: warrantyCheck(f.fichaWarranty, f.channelWarranty),
+    garantia: warrantyCheck(f.appWarranty, f.channelWarranty),
     corregida: check(f.corrected),
   };
   const all = Object.values(row).filter((v): v is Check => v === 'ok' || v === 'falta' || v === 'no_aplica');

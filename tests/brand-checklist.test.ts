@@ -2,7 +2,7 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PrismaClient } from '@/generated/prisma/client';
 import { variantKey } from '@/domain/media';
-import { checklistRow, fichaWarrantyOf, warrantyCheck, type ChecklistFacts } from '@/domain/brand-checklist';
+import { checklistRow, warrantyCheck, type ChecklistFacts } from '@/domain/brand-checklist';
 
 // El checklist de una marca: qué tiene hecho cada medida publicada. Datos inventados.
 
@@ -30,7 +30,7 @@ const done: ChecklistFacts = {
   minPhotos: 4,
   textImages: 1,
   clip: true,
-  fichaWarranty: '15 días de garantía de fábrica',
+  appWarranty: { type: 'factory', amount: 15, unit: 'days' },
   channelWarranty: { type: 'factory', amount: 15, unit: 'days' },
   corrected: true,
 };
@@ -46,21 +46,21 @@ describe('el checklist, sin la base', () => {
     expect(checklistRow({ ...done, active: false, corrected: false })).toMatchObject({ publicada: 'falta', corregida: 'falta' });
   });
 
-  it('la garantía: la del canal tiene que ser la de la ficha, y no "Sin garantía"', () => {
-    expect(fichaWarrantyOf('15 días de garantía de fábrica')).toEqual({ type: 'factory', amount: 15, unit: 'days' });
-    expect(fichaWarrantyOf('6 meses')).toEqual({ type: 'seller', amount: 6, unit: 'months' });
-    expect(fichaWarrantyOf('Sin garantía')).toEqual({ type: 'none', amount: null, unit: null });
-    expect(fichaWarrantyOf(null)).toBeNull();
-    const ficha = '15 días de garantía de fábrica';
-    expect(warrantyCheck(ficha, { type: 'factory', amount: 15, unit: 'days' })).toBe('ok');
-    expect(warrantyCheck('1 año de garantía de fábrica', { type: 'factory', amount: 12, unit: 'months' })).toBe('ok');
-    expect(warrantyCheck(ficha, { type: 'none', amount: null, unit: null })).toBe('falta');
-    expect(warrantyCheck(ficha, { type: 'seller', amount: 15, unit: 'days' })).toBe('falta');
-    expect(warrantyCheck(ficha, { type: 'factory', amount: 30, unit: 'days' })).toBe('falta');
-    // Sin garantía en los dos lados, o sin la de la ficha: falta.
-    expect(warrantyCheck('Sin garantía', { type: 'none', amount: null, unit: null })).toBe('falta');
-    expect(warrantyCheck(null, { type: 'factory', amount: 15, unit: 'days' })).toBe('falta');
-    expect(warrantyCheck(ficha, null)).toBe('falta');
+  it('la garantía: definida a propósito en la publicación, y la misma en el canal', () => {
+    const none = { type: 'none', amount: null, unit: null } as const;
+    const factory = { type: 'factory', amount: 15, unit: 'days' } as const;
+    // "Sin garantía" elegida a propósito y en el canal: ok.
+    expect(warrantyCheck(none, none)).toBe('ok');
+    expect(warrantyCheck(factory, factory)).toBe('ok');
+    expect(warrantyCheck({ type: 'factory', amount: 1, unit: 'years' }, { type: 'factory', amount: 12, unit: 'months' })).toBe('ok');
+    // El canal tiene otra.
+    expect(warrantyCheck(factory, none)).toBe('falta');
+    expect(warrantyCheck(none, factory)).toBe('falta');
+    expect(warrantyCheck(factory, { type: 'seller', amount: 15, unit: 'days' })).toBe('falta');
+    // Nadie la eligió: la publicación sigue a la del canal, tenga lo que tenga.
+    expect(warrantyCheck(null, none)).toBe('falta');
+    expect(warrantyCheck(null, factory)).toBe('falta');
+    expect(warrantyCheck(factory, null)).toBe('falta');
   });
 });
 
@@ -88,7 +88,7 @@ describe.skipIf(!url)('el checklist en la base', () => {
       { sku: 'AR-1-00', measure: 'STD' },
       { sku: 'AR-1-50', measure: '0,50' },
     ];
-    const p = await db.product.create({ data: { accountId, name: 'Aros AR-1', brand: 'Marca Uno', warranty: '15 días de garantía de fábrica', variants: { create: variants.map((v, position) => ({ ...v, position })) } } });
+    const p = await db.product.create({ data: { accountId, name: 'Aros AR-1', brand: 'Marca Uno', variants: { create: variants.map((v, position) => ({ ...v, position })) } } });
     await db.product.create({ data: { accountId, name: 'De otra marca', brand: 'Otra' } });
     const text = 'Juego de aros para el motor uno.';
     const pub = async (externalId: string, v: (typeof variants)[number], plan: number, mainOptionId: string | null, status: 'ACTIVE' | 'PAUSED' | 'CLOSED' = 'ACTIVE') => {
@@ -115,7 +115,7 @@ describe.skipIf(!url)('el checklist en la base', () => {
     await db.$transaction((tx) => jumpToStep(tx, { publicationId: std, expected: 'INFO', to: 'PROMOTIONS', userId, now: new Date('2026-11-30T13:00:00Z') }));
     // La descripción se guardó y se subió después de entrar; el precio no se guardó.
     await db.channelSyncChange.create({ data: { publicationId: std, field: 'description', kind: 'SENT', createdAt: new Date('2026-12-01T10:00:00Z') } });
-    await db.publication.update({ where: { id: std }, data: { faq: '<p>¿Sirve?</p>', pipelineStatus: 'CORRECTED' } });
+    await db.publication.update({ where: { id: std }, data: { faq: '<p>¿Sirve?</p>', pipelineStatus: 'CORRECTED', warranty: { type: 'none' } } });
     await db.titleApproval.create({ data: { publicationId: std, outcome: 'WRITTEN', title: 'Aros Motor Uno' } });
 
     const lines = await brandChecklist(db, { accountId, brand: 'marca uno' });
@@ -135,20 +135,32 @@ describe.skipIf(!url)('el checklist en la base', () => {
       // Salteado y sin resultado.
       precio: 'falta',
       compatibilidades: 'no_aplica',
+      // Sin la investigación del fabricante.
       informacion: 'falta',
       promociones: 'falta',
       fotos: 'ok',
       fotos_n: 5,
       imagenes_con_texto: 'falta',
       videos: 'falta',
-      // La ficha dice 15 días de fábrica y el canal, sin garantía.
-      garantia: 'falta',
+      // "Sin garantía" elegida a propósito, y el canal también.
+      garantia: 'ok',
       corregida: 'ok',
       completa: 'falta',
     });
     expect(row.channelWarranty).toEqual({ type: 'none', amount: null, unit: null });
+    expect(row.appWarranty).toEqual({ type: 'none', amount: null, unit: null });
+    // Con la investigación del fabricante y los datos de catálogo iguales a los del canal, Información queda ok; la competencia sola no alcanza.
+    await db.competitorListing.create({ data: { productId: p.id, title: 'Otro', position: 0 } });
+    expect((await brandChecklist(db, { accountId, brand: 'Marca Uno' }))[1].row.informacion).toBe('falta');
+    await db.productResearch.create({ data: { productId: p.id, manufacturerText: 'Fabricado por Marca Uno.' } });
+    expect((await brandChecklist(db, { accountId, brand: 'Marca Uno' }))[1].row.informacion).toBe('ok');
+    // Un dato de catálogo de la app distinto del canal: vuelve a faltar.
+    await db.publication.update({ where: { id: std }, data: { attributes: [{ name: 'Material', value: 'Acero' }] } });
+    expect((await brandChecklist(db, { accountId, brand: 'Marca Uno' }))[1].row.informacion).toBe('falta');
     // La 0,50 nunca entró al pipeline: su descripción es igual a la del canal, pero no se guardó en el pipeline.
-    expect(lines[0].row).toMatchObject({ formas_de_pago: 'falta', descripcion: 'falta', titulo: 'falta', corregida: 'falta' });
+    // Y nadie le eligió la garantía: sigue a la del canal.
+    expect(lines[0].row).toMatchObject({ formas_de_pago: 'falta', descripcion: 'falta', titulo: 'falta', corregida: 'falta', garantia: 'falta' });
+    expect(lines[0].appWarranty).toBeNull();
     // Por tipo de producto que no existe: nada.
     expect(await brandChecklist(db, { accountId, productType: 'Bielas' })).toEqual([]);
   });

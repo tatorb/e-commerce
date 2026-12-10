@@ -2,6 +2,8 @@ import type { PrismaClient } from '@/generated/prisma/client';
 import { checklistRow, type ChecklistRow } from '@/domain/brand-checklist';
 import { normalizeTitle } from '@/domain/pipeline';
 import { optionKey } from '@/domain/product-options';
+import { attributeDiff } from '@/domain/channel-sync';
+import { parseNameValueList } from '@/domain/name-value';
 import { parseWarranty, type Warranty } from '@/domain/warranty';
 import { loadedVehicleCount } from '@/lib/compatibility-gap';
 import { measuresOf, soleMeasureOf } from '@/lib/media';
@@ -22,7 +24,8 @@ export type ChecklistLine = {
   codes: string[];
   // Los pasos que figuran salteados en el historial de la principal.
   skipped: string[];
-  fichaWarranty: string | null;
+  // La garantía definida a propósito en la publicación (null: nadie la eligió) y la del canal.
+  appWarranty: Warranty | null;
   channelWarranty: Warranty | null;
   row: ChecklistRow;
 };
@@ -48,6 +51,8 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
       description: true,
       faq: true,
       media: true,
+      attributes: true,
+      warranty: true,
       installments: true,
       channelStatus: true,
       pipelineStatus: true,
@@ -59,19 +64,18 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
         select: {
           name: true,
           brand: true,
-          warranty: true,
           variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } },
-          research: { select: { manufacturerText: true, storeKnowledge: true, clarifications: true } },
+          research: { select: { manufacturerText: true } },
           promotion: { select: { mode: true } },
-          _count: { select: { compatibilities: true, competitors: true } },
+          _count: { select: { compatibilities: true } },
         },
       },
-      channelCopy: { select: { title: true, description: true, installments: true, status: true, statusBlocked: true, warranty: true, photoIds: true, hasVideo: true, variations: true, details: true, missingSince: true } },
+      channelCopy: { select: { title: true, description: true, attributes: true, installments: true, status: true, statusBlocked: true, warranty: true, photoIds: true, hasVideo: true, variations: true, details: true, missingSince: true } },
       compatibility: { select: { vehicles: true } },
       pipelineMovements: { orderBy: { enteredAt: 'asc' }, select: { step: true, enteredAt: true, exitKind: true } },
       titleApprovals: { orderBy: { createdAt: 'desc' }, take: 1, select: { outcome: true, title: true } },
       syncChanges: { where: { kind: 'SENT', field: { in: ['description', 'photos'] } }, select: { field: true, createdAt: true } },
-      _count: { select: { priceDecisions: true, competitors: true } },
+      _count: { select: { priceDecisions: true } },
       textImages: { where: { channelPhotoId: { not: null } }, select: { textImageId: true } },
       clips: { where: { uploadedAt: { not: null } }, select: { videoId: true } },
     },
@@ -111,10 +115,15 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
     const research = main.product.research;
     const lines = main.product._count.compatibilities;
     const channelWarranty = parseWarranty(copy?.warranty);
+    const appWarranty = parseWarranty(main.warranty);
+    // Los datos de catálogo de la app contra los leídos del canal, sin contar los internos del canal ni las unidades.
+    const diff = copy ? attributeDiff(parseNameValueList(main.attributes), parseNameValueList(copy.attributes)) : null;
+    const sameCatalog = diff !== null && diff.changed.length + diff.added.length === 0;
     const row = checklistRow({
       active: statusOf(main) === 'ACTIVE' && !copy?.statusBlocked,
       livePlans: live.map((p) => p.channelCopy?.installments ?? p.installments),
-      info: Boolean(flat(research?.manufacturerText) || flat(research?.storeKnowledge) || flat(research?.clarifications)) || main.product._count.competitors + main._count.competitors > 0,
+      // La investigación del fabricante cargada y los datos de catálogo iguales a los del canal. La competencia no cuenta.
+      info: flat(research?.manufacturerText) !== '' && sameCatalog,
       title: approval !== null && (approval.outcome === 'KEPT' || sameTitle(approval.title, copy?.title ?? main.title)),
       compatibilities: lines === 0 ? null : g.pubs.some((p) => p.compatibility && loadedVehicleCount(p.compatibility.vehicles) > 0),
       description: flat(main.description) !== '' && flat(main.description) === flat(copy?.description) && sentAfter('description'),
@@ -126,7 +135,7 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
       minPhotos: minOf(main.store.channelId),
       textImages: main.textImages.length,
       clip: g.pubs.some((p) => p.clips.length > 0 || p.channelCopy?.hasVideo),
-      fichaWarranty: main.product.warranty,
+      appWarranty,
       channelWarranty,
       corrected: main.pipelineStatus === 'CORRECTED',
     });
@@ -138,7 +147,7 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
       main: { id: main.id, externalId: main.externalId },
       codes: g.pubs.map((p) => p.externalId!).filter(Boolean),
       skipped: [...new Set(main.pipelineMovements.filter((m) => m.exitKind === 'SKIPPED').map((m) => m.step))],
-      fichaWarranty: main.product.warranty,
+      appWarranty,
       channelWarranty,
       row,
     });
