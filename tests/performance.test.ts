@@ -39,9 +39,9 @@ describe('el semáforo', () => {
   it('los filtros por defecto', () => {
     expect(parsePerformanceSearch({})).toMatchObject({
       period: 30,
-      brand: 'Persan',
-      type: 'Subconjunto (pistones + aros)',
-      status: 'activas',
+      brand: 'todas',
+      type: 'todas',
+      status: 'todas',
       light: 'todas',
       correction: 'todas',
       sort: 'visitas',
@@ -221,7 +221,9 @@ describe.skipIf(!url)('rendimiento en la base', () => {
       ],
     });
 
-    const load = (s: Record<string, string> = {}) => loadPerformance(db, accountId, parsePerformanceSearch(s), NOW);
+    // La página abre con los filtros limpios; acá se elige un grupo, como haría la persona.
+    const load = (s: Record<string, string> = {}) =>
+      loadPerformance(db, accountId, parsePerformanceSearch({ marca: 'Persan', tipo: 'Subconjunto (pistones + aros)', estado: 'activas', ...s }), NOW);
     const d = await load();
     expect(d.rows.map((r) => [r.externalId, r.visits, r.sales, r.conversion, r.light])).toEqual([
       ['MLA1000000002', 80, 0, 0, 'orange'],

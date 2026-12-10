@@ -26,10 +26,11 @@ export type PerformanceSearch = {
   dir?: string;
 };
 
-export const DEFAULT_BRAND = 'Persan';
-export const DEFAULT_TYPE = 'Subconjunto (pistones + aros)';
 // Lo que significa "todas" en los filtros de marca y tipo.
 export const ALL = 'todas';
+// La página abre con los filtros limpios: todas las marcas, todos los tipos y todos los estados.
+export const DEFAULT_BRAND = ALL;
+export const DEFAULT_TYPE = ALL;
 
 export const SORTS = ['luz', 'publicacion', 'visitas', 'ventas', 'conversion', 'correccion'] as const;
 export type Sort = (typeof SORTS)[number];
@@ -44,7 +45,7 @@ export function parsePerformanceSearch(s: PerformanceSearch) {
     period: (PERIODS as readonly number[]).includes(period) ? (period as Period) : (30 as Period),
     brand: (s.marca ?? DEFAULT_BRAND).trim().slice(0, 100) || DEFAULT_BRAND,
     type: (s.tipo ?? DEFAULT_TYPE).trim().slice(0, 200) || DEFAULT_TYPE,
-    status: pick(s.estado, ['activas', 'todas'] as const, 'activas'),
+    status: pick(s.estado, ['activas', 'todas'] as const, 'todas'),
     light: pick(s.luz, ['todas', ...LIGHT_ORDER] as const, 'todas'),
     correction: pick(s.correccion, ['todas', '30d', 'sin'] as const, 'todas'),
     sort,
