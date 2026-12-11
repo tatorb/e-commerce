@@ -194,7 +194,9 @@ const gapsTool = defineTool({
     const account = await resolveAccount(ctx, args.cuenta);
     const wanted = args.marca ? brandKey(args.marca) : null;
     const all = (await compatibilityGaps(ctx.db, { accountId: account.id })).filter((g) => !wanted || brandKey(g.brand ?? '') === wanted);
-    const empty = all.filter((g) => g.loaded !== null);
+    // Las que el canal no tiene sus vehículos van aparte: no hay nada que se les pueda subir.
+    const empty = all.filter((g) => g.loaded !== null && !g.unavailable);
+    const lacking = all.filter((g) => g.unavailable);
     const unread = all.filter((g) => g.loaded === null);
     const row = (g: CompatibilityGap) => ({
       codigo: g.externalId,
@@ -219,6 +221,7 @@ const gapsTool = defineTool({
       cuenta: account.slug,
       con_0_vehiculos: { publicaciones: empty.length, productos: new Set(empty.map((g) => g.productId)).size },
       sin_leer: { publicaciones: unread.length, productos: new Set(unread.map((g) => g.productId)).size },
+      el_canal_no_tiene_estos_vehiculos: { publicaciones: lacking.length, productos: new Set(lacking.map((g) => g.productId)).size },
       ...(args.solo_contar
         ? {}
         : {
@@ -227,6 +230,8 @@ const gapsTool = defineTool({
             productos: grouped(page),
             // Las sin leer, solo en la primera página y hasta 50: son para auditar, no para subir.
             ...(args.pagina === 1 && unread.length > 0 ? { productos_sin_leer: grouped(unread.slice(0, PAGE_OF_GAPS)) } : {}),
+            // Solo para saberlo: no son un pendiente.
+            ...(args.pagina === 1 && lacking.length > 0 ? { productos_que_el_canal_no_tiene: grouped(lacking.slice(0, PAGE_OF_GAPS)) } : {}),
           }),
       como_seguir: 'audit_compatibilities con esos códigos muestra qué vehículos salen de la ficha; push_compatibilities los sube cuando la persona confirma.',
     };

@@ -578,7 +578,8 @@ const getPipelineBoard = defineTool({
     // Las que tienen ficha con compatibilidades y 0 vehículos en el canal: no pueden terminar el paso Publicación.
     const gaps = await compatibilityGaps(ctx.db, { accountId: account.id });
     const gapById = new Map(gaps.filter((g) => g.loaded !== null).map((g) => [g.publicationId, g]));
-    const pending = items.filter((i) => gapById.has(i.id));
+    // Las que el canal no tiene sus vehículos no son un pendiente: no hay nada que se pueda subir.
+    const pending = items.filter((i) => gapById.has(i.id) && !gapById.get(i.id)!.unavailable);
     return {
       ...(pending.length > 0
         ? {
@@ -817,7 +818,7 @@ const getPublication = defineTool({
           ? { aviso_del_titulo: `El título del canal es «${inChannel}»: solo se diferencia del de la app en la medida que vende esta publicación. No es una diferencia: no queda por subir ni se trae del canal.` }
           : {};
       })(),
-      ...(vehicleGap ? { compatibilidades_pendientes: `${gapText(vehicleGap, channelNameOfPub)}${vehicleGap.loaded === null ? '' : ' Hasta entonces no se puede terminar el paso Publicación.'}` } : {}),
+      ...(vehicleGap ? { compatibilidades_pendientes: `${gapText(vehicleGap, channelNameOfPub)}${vehicleGap.loaded === null || vehicleGap.unavailable ? '' : ' Hasta entonces no se puede terminar el paso Publicación.'}` } : {}),
       descripcion: pub.description,
       // Lo último que se leyó del canal, con su fecha. Guardar datos de catálogo en la app no lo cambia: cambia cuando se suben y se vuelve a leer.
       atributos_en_el_canal: pub.channelCopy && !pub.channelCopy.missingSince ? safeList(parseNameValueList(pub.channelCopy.attributes)) : 'Sin leer del canal',

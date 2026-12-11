@@ -13,6 +13,8 @@ vi.hoisted(() => {
 });
 
 const { brandChecklist } = await import('@/lib/brand-checklist');
+const { channelLacksVehicles, compatibilityGaps, gapText } = await import('@/lib/compatibility-gap');
+const { completePipeline } = await import('@/domain/pipeline');
 const { addToPipeline, jumpToStep } = await import('@/domain/pipeline');
 
 const done: ChecklistFacts = {
@@ -64,6 +66,23 @@ describe('el checklist, sin la base', () => {
   });
 });
 
+describe('cuando el canal no tiene los vehículos de la ficha', () => {
+  const line = (motivo: string, estado = 'a revisar') => ({ linea: 'x', estado, motivo, grupos: 0, ejemplos: [] });
+  it('todas las líneas a revisar porque la marca o el modelo no están en el catálogo: no hay nada que subir', () => {
+    expect(channelLacksVehicles({ lines: [line('El modelo 710 no está en el catálogo de Mercedes-Benz del canal.'), line('El modelo 1215 no está en el catálogo de Mercedes-Benz del canal.'), line('Falta el modelo: sin modelo no se sabe con qué vehículos es.')] })).toBe(true);
+    expect(channelLacksVehicles({ lines: [line('La marca Perkins no está en el catálogo de vehículos del canal.')] })).toBe(true);
+  });
+  it('si alguna línea se pudo traducir, o queda a revisar por otra cosa, sigue como siempre', () => {
+    expect(channelLacksVehicles({ lines: [line('El modelo 710 no está en el catálogo de Mercedes-Benz del canal.'), { linea: 'y', estado: 'traducida', grupos: 2, ejemplos: [] }] })).toBe(false);
+    expect(channelLacksVehicles({ lines: [line('El modelo 710 no está en el catálogo de Mercedes-Benz del canal.'), line('Sin años, y el modelo tiene versiones de otro motor.')] })).toBe(false);
+    // Solo le faltan datos a la ficha: eso se corrige en la ficha, no es del canal.
+    expect(channelLacksVehicles({ lines: [line('Falta el modelo: sin modelo no se sabe con qué vehículos es.')] })).toBe(false);
+    // Sin auditoría no se sabe.
+    expect(channelLacksVehicles(null)).toBe(false);
+    expect(channelLacksVehicles({ lines: [] })).toBe(false);
+  });
+});
+
 describe.skipIf(!url)('el checklist en la base', () => {
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: url! }) });
   let accountId = '';
@@ -81,6 +100,29 @@ describe.skipIf(!url)('el checklist en la base', () => {
     storeId = (await db.store.create({ data: { accountId, channelId: channel.id, name: 'TIENDA' } })).id;
     await db.user.create({ data: { id: userId, name: 'Persona', email: 'persona@example.com' } });
     await db.standardRule.create({ data: { accountId, channelId: channel.id, name: 'Mínimo 4 fotos', check: 'min_photos', params: { min: 4 } } });
+  });
+
+  it('si el canal no tiene los vehículos de la ficha, compatibilidades no aplica: no cuenta como falta ni frena el paso Publicación', async () => {
+    const p = await db.product.create({ data: { accountId, name: 'Subconjunto KS-1', brand: 'Marca Uno', compatibilities: { create: [{ vehicleBrand: 'Marca Pesada', model: '710', position: 0 }] } } });
+    const pub = await db.publication.create({ data: { productId: p.id, storeId, externalId: 'MLA70', title: 'Subconjunto', channelStatus: 'ACTIVE', pipelineStatus: 'IN_PIPELINE', pipelineStep: 'PUBLISH' } });
+    await db.channelCopy.create({ data: { publicationId: pub.id, readAt: new Date(), status: 'ACTIVE' } });
+    await db.pipelineMovement.create({ data: { publicationId: pub.id, step: 'PUBLISH' } });
+    const audit = (lines: object[]) => db.publicationCompatibility.upsert({ where: { publicationId: pub.id }, create: { publicationId: pub.id, readAt: new Date(), vehicles: { listing: [], product: [] }, review: 0, audit: { lines } }, update: { audit: { lines } } });
+    // Una línea que se puede traducir y no está cargada: falta, y frena.
+    await audit([{ linea: 'Marca Pesada 710', estado: 'traducida', grupos: 1, ejemplos: [] }]);
+    expect((await brandChecklist(db, { accountId, brand: 'Marca Uno' }))[0]).toMatchObject({ compatibilityNote: null, row: { compatibilidades: 'falta' } });
+    await expect(db.$transaction((tx) => completePipeline(tx, { publicationId: pub.id, expected: 'PUBLISH', userId }))).rejects.toThrow('faltan las compatibilidades');
+    // El canal no tiene el modelo: no aplica, con su motivo.
+    await audit([{ linea: 'Marca Pesada 710', estado: 'a revisar', motivo: 'El modelo 710 no está en el catálogo de Marca Pesada del canal.', grupos: 0, ejemplos: [] }]);
+    expect((await brandChecklist(db, { accountId, brand: 'Marca Uno' }))[0]).toMatchObject({ compatibilityNote: 'el canal no tiene estos vehículos', row: { compatibilidades: 'no_aplica' } });
+    const [gap] = await compatibilityGaps(db, { accountId, publicationIds: [pub.id] });
+    expect(gap.unavailable).toBe(true);
+    expect(gapText(gap, 'Mercado Libre')).toContain('No aplica: el canal no tiene estos vehículos.');
+    expect(gapText(gap, 'Mercado Libre')).not.toContain('push_compatibilities');
+    expect(await compatibilityGaps(db, { accountId, publicationIds: [pub.id], includeUnavailable: false })).toEqual([]);
+    // Y se puede terminar el paso Publicación.
+    await db.$transaction((tx) => completePipeline(tx, { publicationId: pub.id, expected: 'PUBLISH', userId }));
+    expect((await db.publication.findUniqueOrThrow({ where: { id: pub.id } })).pipelineStatus).toBe('CORRECTED');
   });
 
   it('una fila por producto y medida, con sus formas de pago; un paso salteado con su resultado guardado es ok, y sin él, falta', async () => {

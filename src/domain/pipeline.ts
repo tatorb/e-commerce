@@ -342,7 +342,8 @@ export async function completePipeline(tx: Tx, args: MoveArgs): Promise<void> {
   // Cuenta lo último leído del canal; las que nunca se leyeron no frenan, se avisan aparte.
   const owner = await tx.publication.findFirst({ where: { id: args.publicationId }, select: { product: { select: { accountId: true } }, store: { select: { channel: { select: { name: true } } } } } });
   if (owner) {
-    const gaps = await compatibilityGaps(tx, { accountId: owner.product.accountId, publicationIds: members, includeUnread: false });
+    // Si el canal no tiene esos vehículos no hay nada que se pueda subir: no frena.
+    const gaps = await compatibilityGaps(tx, { accountId: owner.product.accountId, publicationIds: members, includeUnread: false, includeUnavailable: false });
     if (gaps.length > 0) {
       const codes = gaps.map((g) => g.externalId).join(', ');
       throw new PipelineError(`No se puede terminar el paso Publicación: ${gaps.length === 1 ? `a ${codes} le` : `a ${codes} les`} faltan las compatibilidades en el canal. ${gapText(gaps[0], owner.store.channel.name)}`);

@@ -18,7 +18,7 @@ export type ChecklistFacts = {
   // El resultado guardado de cada paso.
   info: boolean;
   title: boolean;
-  // Null: la ficha no tiene compatibilidades.
+  // Null: la ficha no tiene compatibilidades, o el canal no tiene esos vehículos en su catálogo y no hay nada que subir.
   compatibilities: boolean | null;
   description: boolean;
   qa: boolean;

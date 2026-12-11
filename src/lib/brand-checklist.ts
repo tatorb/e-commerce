@@ -6,7 +6,7 @@ import { optionKey } from '@/domain/product-options';
 import { attributeDiff } from '@/domain/channel-sync';
 import { parseNameValueList } from '@/domain/name-value';
 import { parseWarranty, type Warranty } from '@/domain/warranty';
-import { loadedVehicleCount } from '@/lib/compatibility-gap';
+import { channelLacksVehicles, loadedVehicleCount, NO_VEHICLES_IN_CHANNEL } from '@/lib/compatibility-gap';
 import { measuresOf, soleMeasureOf } from '@/lib/media';
 
 // El checklist de una marca o de un tipo de producto: una fila por producto y
@@ -28,6 +28,8 @@ export type ChecklistLine = {
   // La garantía definida a propósito en la publicación (null: nadie la eligió) y la del canal.
   appWarranty: Warranty | null;
   channelWarranty: Warranty | null;
+  // Por qué las compatibilidades no aplican, si no aplican.
+  compatibilityNote: string | null;
   row: ChecklistRow;
 };
 
@@ -78,7 +80,7 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
         },
       },
       channelCopy: { select: { title: true, description: true, attributes: true, installments: true, status: true, statusBlocked: true, warranty: true, photoIds: true, hasVideo: true, variations: true, details: true, missingSince: true } },
-      compatibility: { select: { vehicles: true } },
+      compatibility: { select: { vehicles: true, audit: true } },
       pipelineMovements: { orderBy: { enteredAt: 'asc' }, select: { step: true, enteredAt: true, exitKind: true } },
       titleApprovals: { orderBy: { createdAt: 'desc' }, take: 1, select: { outcome: true, title: true, createdAt: true } },
       // Lo que se subió de la descripción y de las fotos, y si la publicación la creó la app: al crearla manda las dos.
@@ -125,6 +127,10 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
     const sameTitle = (a: string | null | undefined, b: string | null | undefined) => bare(a) !== '' && bare(a) === bare(b);
     const research = main.product.research;
     const lines = main.product._count.compatibilities;
+    const loadedSome = g.pubs.some((p) => p.compatibility && loadedVehicleCount(p.compatibility.vehicles) > 0);
+    // Sin nada cargado y con la auditoría diciendo que el canal no tiene esos vehículos: no hay nada que se pueda subir.
+    const audited = g.pubs.filter((p) => p.compatibility?.audit);
+    const lacking = lines > 0 && !loadedSome && audited.length > 0 && audited.every((p) => channelLacksVehicles(p.compatibility!.audit));
     const channelWarranty = parseWarranty(copy?.warranty);
     const appWarranty = parseWarranty(main.warranty);
     // Los datos de catálogo de la app contra los leídos del canal, sin contar los internos del canal ni las unidades.
@@ -136,7 +142,7 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
       // La investigación del fabricante cargada y los datos de catálogo iguales a los del canal. La competencia no cuenta.
       info: flat(research?.manufacturerText) !== '' && sameCatalog,
       title: approval !== null && (approval.outcome === 'KEPT' || sameTitle(approval.title, copy?.title ?? main.title)),
-      compatibilities: lines === 0 ? null : g.pubs.some((p) => p.compatibility && loadedVehicleCount(p.compatibility.vehicles) > 0),
+      compatibilities: lines === 0 || lacking ? null : loadedSome,
       description: flat(main.description) !== '' && flat(main.description) === flat(copy?.description) && sentAfter('description'),
       qa: flat(main.faq) !== '',
       price: main._count.priceDecisions > 0,
@@ -160,6 +166,7 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
       skipped: [...new Set(main.pipelineMovements.filter((m) => m.exitKind === 'SKIPPED').map((m) => m.step))],
       appWarranty,
       channelWarranty,
+      compatibilityNote: lines === 0 ? 'la ficha no tiene compatibilidades' : lacking ? NO_VEHICLES_IN_CHANNEL : null,
       row,
     });
   }
