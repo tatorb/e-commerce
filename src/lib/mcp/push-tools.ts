@@ -6,13 +6,12 @@ import { upgradeCatalogPrints } from '@/lib/channel-sync';
 import { z } from 'zod';
 import { ConnectError } from '@/channels/connect';
 import { logActivity } from '@/lib/activity';
-import { familyOf } from '@/lib/families';
 import { pushDrafts, PushError } from '@/lib/channel-push';
 import { listToPush } from '@/lib/queries/sync';
 import { PUSH_BUDGET_MS } from './price-tools';
 import { runInGroups } from '@/lib/pool';
 import { parseWarranty, warrantyLabel } from '@/domain/warranty';
-import { McpToolError, accountArg, defineTool, findPublication, resolveAccount } from './tool';
+import { accountArg, defineTool, findPublications, resolveAccount } from './tool';
 
 // Subir al canal un solo dato que quedó en Por subir, el título, la
 // descripción, la garantía o las fotos, como el botón de subir de Por subir pero solo eso. Son de la
@@ -24,7 +23,12 @@ import { McpToolError, accountArg, defineTool, findPublication, resolveAccount }
 // canal (subir y volver a leer), y Mercado Libre pide esperar si llegan demasiados juntos.
 export const PUSH_CONCURRENCY = 4;
 // Lo mínimo que se sube en cada vuelta, aunque armar la lista haya llevado mucho.
-const MIN_PUSH_MS = 12_000;
+const MIN_PUSH_MS = 6_000;
+// El pedido entero dura como mucho un minuto: armar la lista y subir tienen que entrar con margen, así una lista
+// larga se parte sola en vueltas en vez de cortarse.
+const TOTAL_MS = 40_000;
+const RESOLVE_MS = 12_000;
+const UPGRADE_MS = 6_000;
 // Lo que se usa como mucho para volver a leer del canal las garantías pedidas.
 const REREAD_BUDGET_MS = 12_000;
 
@@ -112,7 +116,7 @@ function pushFieldTool(field: Field) {
       const account = await resolveAccount(ctx, args.cuenta);
       const started = Date.now();
       // Lo guardado con la comparación vieja de los datos de catálogo pasa a la nueva antes de mirar qué hay por subir.
-      if (field === 'attributes') await upgradeCatalogPrints(ctx.db, { budgetMs: 15_000 }).catch(() => null);
+      if (field === 'attributes') await upgradeCatalogPrints(ctx.db, { budgetMs: UPGRADE_MS }).catch(() => null);
       let pending = new Map((await listToPush(account.id, ctx.db)).map((r) => [r.id, r]));
       // Las que tienen datos de catálogo de la app distintos de los del canal sin figurar por subir: se mandan igual.
       const forced = new Set<string>();
@@ -126,18 +130,21 @@ function pushFieldTool(field: Field) {
       // Las pedidas; las otras medidas de su familia se suman sin avisar si no tienen nada por subir.
       const asked = new Set<string>();
       let ids: string[] = [];
+      // Las que no se llegaron a buscar en esta vuelta.
+      let sinBuscar: string[] = [];
       if (args.publicaciones) {
-        for (const ref of args.publicaciones) {
-          try {
-            const id = await findPublication(ctx.db, account.id, ref);
-            asked.add(id);
-            // Es de la familia: van todas sus medidas.
-            const family = await familyOf(ctx.db, id);
-            for (const member of family ? family.members.map((m) => m.id) : [id]) if (!ids.includes(member)) ids.push(member);
-          } catch (e) {
-            if (!(e instanceof McpToolError)) throw e;
-            salteadas.push({ publicacion: ref, motivo: e.message });
-          }
+        // Todas juntas, en pocas consultas: con una lista larga, buscarlas de a una se llevaba el tiempo de la vuelta.
+        const found = await findPublications(ctx.db, account.id, args.publicaciones, { until: started + RESOLVE_MS });
+        salteadas.push(...found.missing);
+        sinBuscar = found.left;
+        for (const id of found.ids) asked.add(id);
+        // Es de la familia: van todas sus medidas.
+        const own = await ctx.db.publication.findMany({ where: { id: { in: found.ids } }, select: { id: true, familyId: true } });
+        const familyIds = [...new Set(own.flatMap((p) => (p.familyId ? [p.familyId] : [])))];
+        const members = familyIds.length ? await ctx.db.publication.findMany({ where: { familyId: { in: familyIds } }, orderBy: { id: 'asc' }, select: { id: true, familyId: true } }) : [];
+        for (const id of found.ids) {
+          const familyId = own.find((p) => p.id === id)?.familyId ?? null;
+          for (const member of familyId ? members.filter((m) => m.familyId === familyId).map((m) => m.id) : [id]) if (!ids.includes(member)) ids.push(member);
         }
       } else ids = [...pending.keys()].filter((id) => stateOf(id) !== null);
 
@@ -229,7 +236,8 @@ function pushFieldTool(field: Field) {
           });
           return {
             ...base,
-            resultado: sent ? t.it : 'rechazado',
+            // Sin nada que subir porque la única diferencia la pone el canal: no es un rechazo.
+            resultado: sent ? t.it : !rejected && r.notes?.some((n) => n.field === field) ? 'sin cambios' : 'rechazado',
             ...(rejected ? { motivo: rejected.message } : {}),
             ...(r.notes?.some((n) => n.field === field) ? { aviso: r.notes.filter((n) => n.field === field).map((n) => n.message).join(' ') } : {}),
             // Si releído sigue algo que se mandó a borrar, no se da por confirmado.
@@ -258,10 +266,11 @@ function pushFieldTool(field: Field) {
       const { done, left } = await runInGroups(queue, (id) => pubs.get(id)!.familyId ?? id, pushOne, {
         concurrency: PUSH_CONCURRENCY,
         // Armar la lista puede llevar su tiempo con muchas: igual queda un rato para subir, así cada vuelta avanza.
-        budgetMs: Math.max(MIN_PUSH_MS, PUSH_BUDGET_MS - (Date.now() - started)),
+        // Y nunca más que lo que queda del minuto que dura el pedido: lo que no entra vuelve en quedan.
+        budgetMs: Math.max(MIN_PUSH_MS, Math.min(PUSH_BUDGET_MS, TOTAL_MS - (Date.now() - started))),
       });
       const subidas = queue.flatMap((id) => (done.has(id) ? [done.get(id)!] : []));
-      const quedan = left.map((id) => pubs.get(id)!.externalId!);
+      const quedan = [...left.map((id) => pubs.get(id)!.externalId!), ...sinBuscar];
       // Las fotos: confirmadas solo si, releídas del canal, son las mismas y en el mismo orden que las elegidas.
       if (field === 'photos' && subidas.some((x) => x._id)) {
         const after = new Map((await listToPush(account.id, ctx.db)).map((r) => [r.id, r]));

@@ -108,6 +108,45 @@ export async function findPublication(db: PrismaClient, accountId: string, ref: 
   throw new McpToolError(`"${text}" no parece un id, un código ni un link de publicación.`);
 }
 
+/**
+ * Muchas publicaciones a la vez, por su id o su código: una sola consulta para las que se reconocen así, y de a una
+ * solo las que vienen como link o con otro formato. Con hasta: si se pasa de esa hora, las que faltan quedan en left.
+ */
+export async function findPublications(
+  db: PrismaClient,
+  accountId: string,
+  refs: string[],
+  opts: { until?: number } = {},
+): Promise<{ ids: string[]; byRef: Map<string, string>; missing: { publicacion: string; motivo: string }[]; left: string[] }> {
+  const texts = [...new Set(refs.map((r) => r.trim()).filter(Boolean))];
+  const code = (t: string) => t.toUpperCase().replace(/-/g, '');
+  const rows = texts.length
+    ? await db.publication.findMany({ where: { product: { accountId }, OR: [{ id: { in: texts } }, { externalId: { in: texts.map(code) } }] }, select: { id: true, externalId: true } })
+    : [];
+  const byId = new Map(rows.map((r) => [r.id, r.id]));
+  const byCode = new Map(rows.flatMap((r) => (r.externalId ? [[r.externalId, r.id] as const] : [])));
+  const out = { ids: [] as string[], byRef: new Map<string, string>(), missing: [] as { publicacion: string; motivo: string }[], left: [] as string[] };
+  for (const t of texts) {
+    let id = byId.get(t) ?? byCode.get(code(t)) ?? null;
+    if (!id) {
+      if (opts.until !== undefined && Date.now() > opts.until) {
+        out.left.push(t);
+        continue;
+      }
+      try {
+        id = await findPublication(db, accountId, t);
+      } catch (e) {
+        if (!(e instanceof McpToolError)) throw e;
+        out.missing.push({ publicacion: t, motivo: e.message });
+        continue;
+      }
+    }
+    out.byRef.set(t, id);
+    if (!out.ids.includes(id)) out.ids.push(id);
+  }
+  return out;
+}
+
 // ───────────────────────────── Formato ─────────────────────────────
 
 export const when = (d: Date | null | undefined, account: { timezone: string } | null = null) =>

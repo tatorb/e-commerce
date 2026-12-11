@@ -682,7 +682,8 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     // Se subió: lo que no fue va como aviso de esa subida, no como un rechazo aparte.
     expect(result.rejected).toEqual([]);
     expect(result.notes?.[0].message).toContain('«Largo del cable» no es un campo de la categoría en Mercado Libre.');
-    expect(result.notes?.[0].message).toContain('«Color» está en Mercado Libre y no en la app');
+    // «Color» está en el canal y no en la app, y no es del formulario: no frena la subida ni se avisa.
+    expect(result.notes?.[0].message).not.toContain('Color');
     // En el Registro, una sola línea: se subió, con el aviso.
     const log = await db.channelSyncChange.findMany({ where: { publicationId: p.id, field: 'attributes', kind: { in: ['SENT', 'REJECTED'] } } });
     expect(log.map((l) => l.kind)).toEqual(['SENT']);
@@ -696,6 +697,32 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     const pruned = await db.channelSyncChange.findFirst({ where: { publicationId: p.id, message: { startsWith: 'Se sacaron de la app' } } });
     expect(pruned?.message).toContain('«Largo del cable: 1 m»');
     expect((await pub('MLA1')).channelCopy?.attributes).toContainEqual({ name: 'Tipo de embrague', value: 'Bidisco' });
+    // Y lo que el canal tiene por su cuenta, que ahora era lo único distinto, lo tomó la app: no queda nada por subir ni para elegir.
+    expect((await pub('MLA1')).attributes).toContainEqual({ name: 'Color', value: 'Gris' });
+    expect(await state('MLA1')).toEqual({ draft: [], choose: [], rejected: [] });
+  });
+
+  it('si lo único distinto es un dato que el canal pone por su cuenta, no hay nada que subir ni que elegir: la marca se limpia', async () => {
+    const p = await pub('MLA1');
+    // La app tiene todo lo del canal menos «Color», que no es del formulario, y quedó marcada para elegir.
+    const mine = (p.channelCopy!.attributes as { name: string; value: string }[]).filter((a) => a.name !== 'Color');
+    await db.publication.update({ where: { id: p.id }, data: { attributes: mine } });
+    await db.channelCopy.update({ where: { publicationId: p.id }, data: { agreed: { ...(p.channelCopy!.agreed as object), attributes: 'a2:otra.1' } } });
+    expect((await state('MLA1')).choose).toEqual(['attributes']);
+    writes.length = 0;
+    // Pedida a mano: no se rechaza, no manda nada y deja de figurar.
+    const result = await pushDrafts(db, { accountId, publicationId: p.id, fields: ['attributes'], force: ['attributes'], campaigns: false, userId: null });
+    expect(result.sent).toEqual([]);
+    expect(result.rejected).toEqual([]);
+    expect(result.notes?.[0].message).toContain('No había nada para subir: lo único distinto era «Color»');
+    expect(writes).toEqual([]);
+    expect(await state('MLA1')).toEqual({ draft: [], choose: [], rejected: [] });
+    expect((await pub('MLA1')).attributes).toContainEqual({ name: 'Color', value: 'Gris' });
+    // Lo mismo pasa solo, con la lectura.
+    await db.publication.update({ where: { id: p.id }, data: { attributes: mine } });
+    await db.channelCopy.update({ where: { publicationId: p.id }, data: { agreed: { ...(p.channelCopy!.agreed as object), attributes: 'a2:otra.2' } } });
+    await readOne(db, { accountId, publicationId: p.id });
+    expect(await state('MLA1')).toEqual({ draft: [], choose: [], rejected: [] });
   });
 
   it('para elegir es solo cuando cambió en los dos lados: si el canal sigue con lo último acordado, queda por subir', async () => {
@@ -2105,6 +2132,17 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     expect(plan.changing.map((r) => r.externalId).sort()).toEqual(['MLA1', 'MLA2']);
     expect((await pub('MLA1')).warranty).toEqual({ type: 'factory', amount: 1, unit: 'years' });
     expect((await pub('MLA3')).warranty).toBeNull();
+    // Si el canal ya tiene esa misma garantía, no hay nada que subir, pero queda elegida en la app.
+    const inChannel = (await pub('MLA3')).channelCopy!.warranty as { type: 'seller' | 'factory' | 'none'; amount: number | null; unit: 'days' | 'months' | 'years' | null };
+    const counted = await setWarranties(db, { accountId, publicationIds: [p3.id], warranty: inChannel, dryRun: true });
+    expect(counted).toMatchObject({ same: 1, marked: 1, changing: [] });
+    expect((await pub('MLA3')).warranty).toBeNull();
+    const marked = await setWarranties(db, { accountId, publicationIds: [p3.id], warranty: inChannel });
+    expect(marked).toMatchObject({ same: 1, marked: 1, changing: [] });
+    expect((await pub('MLA3')).warranty).toEqual(inChannel);
+    expect(await state('MLA3')).toEqual({ draft: [], choose: [], rejected: [] });
+    // La segunda vez ya estaba elegida.
+    expect(await setWarranties(db, { accountId, publicationIds: [p3.id], warranty: inChannel })).toMatchObject({ same: 1, marked: 0 });
     // Volver a la del canal saca la de las dos.
     expect(await clearWarranty(db, { accountId, publicationId: p1.id })).toBe(2);
     expect((await pub('MLA2')).warranty).toBeNull();

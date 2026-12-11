@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { noteTitleNotPushed } from '@/lib/title-push-state';
 import { logActivity } from '@/lib/activity';
 import { todayIn } from '@/domain/applications';
-import { COMPETITOR_SELECT, competitorsSchema, INSTALLMENT_OPTIONS, MAX_COMPETITORS, storedCompetitor } from '@/domain/competitors';
+import { COMPETITOR_SELECT, competitorsSchema, INSTALLMENT_OPTIONS, MAX_COMPETITORS, storedCompetitor, updateCompetitors, type CompetitorChange } from '@/domain/competitors';
 import { competitorOwner, loadCompetitors, saveCompetitorsFrom, sharedText } from '@/lib/competitors';
 import {
   addToPipeline,
@@ -621,14 +621,18 @@ const saveCompetitorsTool = defineTool({
   name: 'save_competitors',
   section: 'pipeline',
   title: 'Cargar la competencia',
-  description: `Guarda las publicaciones de la competencia que más venden; conviene al menos 3 y no hay un tope práctico. Sus títulos suman palabras al mapa del paso Título, y su precio, descuento, cuotas y envío sirven para comparar precios. Reemplaza la lista entera; una lista vacía la borra, y lo que no mandes de una publicación queda vacío. Solo publicaciones y precios reales que te pasó la persona o que viste en el canal. Si mandás el precio sin la fecha, queda con la fecha de hoy. Dónde se guarda depende del tipo de producto (Ajustes, Tipos y marcas): si el tipo tiene la competencia "Por producto", la lista es del producto y la comparten todas sus publicaciones (opciones de venta y medidas), así que guardarla desde cualquiera la cambia en todas; si es "Por publicación", es solo de esta. La respuesta dice de quién quedó (competencia_de) y entre cuántas se comparte. La comparación de precios usa siempre el precio y las cuotas de cada publicación.`,
+  description: `Guarda las publicaciones de la competencia que más venden; conviene al menos 3 y no hay un tope práctico. Sus títulos suman palabras al mapa del paso Título, y su precio, descuento, cuotas y envío sirven para comparar precios. Con accion actualizar cambia solo los competidores que mandás, buscándolos por su link, sin reenviar la lista. Sin accion, reemplaza la lista entera; una lista vacía la borra, y lo que no mandes de una publicación queda vacío. Solo publicaciones y precios reales que te pasó la persona o que viste en el canal. Si mandás el precio sin la fecha, queda con la fecha de hoy. Dónde se guarda depende del tipo de producto (Ajustes, Tipos y marcas): si el tipo tiene la competencia "Por producto", la lista es del producto y la comparten todas sus publicaciones (opciones de venta y medidas), así que guardarla desde cualquiera la cambia en todas; si es "Por publicación", es solo de esta. La respuesta dice de quién quedó (competencia_de) y entre cuántas se comparte. La comparación de precios usa siempre el precio y las cuotas de cada publicación.`,
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
+    accion: z
+      .enum(['reemplazar', 'actualizar'])
+      .default('reemplazar')
+      .describe('reemplazar (de entrada) = la lista que mandás pasa a ser la lista entera. actualizar = cambia solo los competidores que mandás, buscándolos por su link, y de cada uno solo los datos que mandás; los demás competidores y los demás datos quedan como están. Con actualizar el link es obligatorio y el título no; el que no está en la lista vuelve en no_encontrados y no se suma.'),
     competencia: z
       .array(
         z.object({
-          titulo: z.string().min(1),
+          titulo: z.string().min(1).optional().describe('Obligatorio al reemplazar.'),
           link: z.string().optional(),
           vendidos: z.number().int().min(0).nullable().optional(),
           vendedor: z.string().optional().describe('El nombre del vendedor.'),
@@ -662,6 +666,43 @@ const saveCompetitorsTool = defineTool({
   destructive: true,
   async run(ctx, args) {
     const { account, id } = await target(ctx, args);
+    if (args.accion === 'actualizar') {
+      const owner = await competitorOwner(ctx.db, id);
+      if (!owner) throw new McpToolError('La publicación no existe.');
+      const withoutLink = args.competencia.filter((c) => !c.link?.trim()).length;
+      if (withoutLink > 0) throw new McpToolError('Para actualizar, cada competidor tiene que venir con su link: es por donde se lo busca.');
+      const current = (await loadCompetitors(ctx.db, owner, COMPETITOR_SELECT)).map(storedCompetitor);
+      // Solo lo que se mandó: lo que no viene queda como estaba.
+      const changes: CompetitorChange[] = args.competencia.map((c) => ({
+        url: c.link!.trim(),
+        ...(c.titulo !== undefined ? { title: c.titulo } : {}),
+        ...(c.vendidos !== undefined ? { soldQuantity: c.vendidos } : {}),
+        ...(c.vendedor !== undefined ? { sellerName: c.vendedor || null } : {}),
+        ...(c.marca !== undefined ? { brand: c.marca || null } : {}),
+        ...(c.precio_de_lista !== undefined ? { listPrice: c.precio_de_lista } : {}),
+        ...(c.descuento_pct !== undefined ? { discountPct: c.descuento_pct } : {}),
+        ...(c.cuotas_sin_interes !== undefined ? { installments: c.cuotas_sin_interes } : {}),
+        ...(c.envio_gratis !== undefined ? { freeShipping: c.envio_gratis } : {}),
+        ...(c.piezas_que_vende !== undefined ? { pieces: c.piezas_que_vende } : {}),
+        ...(c.relevado !== undefined ? { surveyedAt: c.relevado || null } : {}),
+        ...(c.notas !== undefined ? { notes: c.notas || null } : {}),
+      }));
+      const merged = updateCompetitors(current, changes, todayIn(account.timezone));
+      // La lista entera pasa por la misma validación que al reemplazar.
+      const checked = competitorsSchema.safeParse(merged.rows.map((r) => ({ ...r, url: r.url ?? '' })));
+      if (!checked.success) throw new McpToolError(checked.error.issues[0]?.message ?? 'Revisá los datos.');
+      if (merged.updated.length > 0) await ctx.db.$transaction((tx) => saveCompetitorsFrom(tx, id, checked.data));
+      return {
+        listo: true,
+        actualizadas: merged.updated.length,
+        en_la_lista: checked.data.length,
+        ...(merged.notFound.length > 0 ? { no_encontrados: merged.notFound, aviso: 'Esos links no están en la lista: no se sumaron. Para agregarlos, mandá la lista entera con accion reemplazar.' } : {}),
+        competencia_de: owner.scope === 'PRODUCT' ? 'producto' : 'publicacion',
+        ...(owner.scope === 'PRODUCT' ? { compartida_por: owner.publications, aviso_de_alcance: sharedText(owner) } : {}),
+        link_app: appLink(ctx, account, id),
+      };
+    }
+    if (args.competencia.some((c) => !c.titulo?.trim())) throw new McpToolError('Falta el título de una publicación.');
     const parsed = competitorsSchema.safeParse(
       args.competencia.map((c) => ({
         title: c.titulo,

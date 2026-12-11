@@ -57,6 +57,8 @@ export type WarrantyPlan = {
   changing: WarrantyRow[];
   // Las que ya tienen esa garantía.
   same: number;
+  // De las que ya la tienen, las que seguían a la del canal y quedan elegidas en la app.
+  marked: number;
   // Las que todavía no están en el canal: la usan al crearse.
   unpublished: number;
   // Las pedidas que no son de la cuenta.
@@ -78,9 +80,11 @@ export async function setWarranties(
     const own = await db.publication.findMany({ where: { id: { in: args.publicationIds }, product: { accountId: args.accountId } }, select: { id: true } });
     const found = new Set(own.map((p) => p.id));
     notFound.push(...args.publicationIds.filter((id) => !found.has(id)));
-    const all = new Set<string>();
-    for (const id of found) for (const member of await familyMemberIds(db, id)) all.add(member);
-    ids = [...all];
+    // Las demás medidas de sus familias, en una sola consulta.
+    const families = await db.publication.findMany({ where: { id: { in: [...found] }, familyId: { not: null } }, select: { familyId: true } });
+    const familyIds = [...new Set(families.map((f) => f.familyId!))];
+    const members = familyIds.length ? await db.publication.findMany({ where: { familyId: { in: familyIds } }, select: { id: true } }) : [];
+    ids = [...new Set([...found, ...members.map((m) => m.id)])];
   } else {
     ids = (await db.publication.findMany({ where: { product: { accountId: args.accountId } }, select: { id: true } })).map((p) => p.id);
   }
@@ -89,7 +93,9 @@ export async function setWarranties(
     select: { id: true, externalId: true, title: true, warranty: true, channelCopy: { select: { warranty: true } } },
     orderBy: [{ externalId: 'asc' }, { id: 'asc' }],
   });
-  const plan: WarrantyPlan = { warranty: warrantyLabel(args.warranty), total: rows.length, changing: [], same: 0, unpublished: 0, notFound };
+  const plan: WarrantyPlan = { warranty: warrantyLabel(args.warranty), total: rows.length, changing: [], same: 0, marked: 0, unpublished: 0, notFound };
+  // Las que siguen a la del canal y el canal ya tiene esa: no hay nada que subir, pero quedan elegidas en la app.
+  const toMark: string[] = [];
   for (const p of rows) {
     const own = parseWarranty(p.warranty);
     const current = own ?? parseWarranty(p.channelCopy?.warranty);
@@ -97,11 +103,18 @@ export async function setWarranties(
     // Si la app ya la tiene puesta, o sigue al canal y el canal ya la tiene, no cambia.
     if (sameWarranty(current, args.warranty) && (own !== null || p.channelCopy?.warranty)) {
       plan.same++;
+      if (own === null) toMark.push(p.id);
       continue;
     }
     plan.changing.push({ id: p.id, externalId: p.externalId, title: p.title, current: current ? warrantyLabel(current) : 'Sin leer del canal' });
   }
-  if (args.dryRun || plan.changing.length === 0) return plan;
+  plan.marked = toMark.length;
+  if (args.dryRun) return plan;
+  // Elegida a propósito, aunque sea la misma que ya tiene el canal: deja de "seguir a la del canal".
+  for (let i = 0; i < toMark.length; i += 500) {
+    await db.publication.updateMany({ where: { id: { in: toMark.slice(i, i + 500) } }, data: { warranty: args.warranty } });
+  }
+  if (plan.changing.length === 0) return plan;
   // De a tandas, para no armar un pedido enorme.
   for (let i = 0; i < plan.changing.length; i += 500) {
     await db.publication.updateMany({ where: { id: { in: plan.changing.slice(i, i + 500).map((r) => r.id) } }, data: { warranty: args.warranty } });

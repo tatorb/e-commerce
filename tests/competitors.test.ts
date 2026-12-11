@@ -1,6 +1,49 @@
 import { describe, expect, it } from 'vitest';
-import { competitorsSchema, daysSince, offerOf, offerPrices, storedCompetitor } from '@/domain/competitors';
+import { competitorsSchema, daysSince, offerOf, offerPrices, storedCompetitor, updateCompetitors, type CompetitorsOutput } from '@/domain/competitors';
 import { parsePercent } from '@/domain/money';
+
+describe('actualizar solo algunos competidores', () => {
+  const row = (title: string, url: string | null, listPrice: number | null): CompetitorsOutput[number] => ({
+    title,
+    url,
+    soldQuantity: 5,
+    sellerName: 'Vendedor',
+    brand: 'Marca',
+    listPrice,
+    discountPct: 0,
+    installments: 0,
+    freeShipping: false,
+    pieces: null,
+    surveyedAt: '2026-11-19',
+    notes: 'Nota vieja',
+  });
+  const list = [row('Uno', 'https://articulo.ejemplo.com/MLA-1-uno', 1000), row('Dos', 'https://www.ejemplo.com/dos/up/MLAU2', 2000), row('Sin link', null, 3000)];
+
+  it('cambia solo los que se mandan, buscados por su link, y de cada uno solo lo que se manda', () => {
+    const r = updateCompetitors(list, [{ url: 'https://www.ejemplo.com/dos/up/MLAU2?tracking=1#x', listPrice: 2500, pieces: 4 }], '2026-12-11');
+    expect(r.updated).toEqual(['https://www.ejemplo.com/dos/up/MLAU2']);
+    expect(r.notFound).toEqual([]);
+    // El que cambió: el precio y las piezas nuevos, lo demás como estaba, y relevado hoy porque cambió el precio.
+    expect(r.rows[1]).toEqual({ ...list[1], listPrice: 2500, pieces: 4, surveyedAt: '2026-12-11' });
+    // Los demás, iguales y en su lugar.
+    expect(r.rows[0]).toEqual(list[0]);
+    expect(r.rows[2]).toEqual(list[2]);
+    // La lista original no se toca.
+    expect(list[1].listPrice).toBe(2000);
+  });
+
+  it('una nota sola no mueve la fecha; la fecha mandada se respeta; el que no está no se suma', () => {
+    const r = updateCompetitors(list, [
+      { url: 'articulo.ejemplo.com/MLA-1-uno/', notes: 'Nota nueva' },
+      { url: 'https://www.ejemplo.com/dos/up/MLAU2', discountPct: 10, surveyedAt: '2026-12-01' },
+      { url: 'https://otro.ejemplo.com/no-esta', listPrice: 1 },
+    ], '2026-12-11');
+    expect(r.rows[0]).toEqual({ ...list[0], notes: 'Nota nueva' });
+    expect(r.rows[1]).toMatchObject({ discountPct: 10, surveyedAt: '2026-12-01' });
+    expect(r.notFound).toEqual(['https://otro.ejemplo.com/no-esta']);
+    expect(r.rows).toHaveLength(3);
+  });
+});
 
 describe('precios de la competencia', () => {
   it('precio final, cuota y precio efectivo', () => {

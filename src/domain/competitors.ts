@@ -253,6 +253,39 @@ export function mergeCompetitors(lists: CompetitorsOutput[]): { rows: Competitor
   return { rows: [...byKey.values()].sort((a, b) => a.at - b.at).map((x) => x.row), repeated };
 }
 
+/** Lo que cambia de un competidor que ya está en la lista: se lo busca por su link, y lo que no viene queda como estaba. */
+export type CompetitorChange = { url: string } & Partial<Omit<CompetitorsOutput[number], 'url'>>;
+
+/**
+ * Cambia en la lista solo los competidores que se mandan, buscándolos por su
+ * link (sin lo que va después de "?" o "#"). Los demás quedan como estaban y
+ * en su lugar. Si cambia el precio, el descuento, las cuotas, el envío o las
+ * piezas y no se dice de qué día es, el relevamiento es de hoy. Los que no
+ * están en la lista vuelven en notFound, sin sumarse.
+ */
+export function updateCompetitors(current: CompetitorsOutput, changes: CompetitorChange[], today?: string): { rows: CompetitorsOutput; updated: string[]; notFound: string[] } {
+  const rows = current.map((r) => ({ ...r }));
+  const updated: string[] = [];
+  const notFound: string[] = [];
+  for (const change of changes) {
+    const key = competitorKey({ url: change.url, title: '', sellerName: null });
+    const row = rows.find((r) => r.url && competitorKey(r) === key);
+    if (!row) {
+      notFound.push(change.url);
+      continue;
+    }
+    const before = { ...row };
+    for (const [field, value] of Object.entries(change)) {
+      if (field === 'url' || value === undefined) continue;
+      (row as Record<string, unknown>)[field] = value;
+    }
+    const priced = (['listPrice', 'discountPct', 'installments', 'freeShipping', 'pieces'] as const).some((f) => row[f] !== before[f]);
+    if (priced && change.surveyedAt === undefined && today) row.surveyedAt = today;
+    updated.push(row.url!);
+  }
+  return { rows, updated, notFound };
+}
+
 // ───────────────────────────── Precios ─────────────────────────────
 
 /** Lo que ofrece una publicación de la competencia. El descuento va en %, por ejemplo 15. */

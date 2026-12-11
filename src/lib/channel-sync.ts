@@ -305,6 +305,23 @@ async function applyListing(
     const gone = new Set(orphans.map((a) => normalizeText(a.name)));
     app.attributes = app.attributes.filter((a) => !gone.has(normalizeText(a.name)));
   }
+  // Al revés: lo que el canal tiene, la app no, y no es un campo del formulario de la categoría, lo pone el canal por
+  // su cuenta (por ejemplo "Tiene compatibilidades"). No se puede cambiar desde la app, así que no es una diferencia
+  // ni algo para elegir. Cuando es lo único distinto, la app lo toma y la publicación deja de figurar con cambios.
+  // Salvo lo que se borró a propósito, que se sigue avisando. Si la app sigue con lo último acordado, lo trae la
+  // lectura como cualquier cambio del canal.
+  const removedOnPurpose = new Set(parseRemovedAttributes(p.removedAttributes).map((r) => normalizeText(r.name)));
+  const gap = attributeDiff(app.attributes, channel.attributes);
+  const onlyTheirs =
+    form.length > 0 &&
+    app.attributes.length > 0 &&
+    gap.changed.length === 0 &&
+    gap.added.length === 0 &&
+    gap.removed.length > 0 &&
+    gap.removed.every((a) => !findField(form, a.name) && !removedOnPurpose.has(normalizeText(a.name)));
+  const agreedBefore = p.channelCopy ? storedPrints(p.channelCopy).agreed.attributes : undefined;
+  const adopted = onlyTheirs && !(agreedBefore !== undefined && agreedBefore === fingerprint('attributes', app.attributes)) ? gap.removed : [];
+  if (adopted.length > 0) app.attributes = [...app.attributes, ...adopted.map((a) => ({ name: a.name, value: a.value }))];
   // El título de la app y el del canal que solo se diferencian en la medida que vende la publicación no son una
   // diferencia: el canal muestra el nombre de la familia, sin la medida. No se toca ningún lado: para comparar vale
   // el de la app, y el del canal queda guardado aparte para avisarlo.
@@ -413,6 +430,7 @@ async function applyListing(
   const removedBefore = parseRemovedAttributes(p.removedAttributes);
   const returns = countReturns(removedBefore, parseNameValueList(p.channelCopy?.attributes), channel.attributes, ctx.now);
   const removed = returns.list;
+  if (adopted.length > 0) update = { ...update, attributes: app.attributes };
   if (orphans.length > 0) {
     update = { ...update, attributes: app.attributes };
     await tx.channelSyncChange.create({

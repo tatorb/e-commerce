@@ -215,12 +215,12 @@ function planAttributes(
   channel: FaceValues,
   copy: { categoryId: string | null; attributeIds: unknown },
   adapter: ChannelAdapter,
-): { updates: ChannelAttributeUpdate[]; sent: NameValue[]; removed: NameValue[]; problems: string[] } {
+): { updates: ChannelAttributeUpdate[]; sent: NameValue[]; removed: NameValue[]; problems: string[]; channelOnly: NameValue[] } {
   const diff = attributeDiff(app.attributes, channel.attributes);
   const category = copy.categoryId ? (adapter.catalog?.category(copy.categoryId) ?? null) : null;
   const own = category?.fields.filter((f) => !f.fromProduct) ?? [];
   const ids = parseAttributeIds(copy.attributeIds);
-  const plan = { updates: [] as ChannelAttributeUpdate[], sent: [] as NameValue[], removed: [] as NameValue[], problems: [] as string[] };
+  const plan = { updates: [] as ChannelAttributeUpdate[], sent: [] as NameValue[], removed: [] as NameValue[], problems: [] as string[], channelOnly: [] as NameValue[] };
   const unknown: string[] = [];
   for (const a of [...diff.changed.map((c) => ({ name: c.name, value: c.to })), ...diff.added]) {
     const field = findField(own, a.name);
@@ -254,11 +254,9 @@ function planAttributes(
       plan.removed.push(a);
     } else keep.push(a);
   }
-  if (keep.length > 0) {
-    plan.problems.push(
-      `${names(keep.map((a) => `«${a.name}»`))} ${keep.length > 1 ? 'están' : 'está'} en ${adapter.name} y no en la app, y no ${keep.length > 1 ? 'son campos' : 'es un campo'} del formulario de la categoría: para borrarlo hay que hacerlo allá.`,
-    );
-  }
+  // Lo que el canal tiene y no es un campo del formulario de la categoría no se puede cambiar desde la app: no frena
+  // la subida ni cuenta como diferencia. La lectura lo toma del canal.
+  plan.channelOnly = keep;
   return plan;
 }
 
@@ -456,11 +454,21 @@ export async function pushDrafts(
       let problems: string[] = [];
       let extra: Prisma.ChannelCopyUpdateInput = {};
       if (field === 'attributes') {
-        const plan = !ownAttributes ? { updates: [], sent: [], removed: [], problems: [] } : planAttributes(app, channel, copy, adapter);
+        const plan = !ownAttributes ? { updates: [], sent: [], removed: [], problems: [], channelOnly: [] } : planAttributes(app, channel, copy, adapter);
         problems = plan.problems;
         // Lo que la ficha tiene vacío se borra en el canal.
         const updates = [...plan.updates, ...ficha.map((f) => (f.to === null ? { id: f.id, value: '', multiple: false, remove: true } : { id: f.id, value: f.to, multiple: false }))];
         if (updates.length === 0) {
+          // Lo único distinto es algo que el canal tiene y no es del formulario: no hay nada que subir ni que elegir.
+          // Se vuelve a leer, que lo toma del canal y deja de marcarla.
+          if (problems.length === 0 && plan.channelOnly.length > 0) {
+            await readOne(db, { accountId: args.accountId, publicationId: p.id }).catch(() => null);
+            (result.notes ??= []).push({
+              field,
+              message: `No había nada para subir: lo único distinto era ${names(plan.channelOnly.map((a) => `«${a.name}»`))}, que ${adapter.name} tiene por su cuenta y no es un campo del formulario de la categoría. La app lo tomó y dejó de marcarla.`,
+            });
+            continue;
+          }
           await reject(field, problems.join(' ') || 'No hay datos de catálogo para subir.');
           continue;
         }
