@@ -1,5 +1,6 @@
 'use client';
 
+import { scopePreviewText } from '@/domain/competitors';
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
@@ -17,14 +18,7 @@ type Scope = 'PUBLICATION' | 'PRODUCT';
 
 const LABEL: Record<Scope, string> = { PUBLICATION: 'Por publicación', PRODUCT: 'Por producto' };
 
-function previewText(p: ScopeChangePreview): string {
-  if (p.competitors === 0) return `${plural(p.products, 'producto tiene', 'productos tienen')} este tipo, y ninguno tiene competencia cargada: no se mueve nada.`;
-  if (p.to === 'PRODUCT') {
-    const kept = p.competitors - p.repeated;
-    return `Se junta la competencia de ${plural(p.productsWithCompetitors, 'producto', 'productos')}: ${plural(p.competitors, 'competidor cargado', 'competidores cargados')} en sus publicaciones quedan en ${plural(kept, 'competidor', 'competidores')} del producto${p.repeated > 0 ? `, porque ${plural(p.repeated, 'está repetido', 'están repetidos')} (mismo link: queda el de fecha de relevamiento más nueva)` : ''}. Desde cualquier publicación se va a ver y guardar esa misma lista.`;
-  }
-  return `La competencia de ${plural(p.productsWithCompetitors, 'producto', 'productos')} (${plural(p.competitors, 'competidor', 'competidores')}) se copia a cada una de sus ${plural(p.publications, 'publicación', 'publicaciones')}. Después, cada publicación tiene su propia lista.`;
-}
+const previewText = (p: ScopeChangePreview) => scopePreviewText(p);
 
 export function CompetitorScopeEditor({
   accountSlug,

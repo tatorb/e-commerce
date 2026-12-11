@@ -169,4 +169,54 @@ describe.skipIf(!url)('competencia por producto o por publicación', () => {
     await changeScope(db, accountId, TYPE, 'PUBLICATION');
     expect((await call('get_publication', { publicacion: 'MLA9180000001' })).data).toMatchObject({ competencia_de: 'publicacion' });
   });
+
+  it('desde Claude: ver de quién es la competencia de cada tipo y cambiarla, mostrando antes qué pasaría', async () => {
+    const admin: McpContext = { db, userId: 'ana', access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const r = (await handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, admin)) as {
+        result: { content: { text: string }[]; isError?: boolean };
+      };
+      return { isError: r.result.isError === true, text: r.result.content[0].text, data: r.result.isError ? null : JSON.parse(r.result.content[0].text) };
+    };
+    const before = await call('get_competitor_scopes', {});
+    expect(before.data).toMatchObject({ por_producto: 0, por_publicacion: 2 });
+    expect(before.data.tipos).toEqual([
+      { tipo_de_producto: 'Kit de embrague', competencia: 'Por publicación', productos: 0 },
+      { tipo_de_producto: TYPE, competencia: 'Por publicación', productos: 1 },
+    ]);
+
+    // Solo mostrar: lo mismo que el aviso de la pantalla, sin cambiar nada. El tipo se reconoce sin mayúsculas.
+    const shown = await call('set_competitor_scope', { tipo_de_producto: 'subconjunto (pistones + aros)', competencia: 'por_producto', solo_mostrar: true });
+    expect(shown.data).toMatchObject({
+      modo: 'solo mostrar: no se cambió nada',
+      tipo_de_producto: TYPE,
+      competencia_hoy: 'Por publicación',
+      pasaria_a: 'Por producto',
+      productos_del_tipo: 1,
+      productos_con_competencia: 1,
+      competidores_cargados: 5,
+      se_juntan_por_repetidos: 1,
+      competidores_que_quedan: 4,
+    });
+    expect(shown.data.aviso).toBe(
+      'Se junta la competencia de 1 producto: 5 competidores cargados en sus publicaciones quedan en 4 competidores del producto, porque 1 está repetido (mismo link: queda el de fecha de relevamiento más nueva). Desde cualquier publicación se va a ver y guardar esa misma lista.',
+    );
+    expect(await titlesOf(pubs[2])).toEqual([]);
+    expect((await call('get_competitor_scopes', {})).data.por_producto).toBe(0);
+
+    // Al aplicar, confirma el estado nuevo.
+    const done = await call('set_competitor_scope', { tipo_de_producto: TYPE, competencia: 'por_producto' });
+    expect(done.data).toMatchObject({ listo: true, competencia_antes: 'Por publicación', competencia: 'Por producto', competidores_que_quedan: 4 });
+    expect(await titlesOf(pubs[2])).toEqual(['A más nueva', 'B', 'C', 'D']);
+    expect((await call('get_competitor_scopes', {})).data.tipos[1]).toEqual({ tipo_de_producto: TYPE, competencia: 'Por producto', productos: 1 });
+    // Otra vez lo mismo: no hay nada que cambiar.
+    expect((await call('set_competitor_scope', { tipo_de_producto: TYPE, competencia: 'por_producto' })).data).toMatchObject({ sin_cambios: true, competencia: 'Por producto' });
+    // De vuelta: la lista del producto se copia a cada publicación.
+    const back = await call('set_competitor_scope', { tipo_de_producto: TYPE, competencia: 'por_publicacion', solo_mostrar: true });
+    expect(back.data).toMatchObject({ pasaria_a: 'Por publicación', competidores_cargados: 4, publicaciones_que_reciben_la_lista: 3 });
+    // Un tipo que no está en la lista.
+    const wrong = await call('set_competitor_scope', { tipo_de_producto: 'Bielas', competencia: 'por_producto' });
+    expect(wrong.isError).toBe(true);
+    expect(wrong.text).toContain('no está en la lista de tipos de la cuenta');
+  });
 });

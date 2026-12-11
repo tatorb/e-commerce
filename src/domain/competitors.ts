@@ -186,6 +186,22 @@ export function sharedText(owner: { scope: 'PUBLICATION' | 'PRODUCT'; publicatio
   return owner.publications === 1 ? 'Es la competencia del producto: la comparten todas sus publicaciones.' : `Compartida por las ${owner.publications} publicaciones de este producto.`;
 }
 
+const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * Lo que pasa si un tipo de producto cambia de quién es su competencia, en
+ * una frase: es el aviso que se muestra antes de confirmar, en la pantalla y
+ * desde Claude.
+ */
+export function scopePreviewText(p: { to: 'PUBLICATION' | 'PRODUCT'; products: number; productsWithCompetitors: number; competitors: number; repeated: number; publications: number }): string {
+  if (p.competitors === 0) return `${count(p.products, 'producto tiene', 'productos tienen')} este tipo, y ninguno tiene competencia cargada: no se mueve nada.`;
+  if (p.to === 'PRODUCT') {
+    const kept = p.competitors - p.repeated;
+    return `Se junta la competencia de ${count(p.productsWithCompetitors, 'producto', 'productos')}: ${count(p.competitors, 'competidor cargado', 'competidores cargados')} en sus publicaciones quedan en ${count(kept, 'competidor', 'competidores')} del producto${p.repeated > 0 ? `, porque ${count(p.repeated, 'está repetido', 'están repetidos')} (mismo link: queda el de fecha de relevamiento más nueva)` : ''}. Desde cualquier publicación se va a ver y guardar esa misma lista.`;
+  }
+  return `La competencia de ${count(p.productsWithCompetitors, 'producto', 'productos')} (${count(p.competitors, 'competidor', 'competidores')}) se copia a cada una de sus ${count(p.publications, 'publicación', 'publicaciones')}. Después, cada publicación tiene su propia lista.`;
+}
+
 /** De quién es una lista: de una publicación o, cuando su tipo la comparte, del producto. */
 export type CompetitorOwnerKey = { publicationId: string } | { productId: string };
 
