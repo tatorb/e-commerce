@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@/generated/prisma/client';
 import { checklistRow, type ChecklistRow } from '@/domain/brand-checklist';
 import { normalizeTitle } from '@/domain/pipeline';
+import { titleBarMeasure } from '@/domain/title-measure';
 import { optionKey } from '@/domain/product-options';
 import { attributeDiff } from '@/domain/channel-sync';
 import { parseNameValueList } from '@/domain/name-value';
@@ -33,13 +34,18 @@ export type ChecklistLine = {
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 const flat = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
 const DEFAULT_MIN_PHOTOS = 6;
+/** Como figuran los productos que no tienen marca en la ficha. */
+export const NO_BRAND = 'Sin marca';
 
 /** El checklist de las medidas publicadas de esa marca o de ese tipo de producto. Las finalizadas y eliminadas no cuentan. */
 export async function brandChecklist(db: Db, args: { accountId: string; brand?: string; productType?: string }): Promise<ChecklistLine[]> {
   const candidates = await db.product.findMany({ where: { accountId: args.accountId }, select: { id: true, brand: true, productType: true } });
   const brand = args.brand ? optionKey(args.brand) : null;
   const type = args.productType ? optionKey(args.productType) : null;
-  const productIds = candidates.filter((p) => (!brand || (p.brand !== null && optionKey(p.brand) === brand)) && (!type || (p.productType !== null && optionKey(p.productType) === type))).map((p) => p.id);
+  // "Sin marca" trae los que no tienen marca en la ficha.
+  const noBrand = brand === optionKey(NO_BRAND);
+  const brandOk = (b: string | null) => !brand || (noBrand ? !b?.trim() || optionKey(b) === brand : b !== null && optionKey(b) === brand);
+  const productIds = candidates.filter((p) => brandOk(p.brand) && (!type || (p.productType !== null && optionKey(p.productType) === type))).map((p) => p.id);
   if (productIds.length === 0) return [];
   const pubs = await db.publication.findMany({
     where: { productId: { in: productIds }, externalId: { not: null }, channelStatus: { notIn: ['CLOSED', 'DELETED', 'UNPUBLISHED'] } },
@@ -58,6 +64,7 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
       pipelineStatus: true,
       variantKey: true,
       mainOptionId: true,
+      familyId: true,
       productId: true,
       store: { select: { channelId: true } },
       product: {
@@ -73,8 +80,9 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
       channelCopy: { select: { title: true, description: true, attributes: true, installments: true, status: true, statusBlocked: true, warranty: true, photoIds: true, hasVideo: true, variations: true, details: true, missingSince: true } },
       compatibility: { select: { vehicles: true } },
       pipelineMovements: { orderBy: { enteredAt: 'asc' }, select: { step: true, enteredAt: true, exitKind: true } },
-      titleApprovals: { orderBy: { createdAt: 'desc' }, take: 1, select: { outcome: true, title: true } },
-      syncChanges: { where: { kind: 'SENT', field: { in: ['description', 'photos'] } }, select: { field: true, createdAt: true } },
+      titleApprovals: { orderBy: { createdAt: 'desc' }, take: 1, select: { outcome: true, title: true, createdAt: true } },
+      // Lo que se subió de la descripción y de las fotos, y si la publicación la creó la app: al crearla manda las dos.
+      syncChanges: { where: { OR: [{ kind: 'SENT', field: { in: ['description', 'photos'] } }, { kind: 'CREATED', field: 'publication' }] }, select: { field: true, kind: true, createdAt: true } },
       _count: { select: { priceDecisions: true } },
       textImages: { where: { channelPhotoId: { not: null } }, select: { textImageId: true } },
       clips: { where: { uploadedAt: { not: null } }, select: { videoId: true } },
@@ -105,13 +113,16 @@ export async function brandChecklist(db: Db, args: { accountId: string; brand?: 
     const main = heads.find((p) => statusOf(p) === 'ACTIVE') ?? heads[0] ?? g.pubs[0];
     const copy = main.channelCopy;
     const entered = main.pipelineMovements[0]?.enteredAt ?? null;
-    const sentAfter = (field: string) => entered !== null && main.syncChanges.some((c) => c.field === field && c.createdAt >= entered);
-    const approval = main.titleApprovals[0] ?? null;
-    const sameTitle = (a: string | null | undefined, b: string | null | undefined) => {
-      const [x, y] = [normalizeTitle(a), normalizeTitle(b)];
-      // El título del canal puede no llevar la medida, o llevarla: sigue siendo el mismo.
-      return x !== '' && y !== '' && (x === y || x.startsWith(`${y} `) || y.startsWith(`${x} `));
-    };
+    // Creada en el canal desde la app: la descripción y la galería se mandaron al crearla.
+    const created = main.syncChanges.some((c) => c.kind === 'CREATED');
+    const sentAfter = (field: string) => created || (entered !== null && main.syncChanges.some((c) => c.kind === 'SENT' && c.field === field && c.createdAt >= entered));
+    // El título se aprueba una vez para toda la familia: vale el último aprobado en cualquiera de sus medidas.
+    const relatives = main.familyId ? pubs.filter((p) => p.familyId === main.familyId) : g.pubs;
+    const approval = relatives.flatMap((p) => p.titleApprovals).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0] ?? null;
+    // Sin la medida, que el canal agrega o no según la publicación.
+    const labels = measuresOf(main.product.variants).flatMap((m) => (m.measure ? [m.measure] : []));
+    const bare = (t: string | null | undefined) => normalizeTitle(labels.reduce((acc, label) => titleBarMeasure(acc, label), t ?? ''));
+    const sameTitle = (a: string | null | undefined, b: string | null | undefined) => bare(a) !== '' && bare(a) === bare(b);
     const research = main.product.research;
     const lines = main.product._count.compatibilities;
     const channelWarranty = parseWarranty(copy?.warranty);

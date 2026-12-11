@@ -163,5 +163,28 @@ describe.skipIf(!url)('el checklist en la base', () => {
     expect(lines[0].appWarranty).toBeNull();
     // Por tipo de producto que no existe: nada.
     expect(await brandChecklist(db, { accountId, productType: 'Bielas' })).toEqual([]);
+
+    // El título se aprueba una vez para la familia: con las dos medidas en la misma familia, la 0,50 toma el de la STD,
+    // aunque el título del canal de cada una lleve su medida.
+    await db.listingFamily.create({ data: { storeId, productId: p.id, leadId: std, members: { connect: [{ id: std }, { id: half }] } } });
+    const half1 = (await brandChecklist(db, { accountId, brand: 'Marca Uno' }))[0];
+    expect(half1.row).toMatchObject({ titulo: 'ok', descripcion: 'falta', multimedia: 'falta' });
+    // Creada en el canal desde la app: la descripción y la galería se mandaron al crearla.
+    await db.channelSyncChange.create({ data: { publicationId: half, field: 'publication', kind: 'CREATED' } });
+    expect((await brandChecklist(db, { accountId, brand: 'Marca Uno' }))[0].row).toMatchObject({ titulo: 'ok', descripcion: 'ok', multimedia: 'ok' });
+    // Si la descripción de la app ya no es la del canal, vuelve a faltar aunque la haya creado la app.
+    await db.publication.update({ where: { id: half }, data: { description: 'Otra descripción.' } });
+    expect((await brandChecklist(db, { accountId, brand: 'Marca Uno' }))[0].row.descripcion).toBe('falta');
+
+    // Sin marca ni tipo: toda la cuenta. Y "Sin marca" trae los que no tienen marca en la ficha.
+    const none = await db.product.create({ data: { accountId, name: 'Sin marca en la ficha' } });
+    const loose = await db.publication.create({ data: { productId: none.id, storeId, externalId: 'MLA90', title: 'Suelto', channelStatus: 'ACTIVE' } });
+    await db.channelCopy.create({ data: { publicationId: loose.id, readAt: new Date(), status: 'ACTIVE' } });
+    expect((await brandChecklist(db, { accountId })).map((l) => [l.product, l.brand])).toEqual([
+      ['Aros AR-1', 'Marca Uno'],
+      ['Aros AR-1', 'Marca Uno'],
+      ['Sin marca en la ficha', null],
+    ]);
+    expect((await brandChecklist(db, { accountId, brand: 'sin marca' })).map((l) => l.product)).toEqual(['Sin marca en la ficha']);
   });
 });
