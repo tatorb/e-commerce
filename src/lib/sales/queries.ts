@@ -81,11 +81,11 @@ export async function lineFacts(db: Db, accountId: string, lines: SaleLineRow[])
     const sku = sold ?? (slot?.sku?.trim() || null);
     // Si la publicación vendía de a varias, cada unidad vendida cuesta esas.
     const times = (c: number) => Math.round(c * (line.units && line.units > 1 ? line.units : 1) * 100) / 100;
-    const base = unit(line.productId, key);
-    const own = base === null ? null : times(base);
-    if (own !== null) return { key, measure, unitCost: own, sku };
-    // Un combo sin costo propio: lo que cuestan sus piezas.
-    if (!line.parts?.length) return { key, measure, unitCost: null, sku };
+    // Un combo: lo que cuestan sus piezas, nunca un costo propio.
+    if (!line.parts?.length) {
+      const base = unit(line.productId, key);
+      return { key, measure, unitCost: base === null ? null : times(base), sku };
+    }
     let sum = 0;
     for (const part of line.parts) {
       const c = unit(part.productId, part.key);

@@ -1,3 +1,4 @@
+import { syncComboFicha } from './combo-inherit';
 import { DuplicateProductError, findSameProduct } from './product-duplicates';
 import { settleProductCompetitors } from '@/lib/competitors';
 import { z } from 'zod';
@@ -208,5 +209,7 @@ export async function writeProduct(tx: Tx, args: SaveArgs): Promise<SavedProduct
       data: data.assets.map((a, position) => ({ ...a, productId: id, position })),
     });
   }
+  // Un combo de una sola pieza lleva la ficha de su pieza: se la vuelve a tomar, o se la pasa a los suyos.
+  await syncComboFicha(tx, id);
   return { id };
 }

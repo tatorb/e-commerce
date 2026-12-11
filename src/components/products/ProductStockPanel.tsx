@@ -28,7 +28,7 @@ export function ProductStockPanel({
   accountSlug: string;
   view: ProductStockView;
   // El costo de cada medida, y si alguna todavía usa el general de antes.
-  costs: { lines: ProductCostLine[]; fromGeneral: boolean };
+  costs: { lines: ProductCostLine[]; fromGeneral: boolean; combo?: boolean; missing?: string[] };
   timeZone: string;
   canEdit: boolean;
 }) {
@@ -48,7 +48,13 @@ export function ProductStockPanel({
               {costs.lines.length > 1 ? 'Arranca con el costo que estaba cargado para todo el producto. Cambiá las medidas que cuesten distinto.' : 'Es el costo que estaba cargado en el paso Precio.'}
             </p>
           ) : null}
-          {canEdit ? (
+          {costs.combo ? (
+            <p className="text-sm text-muted-foreground">
+              Es un combo: su costo no se carga, es la suma del costo de cada pieza por su cantidad, con los costos de hoy.
+              {costs.missing?.length ? ` Falta el costo de ${costs.missing.join(', ')}.` : ''}
+            </p>
+          ) : null}
+          {canEdit && !costs.combo ? (
             <CostForm accountSlug={accountSlug} productId={view.id} lines={costs.lines} />
           ) : (
             <ul className="space-y-1 text-sm">

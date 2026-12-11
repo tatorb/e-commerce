@@ -1,3 +1,4 @@
+import { syncComboFicha } from './combo-inherit';
 import { z } from 'zod';
 import type { Prisma } from '@/generated/prisma/client';
 import type { ProductKind } from '@/generated/prisma/enums';
@@ -111,6 +112,8 @@ export async function setComboItems(tx: Tx, args: { accountId: string; comboId: 
       data: items.map((i, position) => ({ comboId: combo.id, productId: i.productId, quantity: i.quantity, position })),
     });
   }
+  // Con una sola pieza, el combo toma de ella las compatibilidades, la ficha técnica y la investigación.
+  await syncComboFicha(tx, combo.id);
 }
 
 /** Avisa si el producto no se puede borrar porque está dentro de algún combo. */

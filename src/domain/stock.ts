@@ -110,6 +110,8 @@ export type StockProduct = {
   name: string;
   slots: StockSlot[];
   stock: Record<string, number> | null;
+  // El stock de cada depósito, por sucursal y medida, si la cuenta los lleva. Sin el dato, se usa el total.
+  branches?: Record<string, Record<string, number>>;
   // "Mostrar más de 5" y cómo está la alarma de cada medida (src/domain/stock-cushion.ts).
   showMore?: boolean;
   alarms?: Record<string, CushionState>;
@@ -182,7 +184,21 @@ export function available(source: StockSource, v: VariantLike | null): number | 
     // Una medida nueva en la ficha, sin stock cargado todavía: no hay.
     best = Math.min(best, Math.floor(Math.max(stock[part.key] ?? 0, 0) / part.quantity));
   }
-  return Number.isFinite(best) ? Math.min(best, MAX_QUANTITY) : null;
+  if (!Number.isFinite(best)) return null;
+  // Lo que se vende junto sale de un solo depósito: las piezas de un combo, o las unidades de un juego, no viajan
+  // desde dos lados. Con depósitos, cuenta lo que se arma entero en cada uno; nunca más que con el total, que ya
+  // descuenta lo vendido que todavía no tiene depósito.
+  const together = source.kind === 'COMBO' || parts.some((p) => p.quantity > 1);
+  const depots = parts.map((part) => products.find((p) => p.id === part.productId)?.branches);
+  if (together && depots.every((d) => d !== undefined && Object.keys(d).length > 0)) {
+    const ids = new Set(depots.flatMap((d) => Object.keys(d!)));
+    let whole = 0;
+    for (const id of ids) {
+      whole += Math.min(...parts.map((part, i) => Math.floor(Math.max(depots[i]![id]?.[part.key] ?? 0, 0) / part.quantity)));
+    }
+    best = Math.min(best, whole);
+  }
+  return Math.min(best, MAX_QUANTITY);
 }
 
 /**
@@ -202,7 +218,9 @@ export function shownAvailable(source: StockSource, v: VariantLike | null): numb
   if (!product.showMore || !product.stock) return n;
   const key = unitParts(source, v)![0].key;
   // Sobre lo que queda para vender: con 3 bocas de un juego de 4 no hay ninguno.
-  return Math.min(cushionShown(setsOf(product.stock[key] ?? 0, source.units), true), MAX_QUANTITY);
+  // Con depósitos, los juegos que se arman enteros en cada uno.
+  const sets = setsOf(product.stock[key] ?? 0, source.units);
+  return Math.min(cushionShown(product.branches ? Math.min(sets, n) : sets, true), MAX_QUANTITY);
 }
 
 /**

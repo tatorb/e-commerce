@@ -10,6 +10,8 @@ import { PipelineError } from '@/domain/pipeline';
 import {
   addShootMeasures,
   createShootProduct,
+  searchShootPieces,
+  type ShootPiece,
   finishShotPhoto,
   finishShotVideo,
   markShotCheck,
@@ -142,6 +144,11 @@ export async function createShootProductAction(accountSlug: string, input: unkno
   return act(accountSlug, { section: 'captura', does: 'Creó un producto desde Registro de productos' }, ({ account }) =>
     guard(accountSlug, async () => ({ id: await createShootProduct(prisma, { accountId: account.id, input }) })),
   );
+}
+
+/** Busca los productos individuales para armar un combo. Solo lee. */
+export async function searchShootPiecesAction(accountSlug: string, q: string): Promise<Result<{ pieces: ShootPiece[] }>> {
+  return act(accountSlug, { section: 'captura', level: 'read' }, async ({ account }) => ({ ok: true as const, pieces: await searchShootPieces(prisma, account.id, String(q ?? '').slice(0, 200)) }));
 }
 
 /** Suma medidas a un producto desde el registro. */

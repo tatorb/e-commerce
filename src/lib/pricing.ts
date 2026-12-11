@@ -104,9 +104,11 @@ export async function priceGroups(db: Db, publicationId: string): Promise<PriceG
     },
   });
   const slots = stockSlots(pub.product.variants);
-  const { lines } = costLines(pub.product);
+  const { lines, combo, missing: missingParts } = costLines(pub.product);
   const line = new Map(lines.map((l) => [l.key, l]));
   const single = slots.length < 2;
+  // Un combo: el costo es la suma del de sus piezas, y si falta el de alguna, cuál.
+  const comboNote = combo ? `, que en un combo es la suma del costo de sus piezas por su cantidad${missingParts?.length ? `; falta el costo de ${measuresText(missingParts)}` : ''}` : '';
   const leadId = pub.family?.leadId ?? pub.id;
   const sold = (variantKey: string | null): string[] => {
     if (single) return [slots[0].key];
@@ -152,7 +154,9 @@ export async function priceGroups(db: Db, publicationId: string): Promise<PriceG
             ? `el más alto de ${measuresText(measures)}`
             : measures.length === 1
               ? `el de la medida ${measures[0]}`
-              : `el de las medidas ${measuresText(measures)}`) + (g.items[0].perSale > 1 ? `, por las ${g.items[0].perSale} unidades que lleva cada venta` : ''),
+              : `el de las medidas ${measuresText(measures)}`) +
+        comboNote +
+        (g.items[0].perSale > 1 ? `, por las ${g.items[0].perSale} unidades que lleva cada venta` : ''),
       missing: [...new Set(g.items.flatMap((u) => u.missing))],
       pricesDiffer: new Set(g.items.map((u) => u.price)).size > 1,
     };

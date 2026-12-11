@@ -1,3 +1,4 @@
+import { syncComboFicha } from './combo-inherit';
 import { settleProductCompetitors } from '@/lib/competitors';
 import type { Prisma } from '@/generated/prisma/client';
 import { OptionError, resolveProductOptions } from '@/lib/product-options';
@@ -329,6 +330,7 @@ export async function writeContentField(
   switch (field) {
     case 'specs':
       await tx.product.update({ where: { id: productId }, data: { specs: value as NameValue[] } });
+      await syncComboFicha(tx, productId);
       return;
     case 'compatibilities': {
       const list = value as Compat[];
@@ -357,6 +359,7 @@ export async function writeContentField(
           }),
         });
       }
+      await syncComboFicha(tx, productId);
       return;
     }
     case 'photos':

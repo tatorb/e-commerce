@@ -72,6 +72,11 @@ export const newProductInput = z.object({
   brand: optText(200, 'La marca es muy larga.'),
   productType: optText(200, 'El tipo de producto es muy largo.'),
   measures: z.array(measureRowInput).max(100, 'Son demasiadas medidas.').default([]),
+  // Si es un combo: los productos individuales que lo forman, cada uno con su cantidad. Sin piezas, es un individual.
+  pieces: z
+    .array(z.object({ productId: z.string().min(1).max(60), quantity: z.coerce.number().int().min(1, 'La cantidad mínima es 1.').max(99, 'La cantidad máxima es 99.') }))
+    .max(50, 'Son demasiadas piezas.')
+    .default([]),
 });
 
 export const newMeasuresInput = z.array(measureRowInput).max(100, 'Son demasiadas medidas.');

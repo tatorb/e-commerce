@@ -1,3 +1,4 @@
+import { syncComboFicha } from './combo-inherit';
 import sanitizeHtml from 'sanitize-html';
 import { z } from 'zod';
 import type { Prisma } from '@/generated/prisma/client';
@@ -81,11 +82,14 @@ type ResearchFields = {
 /** Guarda los campos que llegan; los demás quedan como estaban. */
 export async function updateResearch(tx: Tx, args: { productId: string; userId: string | null; data: ResearchFields }) {
   const data = { ...args.data, updatedById: args.userId };
-  return tx.productResearch.upsert({
+  const saved = await tx.productResearch.upsert({
     where: { productId: args.productId },
     update: data,
     create: { productId: args.productId, ...data },
   });
+  // Un combo de una sola pieza lleva la investigación de su pieza.
+  await syncComboFicha(tx, args.productId);
+  return saved;
 }
 
 /**

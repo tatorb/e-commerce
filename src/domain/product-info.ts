@@ -1,3 +1,4 @@
+import { syncComboFicha } from './combo-inherit';
 import { DuplicateProductError, findSameProduct } from './product-duplicates';
 import { settleProductCompetitors } from '@/lib/competitors';
 import { z } from 'zod';
@@ -74,4 +75,6 @@ export async function updateProductInfo(tx: Tx, args: { accountId: string; produ
       data: data.compatibilities.map((c, position) => ({ ...withEngineData(c), productId, position })),
     });
   }
+  // Un combo de una sola pieza lleva la ficha de su pieza.
+  await syncComboFicha(tx, productId);
 }

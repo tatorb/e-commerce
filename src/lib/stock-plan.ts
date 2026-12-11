@@ -23,6 +23,8 @@ const STOCK_PRODUCT_SELECT = {
   showMore: true,
   variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } },
   stock: { select: { key: true, quantity: true, outSince: true, cutAt: true } },
+  // El stock de cada depósito: lo que se vende junto tiene que salir de uno solo.
+  branchStock: { select: { key: true, branchId: true, quantity: true } },
 } satisfies Prisma.ProductSelect;
 
 /** Lo que hace falta del producto de una publicación para saber su stock, también si es combo. */
@@ -35,12 +37,19 @@ export const SOURCE_SELECT = {
 type ProductRow = Prisma.ProductGetPayload<{ select: typeof STOCK_PRODUCT_SELECT }>;
 export type SourceRow = Prisma.ProductGetPayload<{ select: typeof SOURCE_SELECT }>;
 
+function branchesOf(rows: { key: string; branchId: string; quantity: number }[]): Record<string, Record<string, number>> {
+  const out: Record<string, Record<string, number>> = {};
+  for (const r of rows) (out[r.branchId] ??= {})[r.key] = r.quantity;
+  return out;
+}
+
 export function stockProduct(p: ProductRow): StockProduct {
   return {
     id: p.id,
     name: p.name,
     slots: stockSlots(p.variants),
     stock: p.stockSince ? Object.fromEntries(p.stock.map((s) => [s.key, s.quantity])) : null,
+    ...(p.stockSince && p.branchStock.length > 0 ? { branches: branchesOf(p.branchStock) } : {}),
     showMore: p.showMore,
     alarms: Object.fromEntries(p.stock.map((s) => [s.key, { outSince: s.outSince, cutAt: s.cutAt }])),
   };

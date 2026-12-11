@@ -1,10 +1,11 @@
+import { ComboError, setComboItems } from '@/domain/combos';
 import { matchOption } from '@/domain/product-options';
 import { loadProductOptions } from '@/lib/product-options';
 import { parseMoments } from '@/domain/video-edit';
 import { queueNewVideos } from '@/lib/video-edits';
 import type { z } from 'zod';
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
-import { addInOrder, parseMedia, photoKey, placeFixedPhotos, withVariants, type PhotoRef } from '@/domain/media';
+import { addInOrder, measureText, parseMedia, photoKey, placeFixedPhotos, withVariants, type PhotoRef } from '@/domain/media';
 import { fixedTextPlaces } from '@/lib/text-images/place';
 import { addToPipeline } from '@/domain/pipeline';
 import { createPipelinePublication } from '@/domain/pipeline-publications';
@@ -520,9 +521,14 @@ async function skusFree(tx: Prisma.TransactionClient, accountId: string, skus: s
  */
 export async function createShootProduct(db: Db, args: { accountId: string; input: unknown }): Promise<string> {
   const data = parsed(newProductInput, args.input);
-  const rows = measureRows(data.measures);
+  const combo = data.pieces.length > 0;
+  // Un combo sin medidas cargadas toma las de sus piezas, con el mismo nombre: así la app sabe qué descontar de cada una.
+  const given = data.measures.filter((m) => m.measure || m.sku);
+  const inherited = combo && given.length === 0 ? await pieceMeasures(db, args.accountId, data.pieces.map((p) => p.productId)) : [];
+  const rows = measureRows(given.length > 0 ? data.measures : inherited.map((measure) => ({ measure, sku: '' })));
   if (!rows.ok) throw new ShootError(rows.error);
   const product = productInputSchema.parse({
+    ...(combo ? { kind: 'COMBO' } : {}),
     name: data.name,
     brand: data.brand,
     partNumber: data.partNumber,
@@ -540,8 +546,43 @@ export async function createShootProduct(db: Db, args: { accountId: string; inpu
   });
   return db.$transaction(async (tx) => {
     await skusFree(tx, args.accountId, rows.rows.map((r) => r.sku), null);
-    return (await writeProduct(tx, { accountId: args.accountId, productId: null, data: product })).id;
+    const saved = await writeProduct(tx, { accountId: args.accountId, productId: null, data: product });
+    // Ya había uno con esa marca y ese número de pieza: se usa ese, sin tocarlo.
+    if (!combo || saved.existing) return saved.id;
+    try {
+      await setComboItems(tx, { accountId: args.accountId, comboId: saved.id, items: data.pieces });
+    } catch (e) {
+      if (e instanceof ComboError) throw new ShootError(e.message);
+      throw e;
+    }
+    return saved.id;
   });
+}
+
+/** Las medidas de las piezas de un combo, por su nombre, sin repetir y en el orden en que aparecen. */
+async function pieceMeasures(db: Db, accountId: string, productIds: string[]): Promise<string[]> {
+  const pieces = await db.product.findMany({ where: { accountId, id: { in: productIds } }, select: { id: true, variants: { orderBy: { position: 'asc' }, select: { measure: true } } } });
+  const out: string[] = [];
+  for (const id of productIds) {
+    const variants = pieces.find((p) => p.id === id)?.variants ?? [];
+    // Una pieza con una sola medida vale para todas las del combo: no define las suyas.
+    if (variants.length < 2) continue;
+    for (const v of variants) {
+      const label = v.measure?.trim();
+      if (label && !out.some((m) => measureText(m) === measureText(label))) out.push(label);
+    }
+  }
+  return out;
+}
+
+export type ShootPiece = { id: string; name: string; code: string | null; measures: string[] };
+
+/** Los productos individuales para armar un combo, por código, nombre o SKU: un combo no lleva otro combo. */
+export async function searchShootPieces(db: Db, accountId: string, q: string): Promise<ShootPiece[]> {
+  const term = q.trim();
+  if (term.length < 2) return [];
+  const rows = await db.product.findMany({ where: { accountId, kind: 'INDIVIDUAL', ...productSearchWhere(term) }, orderBy: { name: 'asc' }, take: 12, select: PICK_SELECT });
+  return rows.map((p) => ({ id: p.id, name: p.name, code: productCode(p), measures: p.variants.flatMap((v) => (v.measure?.trim() ? [v.measure.trim()] : [])) }));
 }
 
 /**

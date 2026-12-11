@@ -97,7 +97,7 @@ describe('adónde va cada foto', () => {
 describe('producto nuevo y medidas desde el registro', () => {
   it('el nombre es lo único obligatorio', () => {
     expect(newProductInput.safeParse({ name: ' ' }).success).toBe(false);
-    expect(newProductInput.parse({ name: ' Bujía de encendido ' })).toEqual({ name: 'Bujía de encendido', partNumber: '', brand: '', productType: '', measures: [] });
+    expect(newProductInput.parse({ name: ' Bujía de encendido ' })).toEqual({ name: 'Bujía de encendido', partNumber: '', brand: '', productType: '', measures: [], pieces: [] });
   });
 
   it('cada medida necesita su nombre y no se repite, ni con las que ya tiene', () => {
