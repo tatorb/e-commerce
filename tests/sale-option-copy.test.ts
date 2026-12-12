@@ -145,6 +145,57 @@ describe.skipIf(!url)('igualar y crear opciones de venta', () => {
     expect(copied.sort()).toEqual([low.id, sold.id].sort());
   });
 
+  it('al igualar no compara ni copia los datos que maneja el canal solo, y dice qué datos de catálogo cambian', async () => {
+    const main = await good({
+      attributes: [
+        { name: 'Marca', value: 'Valeo' },
+        { name: 'Cantidad de estrías', value: '24' },
+        { name: 'syi pymes id', value: '111' },
+        { name: 'Título de catálogo', value: 'Kit de la buena' },
+        { name: 'Tiene compatibilidades', value: 'Sí' },
+      ],
+    });
+    // Igual a la buena salvo lo que pone el canal solo, que es de cada publicación.
+    const equal = await listing('MLA2', 1, {
+      mainOptionId: main.id,
+      title: 'Subconjunto Persan SP-1 STD',
+      description: 'La descripción buena.',
+      faq: '<p>Preguntas</p>',
+      answerRules: '<p>Reglas</p>',
+      warranty: { type: 'factory', amount: 15, unit: 'days' },
+      attributes: [
+        { name: 'Cantidad de estrías', value: '24' },
+        { name: 'Marca', value: 'Valeo' },
+        { name: 'syi pymes id', value: '222' },
+        { name: 'Orígen del dato del paquete de fábrica', value: 'ML' },
+      ],
+    });
+    // Esta sí tiene otro valor en un campo de la tienda y le falta otro.
+    const other = await listing('MLA3', 3, { mainOptionId: main.id, attributes: [{ name: 'Marca', value: 'LuK' }, { name: 'syi pymes id', value: '333' }] });
+    const dry = await normalizeSaleOptions(db, { accountId, publicationId: main.id, apply: false, userId: null });
+    const byCode = Object.fromEntries(dry[0].targets.map((t) => [t.externalId, t]));
+    expect(byCode.MLA2.changes).toEqual([]);
+    expect(byCode.MLA2.catalog).toBeUndefined();
+    expect(byCode.MLA3.changes).toContain('datos de catálogo');
+    expect(byCode.MLA3.catalog).toEqual([
+      { field: 'Marca', source: 'Valeo', option: 'LuK' },
+      { field: 'Cantidad de estrías', source: '24', option: null },
+    ]);
+    // Al aplicar, la opción queda con los datos de la buena y conserva su propio id interno, no el de la buena.
+    await normalizeSaleOptions(db, { accountId, publicationId: main.id, apply: true, userId: null });
+    expect((await db.publication.findUniqueOrThrow({ where: { id: other.id } })).attributes).toEqual([
+      { name: 'Marca', value: 'Valeo' },
+      { name: 'Cantidad de estrías', value: '24' },
+      { name: 'syi pymes id', value: '333' },
+    ]);
+    expect((await db.publication.findUniqueOrThrow({ where: { id: equal.id } })).attributes).toEqual([
+      { name: 'Cantidad de estrías', value: '24' },
+      { name: 'Marca', value: 'Valeo' },
+      { name: 'syi pymes id', value: '222' },
+      { name: 'Orígen del dato del paquete de fábrica', value: 'ML' },
+    ]);
+  });
+
   it('al crear, los datos de catálogo de la buena que el canal no le puso a la opción se mandan de nuevo y se avisa cuáles', async () => {
     const all = [
       { name: 'Marca', value: 'Valeo' },

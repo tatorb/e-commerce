@@ -8,6 +8,7 @@ import { getChannelPublisher, PublishError } from '@/channels/publish';
 import { isInstallmentPlan, planLabel, INSTALLMENT_PLANS } from '@/domain/pricing';
 import { parseWarranty } from '@/domain/warranty';
 import { attributeDiff } from '@/domain/channel-sync';
+import { isInternalAttribute } from '@/domain/attribute-values';
 import { parseNameValueList, type NameValue } from '@/domain/name-value';
 import { LIVE_OPTION } from '@/domain/sale-options';
 import { isTitleLocked } from '@/lib/channel-push';
@@ -127,11 +128,36 @@ type Copied = keyof typeof COPIED;
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
+// Los datos de catálogo que maneja el canal solo y son de cada publicación: sus ids internos, el empaque que calcula
+// y si tiene compatibilidades. No se comparan ni se copian de una opción a otra.
+const CHANNEL_OWNED = new Set(['tiene compatibilidades', 'has_compatibilities']);
+export const isChannelOwned = (name: string) => isInternalAttribute(name) || CHANNEL_OWNED.has(name.trim().toLowerCase());
+
+export type CatalogChange = { field: string; source: string | null; option: string | null };
+
+/** En qué datos de catálogo la opción es distinta de la buena, sin contar los que maneja el canal solo. */
+export function catalogChanges(source: unknown, option: unknown): CatalogChange[] {
+  const mine = (raw: unknown) => parseNameValueList(raw).filter((a) => !isChannelOwned(a.name) && a.value.trim() !== '');
+  const d = attributeDiff(mine(source), mine(option));
+  return [
+    ...d.changed.map((c) => ({ field: c.name, source: c.to, option: c.from })),
+    ...d.added.map((a) => ({ field: a.name, source: a.value, option: null })),
+    ...d.removed.map((a) => ({ field: a.name, source: null, option: a.value })),
+  ];
+}
+
+/** Los datos de catálogo de la buena para la opción: los de la buena, y de la opción solo los que maneja el canal. */
+export function catalogForOption(source: unknown, option: unknown): NameValue[] {
+  return [...parseNameValueList(source).filter((a) => !isChannelOwned(a.name)), ...parseNameValueList(option).filter((a) => isChannelOwned(a.name))];
+}
+
 export type NormalizeTarget = {
   id: string;
   externalId: string | null;
   plan: string;
   changes: string[];
+  // Cuando cambian los datos de catálogo: qué campos, con el valor de la buena y el de la opción.
+  catalog?: CatalogChange[];
   skipped: string[];
   untouched: string | null;
   photos?: { copied: number; notInTarget: number };
@@ -178,11 +204,20 @@ export async function normalizeSaleOptions(
         const from = g.source[field];
         if (from === null || from === undefined || (typeof from === 'string' && !from.trim())) continue;
         if (same(from, t[field])) continue;
+        if (field === 'attributes') {
+          // Sin los que maneja el canal solo: no se le manda a una opción el id interno de otra.
+          const changes = catalogChanges(from, t.attributes);
+          if (changes.length === 0) continue;
+          data.attributes = catalogForOption(from, t.attributes) as Prisma.InputJsonValue;
+          entry.changes.push(COPIED.attributes);
+          entry.catalog = changes;
+          continue;
+        }
         if (field === 'title' && t.externalId && (await isTitleLocked(db, args.accountId, t.id))) {
           entry.skipped.push('título: está bloqueado por ventas, queda el suyo');
           continue;
         }
-        (data as Record<string, unknown>)[field] = field === 'attributes' || field === 'warranty' ? (from as Prisma.InputJsonValue) : from;
+        (data as Record<string, unknown>)[field] = field === 'warranty' ? (from as Prisma.InputJsonValue) : from;
         entry.changes.push(COPIED[field]);
       }
       if (!args.apply) continue;
@@ -315,8 +350,10 @@ export async function createSaleOption(
   if (!channelProductId) throw new SaleOptionCopyError('Todavía no se leyó la medida de la buena en el canal: leela de nuevo antes de crear.');
 
   // Los datos de catálogo de la buena: los de la app y, si no tiene ninguno cargado, los que tiene en el canal.
-  const own = parseNameValueList(source.attributes).filter((a) => a.value.trim() !== '');
-  const wanted = own.length > 0 ? own : parseNameValueList(source.channelCopy?.attributes).filter((a) => a.value.trim() !== '');
+  // Sin los que maneja el canal solo, que son de cada publicación.
+  const mine = (raw: unknown) => parseNameValueList(raw).filter((a) => a.value.trim() !== '' && !isChannelOwned(a.name));
+  const own = mine(source.attributes);
+  const wanted = own.length > 0 ? own : mine(source.channelCopy?.attributes);
   const warnings: string[] = [];
   const made = await withAccessToken(db, store.id, async (token, sellerId) => {
     let member;

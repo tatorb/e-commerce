@@ -24,7 +24,7 @@ const normalizeTool = defineTool({
   section: ['pipeline', 'publicaciones'],
   title: 'Igualar las opciones de venta con la buena',
   description:
-    'Por cada medida de la publicación (en una familia, todas sus medidas), toma la buena, la que está en el pipeline, y le copia a las otras opciones de venta de la medida (las otras formas de cobro): el título, la descripción, los datos de catálogo, las preguntas frecuentes, las reglas del bot, responder solo, la garantía, las fotos elegidas con sus medidas y los clips. El título no se cambia si la otra tiene ventas y está bloqueado. Las finalizadas y las frenadas por el canal no se tocan. No cambia el precio ni la forma de cobro: el precio va con save_price y precio_sin_cuotas. También dice qué formas de cobro le faltan a cada medida (se crean con create_sale_option). Sin aplicar, solo muestra; con aplicar, lo guarda en la app y queda en Por subir: se manda con push_titles, push_descriptions, push_catalog_data, push_media y push_warranties. Antes de aplicar, mostrale a la persona qué cambia.',
+    'Por cada medida de la publicación (en una familia, todas sus medidas), toma la buena, la que está en el pipeline, y le copia a las otras opciones de venta de la medida (las otras formas de cobro): el título, la descripción, los datos de catálogo, las preguntas frecuentes, las reglas del bot, responder solo, la garantía, las fotos elegidas con sus medidas y los clips. El título no se cambia si la otra tiene ventas y está bloqueado. Las finalizadas y las frenadas por el canal no se tocan. No cambia el precio ni la forma de cobro: el precio va con save_price y precio_sin_cuotas. También dice qué formas de cobro le faltan a cada medida (se crean con create_sale_option). Sin aplicar, solo muestra; con aplicar, lo guarda en la app y queda en Por subir: se manda con push_titles, push_descriptions, push_catalog_data, push_media y push_warranties. Antes de aplicar, mostrale a la persona qué cambia. Los datos de catálogo que maneja el canal solo y son de cada publicación (syi pymes id, Título de catálogo, Orígen del dato del paquete de fábrica, el empaque que calcula el canal y Tiene compatibilidades) no se comparan ni se copian: cada opción conserva los suyos. Cuando cambian datos de catálogo, datos_de_catalogo_que_cambian dice qué campos son, con el valor de la buena y el de la opción.',
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
@@ -57,6 +57,7 @@ const normalizeTool = defineTool({
           codigo: t.externalId,
           forma_de_cobro: t.plan,
           ...(t.untouched ? { no_se_toca: t.untouched } : { cambia: t.changes.length > 0 ? t.changes : 'nada de los textos y datos', ...(args.aplicar ? {} : { fotos_y_clips: 'se copian al aplicar' }) }),
+          ...(t.catalog?.length ? { datos_de_catalogo_que_cambian: t.catalog.map((c) => ({ campo: c.field, en_la_buena: c.source ?? 'no lo tiene', en_esta_opcion: c.option ?? 'no lo tiene' })) } : {}),
           ...(t.skipped.length > 0 ? { queda_como_esta: t.skipped } : {}),
           ...(t.photos ? { fotos_copiadas: t.photos.copied, ...(t.photos.notInTarget > 0 ? { fotos_del_canal_de_la_buena_que_esta_no_tiene: t.photos.notInTarget } : {}) } : {}),
         })),
