@@ -7,6 +7,8 @@ import { getChannelAdapter } from '@/channels';
 import { getChannelPublisher, PublishError } from '@/channels/publish';
 import { isInstallmentPlan, planLabel, INSTALLMENT_PLANS } from '@/domain/pricing';
 import { parseWarranty } from '@/domain/warranty';
+import { attributeDiff } from '@/domain/channel-sync';
+import { parseNameValueList, type NameValue } from '@/domain/name-value';
 import { LIVE_OPTION } from '@/domain/sale-options';
 import { isTitleLocked } from '@/lib/channel-push';
 import { readOne } from '@/lib/channel-sync';
@@ -52,6 +54,7 @@ const ROW_SELECT = {
       installments: true,
       channelProductId: true,
       categoryId: true,
+      attributes: true,
       quantity: true,
       photoIds: true,
       description: true,
@@ -213,7 +216,47 @@ export type CreatedOption = {
   warnings: string[];
   // Los vehículos que quedaron cargados en el canal, si la ficha tiene compatibilidades.
   compatibilities?: CompatibilitiesOnCreate;
+  // Los datos de catálogo de la buena que el canal no le puso a la opción nueva y se mandaron de nuevo. still: los que siguen sin estar.
+  catalogResent?: { names: string[]; still: string[] };
 };
+
+/** Los datos de catálogo de la buena que la opción no tiene en el canal, o tiene con otro valor. Los internos del canal no cuentan. */
+function missingCatalogData(wanted: NameValue[], inChannel: unknown): NameValue[] {
+  const d = attributeDiff(wanted, parseNameValueList(inChannel));
+  return [...d.added, ...d.changed.map((c) => ({ name: c.name, value: c.to }))];
+}
+
+/**
+ * Después de crear y de leer la opción nueva: compara sus datos de catálogo en el canal con los de la buena. Los que
+ * faltan (el canal no siempre le pasa a la opción nueva los que están fuera del formulario de la categoría) vuelven
+ * a la app de la opción y se mandan de nuevo. Devuelve cuáles mandó y cuáles siguen sin estar, o null si no faltaba nada.
+ */
+async function resendCatalogData(
+  db: Db,
+  args: { accountId: string; optionId: string; wanted: NameValue[]; userId: string | null; now?: Date },
+): Promise<{ names: string[]; still: string[]; error: string | null } | null> {
+  const copy = await db.channelCopy.findUnique({ where: { publicationId: args.optionId }, select: { attributes: true } });
+  if (!copy) return null;
+  const missing = missingCatalogData(args.wanted, copy.attributes);
+  if (missing.length === 0) return null;
+  // En la app de la opción quedan todos los de la buena: la primera lectura pudo haber sacado los que el canal no devolvió.
+  const own = await db.publication.findUniqueOrThrow({ where: { id: args.optionId }, select: { attributes: true } });
+  const key = (name: string) => name.trim().toLowerCase();
+  const names = new Set(args.wanted.map((a) => key(a.name)));
+  const merged = [...args.wanted, ...parseNameValueList(own.attributes).filter((a) => !names.has(key(a.name)))];
+  await db.publication.update({ where: { id: args.optionId }, data: { attributes: merged as Prisma.InputJsonValue } });
+  let error: string | null = null;
+  try {
+    const { pushDrafts } = await import('@/lib/channel-push');
+    const r = await pushDrafts(db, { accountId: args.accountId, publicationId: args.optionId, fields: ['attributes'], campaigns: false, userId: args.userId, force: ['attributes'], now: args.now });
+    error = r.rejected.find((x) => x.field === 'attributes')?.message ?? null;
+  } catch (e) {
+    error = e instanceof Error ? e.message : 'no se pudieron mandar';
+  }
+  const after = await db.channelCopy.findUnique({ where: { publicationId: args.optionId }, select: { attributes: true } });
+  const still = missingCatalogData(args.wanted, after?.attributes ?? []).map((a) => a.name);
+  return { names: missing.map((a) => a.name), still, error };
+}
 
 /**
  * Crea en el canal otra forma de cobro para la medida, copiada de la buena:
@@ -271,6 +314,9 @@ export async function createSaleOption(
   const channelProductId = main.channelCopy?.channelProductId ?? source.channelCopy?.channelProductId ?? null;
   if (!channelProductId) throw new SaleOptionCopyError('Todavía no se leyó la medida de la buena en el canal: leela de nuevo antes de crear.');
 
+  // Los datos de catálogo de la buena: los de la app y, si no tiene ninguno cargado, los que tiene en el canal.
+  const own = parseNameValueList(source.attributes).filter((a) => a.value.trim() !== '');
+  const wanted = own.length > 0 ? own : parseNameValueList(source.channelCopy?.attributes).filter((a) => a.value.trim() !== '');
   const warnings: string[] = [];
   const made = await withAccessToken(db, store.id, async (token, sellerId) => {
     let member;
@@ -311,7 +357,8 @@ export async function createSaleOption(
         url: made.url,
         title: source.title,
         description: source.description,
-        attributes: (source.attributes ?? []) as Prisma.InputJsonValue,
+        // Todos los de la buena, también los que están fuera del formulario de la categoría.
+        attributes: wanted as Prisma.InputJsonValue,
         faq: source.faq,
         answerRules: source.answerRules,
         autoAnswer: source.autoAnswer,
@@ -333,6 +380,7 @@ export async function createSaleOption(
   });
 
   // La lectura del canal trae su medida en el canal: así se sabe si quedó junto a las otras.
+  let catalogResent: CreatedOption['catalogResent'];
   let joined = false;
   let inChannelPlan: number | null = null;
   try {
@@ -350,6 +398,17 @@ export async function createSaleOption(
       }
     }
     if (!joined) warnings.push(`${channelName} no la juntó con las otras opciones de la medida: quedó como un producto aparte. Revisala antes de crear las demás.`);
+    // Sus datos de catálogo en el canal, contra los de la buena: lo que falte se manda de nuevo.
+    const resent = await resendCatalogData(db, { accountId: args.accountId, optionId: row.id, wanted, userId: args.userId, now: args.now });
+    if (resent) {
+      catalogResent = { names: resent.names, still: resent.still };
+      const list = (names: string[]) => names.join(', ');
+      warnings.push(
+        resent.still.length === 0
+          ? `${channelName} creó la opción sin estos datos de catálogo de la buena: ${list(resent.names)}. Se mandaron de nuevo y quedaron.`
+          : `${channelName} creó la opción sin estos datos de catálogo de la buena: ${list(resent.names)}. Se mandaron de nuevo y ${resent.still.length === resent.names.length ? 'siguen sin estar' : `siguen sin estar: ${list(resent.still)}`}${resent.error ? ` (${resent.error})` : ''}. Quedaron cargados en la app: subilos con push_catalog_data o cargalos en ${channelName}.`,
+      );
+    }
   } catch (e) {
     warnings.push('Se creó, pero todavía no se pudo leer del canal para confirmar que quedó junto a las otras opciones.');
     console.error('No se pudo leer la opción recién creada', e instanceof Error ? e.message : e);
@@ -368,5 +427,6 @@ export async function createSaleOption(
     joined,
     warnings,
     ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}),
+    ...(catalogResent ? { catalogResent } : {}),
   };
 }

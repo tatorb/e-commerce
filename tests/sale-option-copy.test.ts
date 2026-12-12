@@ -14,6 +14,11 @@ let nextCode = 900;
 let joinAs = 'UP-1';
 // La forma de cobro con que el canal dejó la publicación nueva, si se leyó.
 let readPlan: number | null = null;
+// Los datos de catálogo con que el canal dejó la publicación nueva. Null: todos los que tiene la app.
+let readAttributes: { name: string; value: string }[] | null = null;
+// Lo que se mandó de nuevo, y si el canal lo toma.
+const resent: { id: string; attributes: unknown }[] = [];
+let channelTakes = true;
 
 vi.mock('@/lib/connections', () => ({ withAccessToken: async (_db: unknown, _store: string, run: (t: string, u: string) => unknown) => run('llave', '7') }));
 vi.mock('@/channels/publish', async (orig) => {
@@ -31,14 +36,26 @@ vi.mock('@/channels/publish', async (orig) => {
     }),
   };
 });
-vi.mock('@/lib/channel-push', () => ({ isTitleLocked: async (_db: unknown, _a: string, id: string) => locked.has(id) }));
+vi.mock('@/lib/channel-push', () => ({
+  isTitleLocked: async (_db: unknown, _a: string, id: string) => locked.has(id),
+  pushDrafts: async (db: PrismaClient, args: { publicationId: string; fields: string[]; force?: string[] }) => {
+    const p = await db.publication.findUniqueOrThrow({ where: { id: args.publicationId }, select: { attributes: true } });
+    resent.push({ id: args.publicationId, attributes: p.attributes });
+    if (channelTakes) await db.channelCopy.update({ where: { publicationId: args.publicationId }, data: { attributes: p.attributes as object } });
+    return { sent: ['attributes'], rejected: [], confirmed: true, campaigns: [] };
+  },
+}));
 vi.mock('@/lib/channel-sync', () => ({
   readOne: async (db: PrismaClient, args: { publicationId: string }) => {
+    const p = await db.publication.findUniqueOrThrow({ where: { id: args.publicationId }, select: { attributes: true } });
+    const attributes = (readAttributes ?? p.attributes ?? []) as object;
     await db.channelCopy.upsert({
       where: { publicationId: args.publicationId },
-      create: { publicationId: args.publicationId, readAt: new Date(), status: 'ACTIVE', channelProductId: joinAs, installments: readPlan },
-      update: { channelProductId: joinAs, installments: readPlan },
+      create: { publicationId: args.publicationId, readAt: new Date(), status: 'ACTIVE', channelProductId: joinAs, installments: readPlan, attributes },
+      update: { channelProductId: joinAs, installments: readPlan, attributes },
     });
+    // Como la lectura de verdad: lo que el canal no devuelve y no es del formulario sale de la app.
+    if (readAttributes) await db.publication.update({ where: { id: args.publicationId }, data: { attributes: readAttributes } });
     return [];
   },
 }));
@@ -61,6 +78,10 @@ describe.skipIf(!url)('igualar y crear opciones de venta', () => {
     locked.clear();
     joinAs = 'UP-1';
     readPlan = null;
+    nextCode = 900;
+    readAttributes = null;
+    resent.length = 0;
+    channelTakes = true;
     await db.$executeRawUnsafe('TRUNCATE listing_families, channel_copies, channel_sync_changes, price_decisions, pipeline_movements, publications, products, stores, channels, accounts, users CASCADE');
     const channel = await db.channel.create({ data: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
     accountId = (await db.account.create({ data: { slug: 'prueba', name: 'Cuenta de prueba' } })).id;
@@ -122,6 +143,41 @@ describe.skipIf(!url)('igualar y crear opciones de venta', () => {
     expect((await db.publication.findUniqueOrThrow({ where: { id: sold.id } })).title).toBe('Subconjunto MLA4');
     expect((await db.publication.findUniqueOrThrow({ where: { id: closed.id } })).description).toBeNull();
     expect(copied.sort()).toEqual([low.id, sold.id].sort());
+  });
+
+  it('al crear, los datos de catálogo de la buena que el canal no le puso a la opción se mandan de nuevo y se avisa cuáles', async () => {
+    const all = [
+      { name: 'Marca', value: 'Valeo' },
+      { name: 'Cantidad de estrías', value: '24' },
+      { name: 'Cantidad de dientes', value: '24' },
+    ];
+    const main = await good({ attributes: all });
+    // El canal crea la opción sin los dos que están fuera del formulario de la categoría.
+    readAttributes = [{ name: 'Marca', value: 'Valeo' }];
+    const r = await createSaleOption(db, { accountId, publicationId: main.id, plan: 3, price: 500_000, userId: null });
+    expect(r.catalogResent).toEqual({ names: ['Cantidad de estrías', 'Cantidad de dientes'], still: [] });
+    expect(r.warnings).toEqual(['Mercado Libre creó la opción sin estos datos de catálogo de la buena: Cantidad de estrías, Cantidad de dientes. Se mandaron de nuevo y quedaron.']);
+    // Se mandó la lista entera de la buena, y quedó en la app y en el canal de la opción nueva.
+    expect(resent).toEqual([{ id: r.id, attributes: all }]);
+    const made = await db.publication.findUniqueOrThrow({ where: { id: r.id }, include: { channelCopy: true } });
+    expect(made.attributes).toEqual(all);
+    expect(made.channelCopy?.attributes).toEqual(all);
+
+    // Si el canal no los toma, quedan cargados en la app y el aviso dice cuáles siguen sin estar.
+    channelTakes = false;
+    resent.length = 0;
+    const six = await createSaleOption(db, { accountId, publicationId: main.id, plan: 6, price: 600_000, userId: null });
+    expect(six.catalogResent).toEqual({ names: ['Cantidad de estrías', 'Cantidad de dientes'], still: ['Cantidad de estrías', 'Cantidad de dientes'] });
+    expect(six.warnings.join(' ')).toContain('siguen sin estar');
+    expect((await db.publication.findUniqueOrThrow({ where: { id: six.id } })).attributes).toEqual(all);
+
+    // Cuando el canal la crea con todo, no se manda nada ni se avisa.
+    readAttributes = null;
+    resent.length = 0;
+    const nine = await createSaleOption(db, { accountId, publicationId: main.id, plan: 9, price: 700_000, userId: null });
+    expect(nine.catalogResent).toBeUndefined();
+    expect(nine.warnings).toEqual([]);
+    expect(resent).toEqual([]);
   });
 
   it('crea la forma de cobro que falta copiada de la buena, unida a la medida', async () => {
