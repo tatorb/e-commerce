@@ -1,4 +1,4 @@
-import { layerFloor, type PromoRules, type Recipe, type Thresholds } from './rules';
+import { layerFloor, type PromoRules, type Thresholds } from './rules';
 import type { PromoTags } from './tags';
 
 // El almanaque de un producto: las franjas que le tocan según sus etiquetas,
@@ -45,12 +45,13 @@ export type ExistingSlot = { id: string; layer: Layer; kind: SlotKind; group: st
 
 // De dónde sale la rentabilidad que busca una campaña del canal: de lo que busca la base del producto (por la
 // competencia o por la receta) o de la rentabilidad de los eventos.
-export type TargetWhy = 'COMPETITION' | 'RECIPE' | 'FLOOR';
-export const TARGET_WHY_LABEL: Record<TargetWhy, string> = { COMPETITION: 'competencia', RECIPE: 'receta', FLOOR: 'piso' };
+export type TargetWhy = 'CEILING' | 'COMPETITION' | 'RECIPE' | 'FLOOR';
+export const TARGET_WHY_LABEL: Record<TargetWhy, string> = { CEILING: 'techo', COMPETITION: 'competencia', RECIPE: 'receta', FLOOR: 'piso' };
 export const TARGET_WHY_TEXT: Record<TargetWhy, string> = {
-  COMPETITION: 'Busca lo mismo que la base del producto, que sale de la competencia.',
-  RECIPE: 'Busca lo mismo que la base del producto, que sale de la receta: no hay competencia que empuje el precio.',
-  FLOOR: 'Busca la rentabilidad de los eventos: la base del producto no pide más.',
+  CEILING: 'Busca el techo de la cuenta: no hay competencia que empuje el precio.',
+  COMPETITION: 'Busca quedar por encima del competidor más barato, entre el piso y el techo.',
+  RECIPE: 'Busca lo que pedía la receta de su etapa, como se armó antes de la ventana de piso y techo.',
+  FLOOR: 'Va al piso de su capa: el competidor está más abajo.',
 };
 
 // why y strict: solo en las campañas del canal que son eventos. strict: no entra dejando menos que lo buscado.
@@ -60,7 +61,6 @@ const DAY = 86_400_000;
 // Una franja sin fin: el descuento propio que el producto ya tenía, hasta que alguien le ponga fecha.
 export const NO_END = new Date('2099-12-31T00:00:00.000Z');
 export const hasNoEnd = (d: Date | string) => new Date(d).getTime() >= NO_END.getTime() - 366 * DAY;
-const days = (from: Date, to: Date) => Math.floor((to.getTime() - from.getTime()) / DAY);
 const norm = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
 
 /** El evento del calendario al que corresponde una campaña del canal: por el texto de su nombre, o por las fechas. */
@@ -84,13 +84,6 @@ export function targetMargin(recipeMargin: number | null, t: Thresholds, lessPct
 // Empujar: además, a los picos (relámpago y oferta del día) cada vez que aparecen, y más a fondo: son los que prioriza.
 const joinsEvents = (tags: PromoTags) => tags.priority === 'SEASONAL' || tags.priority === 'PUSH';
 const joinsPeaks = (tags: PromoTags) => tags.priority === 'PUSH';
-
-/** La rentabilidad de un tramo de la base, según cuántos días faltan para el próximo evento. */
-function baseMargin(recipe: Recipe, daysToEvent: number | null): number | null {
-  if (daysToEvent === null) return recipe.baseMarginPct;
-  const step = [...recipe.baseSteps].sort((a, b) => a.daysBefore - b.daysBefore).find((s) => daysToEvent <= s.daysBefore);
-  return step ? step.marginPct : recipe.baseMarginPct;
-}
 
 export type PlanInput = {
   // El primer momento del día de hoy, en la hora de la cuenta.
@@ -135,63 +128,50 @@ export function planSlots(input: PlanInput): PlannedSlot[] {
   const baseFloor = layerFloor(rules.floors, 'BASE', t.floorMarginPct).value;
   const eventFloor = layerFloor(rules.floors, 'EVENT', t.floorMarginPct).value;
   const peakFloor = layerFloor(rules.floors, 'PEAK', t.floorMarginPct).value;
-  const eventMargin = targetMargin(recipe.eventMarginPct, t, 0, eventFloor);
+  // La ventana: toda promoción busca el techo de la cuenta (la rentabilidad saludable) y solo baja si la competencia
+  // o las reglas de la promoción en el canal no dejan llegar, nunca debajo del piso de su capa. La competencia cuenta
+  // con la etiqueta Pelea por precio y un competidor más barato que el precio publicado: ahí busca quedar a su margen
+  // por encima de él. La etapa del producto ya no pone otro número: solo decide qué promociones lleva.
+  const fight = tags.competition === 'PRICE_FIGHT' && input.competitorMarginPct !== null && (input.listMarginPct === null || input.competitorMarginPct < input.listMarginPct);
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const ceiling = round2(t.healthyMarginPct);
+  const competitor = fight ? round2(input.competitorMarginPct!) : null;
+  const within = (floor: number) => Math.max(floor, competitor !== null ? Math.min(ceiling, competitor) : ceiling);
+  const whyOf = (floor: number): TargetWhy => (competitor !== null && competitor < ceiling ? (competitor < floor ? 'FLOOR' : 'COMPETITION') : 'CEILING');
+  const eventMargin = within(eventFloor);
   // Empujar va más a fondo en los picos: baja un escalón la rentabilidad que busca, sin pasar el piso.
-  const peakMargin = targetMargin(recipe.peakMarginPct, t, joinsPeaks(tags) ? rules.timing.pushStepPct : 0, peakFloor);
+  const peakMargin = Math.max(peakFloor, round2(within(peakFloor) - (joinsPeaks(tags) ? rules.timing.pushStepPct : 0)));
 
   // Eventos, picos y por cantidad: una franja por cada campaña del canal.
-  const eventStarts: Date[] = [];
   for (const c of input.campaigns) {
     if (c.finish && c.finish.getTime() <= today.getTime()) continue;
     const { layer, kind } = layerOfType(c.type);
     const on = layer === 'PEAK' ? peaksOn : kind === 'VOLUME' ? recipe.volume : eventsOn;
     const event = layer === 'EVENT' ? eventOf(c, input.events) : null;
     const start = c.start ?? event?.start ?? today;
-    if (layer === 'EVENT' && on) eventStarts.push(start);
     if (!on || taken.has(c.group)) continue;
     const margin = layer === 'PEAK' ? peakMargin : kind === 'VOLUME' ? Math.max(baseFloor, t.healthyMarginPct) : eventMargin;
-    out.push({ layer, kind, group: c.group, name: c.name, eventId: event?.id ?? null, start, finish: c.finish ?? event?.finish ?? horizon, targetMarginPct: margin });
+    // Si la campaña pide bajar más que lo buscado, entra a lo más alto que acepte mientras deje el piso: nunca queda afuera por eso.
+    out.push({ layer, kind, group: c.group, name: c.name, eventId: event?.id ?? null, start, finish: c.finish ?? event?.finish ?? horizon, targetMarginPct: margin, ...(kind === 'CAMPAIGN' ? { why: whyOf(layer === 'PEAK' ? peakFloor : eventFloor), strict: false } : {}) });
   }
 
   // Las fechas propias del rubro, para los que llevan eventos: van con el descuento propio.
   const ownTaken = new Set(input.existing.filter((s) => s.eventId && s.kind === 'OWN_DISCOUNT' && (s.locked || s.cancelled || s.source === 'MANUAL')).map((s) => s.eventId!));
   const ownEvents = eventsOn ? input.events.filter((e) => e.tier === 'OWN' && e.finish.getTime() > today.getTime() && e.start.getTime() < horizon.getTime()) : [];
   for (const e of ownEvents) {
-    eventStarts.push(e.start);
     if (ownTaken.has(e.id)) continue;
     out.push({ layer: 'EVENT', kind: 'OWN_DISCOUNT', group: null, name: e.name, eventId: e.id, start: e.start.getTime() < today.getTime() ? today : e.start, finish: e.finish, targetMarginPct: eventMargin });
   }
-  // Los eventos del calendario que todavía no tienen campaña en el canal también marcan hacia dónde escalona la base.
-  if (eventsOn) for (const e of input.events) if (e.tier !== 'OWN' && e.start.getTime() > today.getTime()) eventStarts.push(e.start);
 
-  // La base. La competencia la prende aunque la receta la tenga apagada, y fija lo mínimo que tiene que bajar.
-  const fight = tags.competition === 'PRICE_FIGHT' && input.competitorMarginPct !== null && (input.listMarginPct === null || input.competitorMarginPct < input.listMarginPct);
-  // Una campaña del canal nunca deja menos que lo que busca la base del producto en ese momento: quedar arriba del
-  // competidor más barato, o la receta si no hay competencia que empuje. Si la campaña pide bajar más que eso, entra
-  // igual (hasta el piso de los eventos) solo cuando el producto va siempre a los eventos y la competencia lo pide.
-  const alwaysEvents = recipe.events === 'always' || joinsEvents(tags);
-  const fightMargin = fight ? Math.max(baseFloor, Math.round(input.competitorMarginPct! * 100) / 100) : null;
-  for (const s of out) {
-    if (s.layer !== 'EVENT' || s.kind !== 'CAMPAIGN') continue;
-    const from = s.start.getTime() > today.getTime() ? s.start : today;
-    const next = eventStarts.filter((d) => d.getTime() > from.getTime()).sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
-    const fromRecipe = recipe.base ? targetMargin(baseMargin(recipe, next ? days(from, next) : null), t, 0, baseFloor) : null;
-    const base = input.fullPrice ? null : fromRecipe !== null && fightMargin !== null ? Math.min(fromRecipe, fightMargin) : (fromRecipe ?? fightMargin);
-    if (base === null || base <= eventMargin) {
-      s.why = 'FLOOR';
-      s.strict = false;
-    } else {
-      s.targetMarginPct = base;
-      s.why = fightMargin !== null && base === fightMargin ? 'COMPETITION' : 'RECIPE';
-      s.strict = !(alwaysEvents && fight);
-    }
-  }
+  // La base. La competencia la prende aunque la receta la tenga apagada.
   if (recipe.base || fight) {
     // Sigue desde donde termina el tramo de base en curso, para no moverla antes de tiempo.
     // El descuento propio sin fin que ya tenía no cuenta: la base de las reglas lo reemplaza al prenderse.
     const running = input.existing.filter((s) => s.layer === 'BASE' && s.kind === 'OWN_DISCOUNT' && !s.cancelled && !hasNoEnd(s.finish) && (s.locked || s.source === 'MANUAL') && s.finish.getTime() > today.getTime());
     let cursor = running.reduce((latest, s) => (s.finish.getTime() > latest.getTime() ? s.finish : latest), today);
     const ownBusy = [...out.filter((s) => s.kind === 'OWN_DISCOUNT'), ...input.existing.filter((s) => s.kind === 'OWN_DISCOUNT' && s.layer === 'EVENT' && !s.cancelled && (s.locked || s.source === 'MANUAL'))];
+    const margin = within(baseFloor);
+    const byFight = competitor !== null && competitor < ceiling;
     while (cursor.getTime() < horizon.getTime()) {
       let finish = new Date(Math.min(cursor.getTime() + rules.timing.baseDays * DAY, horizon.getTime()));
       // Una fecha propia usa el descuento propio: la base se corta ahí y sigue después.
@@ -203,14 +183,7 @@ export function planSlots(input: PlanInput): PlannedSlot[] {
         }
         finish = clash.start;
       }
-      const next = eventStarts.filter((s) => s.getTime() > cursor.getTime()).sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
-      const fromRecipe = recipe.base ? targetMargin(baseMargin(recipe, next ? days(cursor, next) : null), t, 0, baseFloor) : null;
-      // La base que lleva a un evento deja más rentabilidad que el evento: su descuento queda por debajo.
-      const overEvent = fromRecipe !== null && next ? Math.max(fromRecipe, eventMargin + rules.timing.baseOverEventPct) : fromRecipe;
-      // Por la competencia la base baja hasta el piso de la base, no más.
-      const fromFight = fightMargin;
-      const margin = overEvent !== null && fromFight !== null ? Math.min(overEvent, fromFight) : (overEvent ?? fromFight)!;
-      out.push({ layer: 'BASE', kind: 'OWN_DISCOUNT', group: null, name: fromFight !== null && margin === fromFight ? fightName(input.competitorOverPct ?? 0, fromFight === baseFloor && input.competitorMarginPct! < baseFloor) : 'Descuento propio', eventId: null, start: cursor, finish, targetMarginPct: margin });
+      out.push({ layer: 'BASE', kind: 'OWN_DISCOUNT', group: null, name: byFight ? fightName(input.competitorOverPct ?? 0, competitor! < baseFloor) : 'Descuento propio', eventId: null, start: cursor, finish, targetMarginPct: margin });
       cursor = finish;
     }
   }

@@ -142,6 +142,8 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     const { generatePlan } = await import('@/lib/promo/plan');
     const { applyDue } = await import('@/lib/promo/apply');
     const { savePromoSettings } = await import('@/lib/promo/settings');
+    // El techo de la cuenta, 25 %: la base arranca ahí.
+    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 25 });
     await generatePlan(db, { accountId, productId, now });
     await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
     const before = sent.map((s) => s.value);
@@ -149,8 +151,8 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     const later = new Date(now.getTime() + 3_600_000);
     // Con las mismas reglas no hay nada que cortar.
     expect(await generatePlan(db, { accountId, productId, now: later, restartBase: true })).toMatchObject({ restarted: false });
-    // Cambia la rentabilidad de la base: sin reiniciar, el tramo en curso sigue como está.
-    await savePromoSettings(db, { accountId, userId: null, rules: { recipes: { GROWING: { baseMarginPct: 21, baseSteps: [] } } } });
+    // Cambia el techo de la cuenta, y con él la rentabilidad de la base: sin reiniciar, el tramo en curso sigue como está.
+    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 21 });
     expect(await generatePlan(db, { accountId, productId, now: later, preview: true })).toMatchObject({ restarted: false });
     // Con solo mostrar, lo dice y no guarda.
     expect(await generatePlan(db, { accountId, productId, now: later, preview: true, restartBase: true })).toMatchObject({ restarted: true });
@@ -174,9 +176,11 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     const { generatePlan } = await import('@/lib/promo/plan');
     const { applyDue, failedDiscountSwaps, putBack } = await import('@/lib/promo/apply');
     const { savePromoSettings } = await import('@/lib/promo/settings');
+    // El techo de la cuenta, 25 %: la base arranca ahí.
+    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 25 });
     await generatePlan(db, { accountId, productId, now });
     await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
-    await savePromoSettings(db, { accountId, userId: null, rules: { recipes: { GROWING: { baseMarginPct: 21, baseSteps: [] } } } });
+    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 21 });
     const later = new Date(now.getTime() + 3_600_000);
     await generatePlan(db, { accountId, productId, now: later, restartBase: true });
     sent.length = 0;
@@ -478,8 +482,8 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     const { applyDue, dueActions } = await import('@/lib/promo/apply');
     const { savePromoSettings } = await import('@/lib/promo/settings');
     const { saveAccountParams } = await import('@/lib/promo/params');
-    // Sin base en la receta: el evento busca la rentabilidad de los eventos.
-    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 20, floorMarginPct: 10, rules: { recipes: { GROWING: { eventMarginPct: 10, base: false } } } });
+    // Con el techo y el piso en 10 %, el evento entra al 10 %. Sin base, para mirar solo el evento.
+    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 10, floorMarginPct: 10, rules: { recipes: { GROWING: { base: false } } } });
     await saveAccountParams(db, { accountId, patch: { maxDiscountPct: 45 }, userId: null });
     // NAVIDAD, tradicional, ya empezó: la forma sin cuotas entra al 10 %.
     await db.channelPromotionItem.create({
@@ -684,7 +688,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
 
   it('cada corrida automática queda anotada, haya hecho algo o no, y mientras una está en curso no arranca otra', async () => {
     const { promotionsPass, lastRuns } = await import('@/lib/promo/run');
-    await db.promotionSettings.create({ data: { accountId, sweptAt: now, classifiedAt: now, paused: true } });
+    await db.promotionSettings.create({ data: { accountId, sweptAt: now, classifiedAt: now, paused: true, healthyMarginPct: 25 } });
     await promotionsPass(db, { budgetMs: 60_000, trigger: 'prueba', now });
     await db.promotionSettings.update({ where: { accountId }, data: { paused: false } });
     await promotionsPass(db, { budgetMs: 60_000, now });
@@ -722,7 +726,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     // Una cuenta que no usa Promociones no se toca.
     expect(await promotionsPass(db, { budgetMs: 60_000, now })).toMatchObject({ accounts: 0, planned: 0, applied: 0 });
     // Con las invitaciones y la clasificación al día, y el freno de emergencia puesto: arma el almanaque y no manda nada.
-    await db.promotionSettings.create({ data: { accountId, sweptAt: now, classifiedAt: now, paused: true } });
+    await db.promotionSettings.create({ data: { accountId, sweptAt: now, classifiedAt: now, paused: true, healthyMarginPct: 25 } });
     const off = await promotionsPass(db, { budgetMs: 60_000, now });
     expect(off).toMatchObject({ accounts: 1, planned: 1, applied: 0, pending: false });
     expect(sent).toEqual([]);
@@ -1082,15 +1086,19 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     }
   });
 
-  // Una campaña del canal nunca deja menos que lo que busca la base del producto. Datos inventados, como los Dexco.
-  describe('la campaña sigue a la base', () => {
+  // La ventana de piso y techo, con los números de la cuenta: techo 25 %, piso 11 % en base y eventos y 5 % en picos. Datos inventados.
+  describe('la ventana de piso y techo', () => {
+    const window = async () => {
+      const { savePromoSettings } = await import('@/lib/promo/settings');
+      await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 25, floorMarginPct: 5, rules: { floors: { basePct: 11, eventPct: 11 }, recipes: { GROWING: { base: true } } } });
+    };
     // NAVIDAD, tradicional, ya corriendo, con la forma sin cuotas adentro al 10 %: como entró con las reglas de antes.
-    const navidadAt10 = async (maxPrice: number | null = null) => {
+    const navidadAt10 = async () => {
       const { generatePlan } = await import('@/lib/promo/plan');
       const { applyDue } = await import('@/lib/promo/apply');
       const { savePromoSettings } = await import('@/lib/promo/settings');
       const { saveAccountParams } = await import('@/lib/promo/params');
-      await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 20, floorMarginPct: 10, rules: { recipes: { GROWING: { eventMarginPct: 10, base: false } } } });
+      await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 10, floorMarginPct: 10, rules: { recipes: { GROWING: { base: false } } } });
       await saveAccountParams(db, { accountId, patch: { maxDiscountPct: 45 }, userId: null });
       await db.channelPromotionItem.create({
         data: { publicationId: flat, group: 'DEAL:NAV', ref: JSON.stringify(['DEAL', 'NAV', null]), type: 'DEAL', name: 'NAVIDAD', kind: 'Campaña tradicional', status: 'invited', join: 'price', start: day(-1), finish: day(10), maxPrice: listOf(0) - 1, minPrice: 1000, listPrice: listOf(0), seenAt: now },
@@ -1101,9 +1109,8 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
       const item = await db.promotionSlotItem.findFirstOrThrow({ where: { slotId: slot.id, publicationId: flat } });
       const at10 = priceForMargin(eco(0, listOf(0)), 10)!;
       expect(Number(item.price)).toBe(at10);
-      await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV' }, data: { status: 'active', price: item.price, ...(maxPrice !== null ? { maxPrice } : {}) } });
-      // La receta vuelve a llevar base: 25 % cuando no hay un evento por delante.
-      await savePromoSettings(db, { accountId, userId: null, rules: { recipes: { GROWING: { base: true } } } });
+      await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV' }, data: { status: 'active', price: item.price } });
+      await window();
       sent.length = 0;
       return { slotId: slot.id, itemId: item.id, at10 };
     };
@@ -1113,7 +1120,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
       await db.competitorListing.create({ data: { publicationId: flat, title: 'El más barato', listPrice: Math.round(priceForMargin(eco(0, listOf(0)), marginPct)! / 1.1), position: 0 } });
     };
 
-    it('con competencia: la campaña en curso pasa de 10 % a lo que busca la base para quedar arriba del competidor, y se manda como cambio de precio', async () => {
+    it('con competencia: la campaña en curso pasa de 10 % a quedar arriba del competidor, y se manda como cambio de precio', async () => {
       const { generatePlan } = await import('@/lib/promo/plan');
       const { applyDue } = await import('@/lib/promo/apply');
       const { loadProductGrid } = await import('@/lib/promo/view');
@@ -1125,7 +1132,6 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
       expect(change.sought.marginPct).toBeGreaterThan(20.5);
       expect(change.sought.marginPct).toBeLessThan(21.2);
       expect(change.after!.price).toBe(priceForMargin(eco(0, listOf(0)), change.sought.marginPct)!);
-      expect(change.after!.marginPct).toBeGreaterThanOrEqual(change.sought.marginPct);
       // Solo mostrar no guarda nada.
       expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: itemId } })).repriceTo).toBeNull();
 
@@ -1134,53 +1140,77 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
       expect(Number((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: itemId } })).repriceTo)).toBe(change.after!.price);
       await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
       expect(sent).toContainEqual({ what: 'reprice', publicationId: flat, value: change.after!.price });
+      // La base también queda arriba del competidor, no en el techo.
+      const base = await db.promotionSlot.findFirstOrThrow({ where: { productId, layer: 'BASE' }, orderBy: { start: 'asc' } });
+      expect(Number(base.targetMarginPct)).toBe(change.sought.marginPct);
       // La grilla dice qué buscó la campaña y por qué.
       const grid = (await loadProductGrid(db, accountId, productId, now))!;
       expect(grid.columns.find((c) => c.group === 'DEAL:NAV')).toMatchObject({ targetWhy: 'COMPETITION', targetMarginPct: change.sought.marginPct });
     });
 
-    it('sin competencia que empuje: va a la receta, 25 %, o a lo más alto que acepte la campaña', async () => {
+    it('sin competencia: va al techo, 25 %, o a lo más alto que acepte la campaña', async () => {
       const { generatePlan } = await import('@/lib/promo/plan');
       await navidadAt10();
       const free = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
       const a = free.readjust!.find((r) => r.publicationId === flat)!;
-      expect(a).toMatchObject({ result: 'change', sought: { marginPct: 25, why: 'RECIPE' } });
+      expect(a).toMatchObject({ result: 'change', sought: { marginPct: 25, why: 'CEILING' } });
       expect(a.after!.price).toBe(priceForMargin(eco(0, listOf(0)), 25)!);
       // La campaña no acepta más que el precio que deja 20 %: va a ese, no queda afuera.
       const top = priceForMargin(eco(0, listOf(0)), 20)!;
       await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV' }, data: { maxPrice: top } });
       const capped = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
       const b = capped.readjust!.find((r) => r.publicationId === flat)!;
-      expect(b).toMatchObject({ result: 'change', sought: { marginPct: 25, why: 'RECIPE' }, after: { price: top } });
+      expect(b).toMatchObject({ result: 'change', sought: { marginPct: 25, why: 'CEILING' }, after: { price: top } });
       expect(b.after!.marginPct).toBeGreaterThanOrEqual(20);
       expect(b.after!.marginPct).toBeLessThan(25);
     });
 
-    it('con el competidor muy abajo sigue al piso: la base no pide más que la rentabilidad de los eventos', async () => {
+    it('con el competidor muy abajo va al piso de los eventos, 11 %', async () => {
       const { generatePlan } = await import('@/lib/promo/plan');
       await navidadAt10();
       await competitorAt(2);
       const r = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
-      expect(r.readjust!.find((x) => x.publicationId === flat)).toMatchObject({ result: 'same', sought: { marginPct: 10, why: 'FLOOR' } });
+      const c = r.readjust!.find((x) => x.publicationId === flat)!;
+      expect(c).toMatchObject({ result: 'change', sought: { marginPct: 11, why: 'FLOOR' } });
+      expect(c.after!.price).toBe(priceForMargin(eco(0, listOf(0)), 11)!);
     });
 
-    it('una campaña nueva que pide bajar más que la base: entra al tope solo si la competencia lo pide; si no, queda afuera con el motivo', async () => {
+    it('una campaña nueva que pide bajar más que el techo entra a lo más alto que acepte; si eso deja menos que el piso, queda afuera', async () => {
       const { generatePlan } = await import('@/lib/promo/plan');
-      // HOT SALE acepta como mucho el precio que deja 16 %.
+      await window();
+      // HOT SALE acepta como mucho el precio que deja 16 %: no llega al techo, pero deja más que el piso.
       await invite(flat, 0);
       await generatePlan(db, { accountId, productId, now });
       const slot = await db.promotionSlot.findFirstOrThrow({ where: { productId, group: 'DEAL:P-1' }, include: { items: true } });
-      expect(slot).toMatchObject({ targetWhy: 'RECIPE', strict: true });
-      expect(slot.items.find((i) => i.publicationId === flat)).toMatchObject({ state: 'OUT', reason: 'BELOW_BASE' });
-      // Con un competidor más barato y el producto siempre en los eventos, entra al tope de la campaña.
-      await competitorAt(20.85);
-      await generatePlan(db, { accountId, productId, now });
-      const fight = await db.promotionSlot.findFirstOrThrow({ where: { productId, group: 'DEAL:P-1' }, include: { items: true } });
-      expect(fight).toMatchObject({ targetWhy: 'COMPETITION', strict: false });
-      const item = fight.items.find((i) => i.publicationId === flat)!;
+      expect(slot).toMatchObject({ targetWhy: 'CEILING', strict: false });
+      expect(Number(slot.targetMarginPct)).toBe(25);
+      const item = slot.items.find((i) => i.publicationId === flat)!;
       expect(item).toMatchObject({ state: 'PLANNED', capped: true });
       expect(Number(item.marginPct)).toBeGreaterThanOrEqual(16);
-      expect(Number(item.marginPct)).toBeLessThan(20);
+      expect(Number(item.marginPct)).toBeLessThan(17);
+      // Si el tope de la campaña deja 8 %, menos que el piso de 11 % de los eventos, no se inscribe.
+      await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:P-1' }, data: { maxPrice: priceForMargin(eco(0, listOf(0)), 8)! } });
+      await generatePlan(db, { accountId, productId, now });
+      const low = await db.promotionSlotItem.findFirstOrThrow({ where: { slotId: slot.id, publicationId: flat } });
+      expect(low).toMatchObject({ state: 'OUT', reason: 'BELOW_FLOOR' });
+      expect(low.reasonText).toContain('menos que el piso de 11 %');
+    });
+
+    it('la relámpago también mira a la competencia, y nunca baja de su piso de 5 %', async () => {
+      const { generatePlan } = await import('@/lib/promo/plan');
+      await window();
+      await competitorAt(9);
+      await db.channelPromotionItem.create({
+        data: { publicationId: flat, group: 'LIGHTNING:R-9', ref: JSON.stringify(['LIGHTNING', 'R-9', null]), type: 'LIGHTNING', name: 'Relámpago', kind: 'Oferta relámpago', status: 'invited', join: 'price', start: day(2), finish: new Date(day(2).getTime() + 6 * 3_600_000), maxPrice: listOf(0) - 1, minPrice: 1000, listPrice: listOf(0), stockMin: 1, seenAt: now },
+      });
+      await generatePlan(db, { accountId, productId, now });
+      const slots = await db.promotionSlot.findMany({ where: { productId }, orderBy: { start: 'asc' } });
+      // La base frena en su piso, 11 %; el pico sigue al competidor hasta 9 %, entre su piso de 5 % y el techo.
+      expect(Number(slots.find((x) => x.layer === 'BASE')!.targetMarginPct)).toBe(11);
+      const peak = slots.find((x) => x.layer === 'PEAK')!;
+      expect(peak).toMatchObject({ targetWhy: 'COMPETITION' });
+      expect(Number(peak.targetMarginPct)).toBeGreaterThan(8.5);
+      expect(Number(peak.targetMarginPct)).toBeLessThan(9.5);
     });
   });
 });

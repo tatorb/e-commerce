@@ -206,25 +206,21 @@ describe.skipIf(!url)('promociones en la base', () => {
     const slots = await db.promotionSlot.findMany({ orderBy: { start: 'asc' }, include: { items: true } });
     const event = slots.find((s) => s.layer === 'EVENT')!;
     expect(event).toMatchObject({ kind: 'CAMPAIGN', group: 'DEAL:P-1', name: 'HOT SALE', source: 'PLAN' });
-    // La campaña busca lo mismo que la base de ese momento, la de la receta: 25 %. Su tope deja 16 % o menos, así que
-    // ninguna entra: no hay competencia que pida bajar más que la base.
-    expect(event).toMatchObject({ targetWhy: 'RECIPE', strict: true });
-    expect(Number(event.targetMarginPct)).toBe(25);
+    // La campaña busca el techo de la cuenta, 15 %. Si su tope deja menos, entra al tope mientras deje el piso.
+    expect(event).toMatchObject({ targetWhy: 'CEILING', strict: false });
+    expect(Number(event.targetMarginPct)).toBe(15);
     expect(event.items).toHaveLength(12);
-    expect(event.items.filter((i) => i.state === 'PLANNED')).toHaveLength(0);
-    const sinCuotas = event.items.find((i) => i.publicationId === ids.MLA100)!;
-    expect(sinCuotas).toMatchObject({ state: 'OUT', reason: 'BELOW_BASE' });
-    expect(sinCuotas.reasonText).toContain('menos que el 25 % que busca la base del producto');
+    expect(event.items.filter((i) => i.state === 'PLANNED')).toHaveLength(8);
     expect(event.items.find((i) => i.publicationId === ids.MLA112)).toMatchObject({ state: 'OUT', reason: 'BELOW_FLOOR' });
-    // La base: tramos de 14 días con el descuento propio, escalonados hacia el evento.
+    // La base: tramos de 14 días con el descuento propio, al techo de la cuenta.
     const base = slots.filter((s) => s.layer === 'BASE');
     expect(base.length).toBeGreaterThan(4);
     expect(base[0].kind).toBe('OWN_DISCOUNT');
-    expect(Number(base[0].targetMarginPct)).toBe(18);
+    expect(Number(base[0].targetMarginPct)).toBe(15);
     const first = base[0].items.find((i) => i.publicationId === ids.MLA100)!;
     expect(first.state).toBe('PLANNED');
     expect(Number(first.discountPct)).toBeGreaterThanOrEqual(5);
-    expect(Number(first.marginPct)).toBeGreaterThanOrEqual(18);
+    expect(Number(first.marginPct)).toBeGreaterThanOrEqual(15);
 
     // Rearmar el mismo día no cambia nada.
     expect(await generatePlan(db, { accountId, productId, now })).toMatchObject({ created: 0, removed: 0, updated: 0 });

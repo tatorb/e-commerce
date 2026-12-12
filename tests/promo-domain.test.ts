@@ -153,19 +153,42 @@ describe('promociones: el almanaque', () => {
     expect(planSlots(input({ tags: NO_TAGS, campaigns: [deal] }))).toEqual([]);
   });
 
-  it('en crecimiento: base escalonada hacia el evento, el evento busca lo mismo que la base de ese momento, y los picos', () => {
+  it('la ventana: toda promoción busca el techo de la cuenta y solo baja por la competencia, nunca debajo del piso de su capa', () => {
     const slots = planSlots(input({ campaigns: [deal, lightning] }));
     const base = slots.filter((s) => s.layer === 'BASE');
     // Tramos de 14 días hasta el horizonte, sin huecos.
     expect(base[0].start).toEqual(today);
     for (let i = 1; i < base.length; i++) expect(base[i].start).toEqual(base[i - 1].finish);
     expect(base.at(-1)!.finish).toEqual(day(90));
-    // A 40 días del evento, 22 %; a 26 y a 12 días, 18 %; después del evento, 25 %.
-    expect(base.slice(0, 4).map((s) => s.targetMarginPct)).toEqual([22, 18, 18, 25]);
-    // El evento nunca deja menos que la base de ese momento: sin competencia que empuje, la de la receta. Y no entra con menos.
+    // Sin competencia, todo va al techo, 15 %: la base sin escalonar antes del evento, el evento y el pico.
+    expect([...new Set(base.map((s) => s.targetMarginPct))]).toEqual([15]);
     const event = slots.find((s) => s.layer === 'EVENT')!;
-    expect(event).toMatchObject({ kind: 'CAMPAIGN', group: 'DEAL:P1', eventId: 'e1', targetMarginPct: 25, why: 'RECIPE', strict: true });
-    expect(slots.find((s) => s.layer === 'PEAK')).toMatchObject({ group: 'LIGHTNING:P2', targetMarginPct: 15 });
+    // Si la campaña pide bajar más, entra a lo más alto que acepte: no queda afuera por eso.
+    expect(event).toMatchObject({ kind: 'CAMPAIGN', group: 'DEAL:P1', eventId: 'e1', targetMarginPct: 15, why: 'CEILING', strict: false });
+    expect(slots.find((s) => s.layer === 'PEAK')).toMatchObject({ group: 'LIGHTNING:P2', targetMarginPct: 15, why: 'CEILING' });
+    // El número de la receta de la etapa ya no cuenta: con otro techo, todo va a ese.
+    const at25 = planSlots(input({ campaigns: [deal, lightning], thresholds: { healthyMarginPct: 25, floorMarginPct: 10 } }));
+    expect([...new Set(at25.map((s) => s.targetMarginPct))]).toEqual([25]);
+
+    // Con Pelea por precio y un competidor más barato, las tres capas quedan a su margen sobre él, entre el piso y el techo.
+    const fight = { ...NO_TAGS, lifecycle: 'GROWING' as const, competition: 'PRICE_FIGHT' as const };
+    const pisos = { ...DEFAULT_RULES, floors: { basePct: 11, eventPct: 11, peakPct: null } };
+    const margins = (over: Partial<PlanInput>) => {
+      const list = planSlots(input({ campaigns: [deal, lightning], rules: pisos, thresholds: { healthyMarginPct: 25, floorMarginPct: 5 }, tags: fight, ...over }));
+      const of = (layer: string) => list.find((s) => s.layer === layer)!;
+      return [of('BASE').targetMarginPct, of('EVENT').targetMarginPct, of('EVENT').why, of('PEAK').targetMarginPct, of('PEAK').why];
+    };
+    expect(margins({ competitorMarginPct: 18 })).toEqual([18, 18, 'COMPETITION', 18, 'COMPETITION']);
+    // El competidor deja más que el techo: no hace falta bajar.
+    expect(margins({ competitorMarginPct: 28 })).toEqual([25, 25, 'CEILING', 25, 'CEILING']);
+    // Muy abajo: cada capa frena en su piso, 11 % la base y el evento y 5 % el pico.
+    expect(margins({ competitorMarginPct: 8 })).toEqual([11, 11, 'FLOOR', 8, 'COMPETITION']);
+    expect(margins({ competitorMarginPct: 2 })).toEqual([11, 11, 'FLOOR', 5, 'FLOOR']);
+    // Sin la etiqueta, la competencia no cuenta: al techo.
+    expect(margins({ competitorMarginPct: 18, tags: { ...NO_TAGS, lifecycle: 'GROWING' } })).toEqual([25, 25, 'CEILING', 25, 'CEILING']);
+    // Empujar baja 2,5 puntos en los picos aunque no haya competencia, sin pasar el piso.
+    expect(margins({ competitorMarginPct: null, tags: { ...NO_TAGS, lifecycle: 'GROWING', priority: 'PUSH' } })).toEqual([25, 25, 'CEILING', 22.5, 'CEILING']);
+    expect(margins({ competitorMarginPct: 6, tags: { ...fight, priority: 'PUSH' } })[3]).toBe(5);
   });
 
   it('nueva: eventos solo si ya vendió; madurada: sin base ni picos; a liquidar: picos y por cantidad', () => {
@@ -215,13 +238,13 @@ describe('promociones: el almanaque', () => {
   it('la competencia prende la base y fija cuánto baja', () => {
     // Madurada no lleva base, salvo que pelee por precio y el competidor esté más barato.
     const mature = { ...NO_TAGS, lifecycle: 'MATURE' as const, competition: 'PRICE_FIGHT' as const };
-    const fight = planSlots(input({ tags: mature, competitorMarginPct: 17, events: [] })).filter((s) => s.layer === 'BASE');
+    const fight = planSlots(input({ tags: mature, competitorMarginPct: 13, events: [] })).filter((s) => s.layer === 'BASE');
     expect(fight.length).toBeGreaterThan(0);
-    expect(fight[0]).toMatchObject({ targetMarginPct: 17, name: 'Descuento propio, para igualar a la competencia' });
+    expect(fight[0]).toMatchObject({ targetMarginPct: 13, name: 'Descuento propio, para igualar a la competencia' });
     // Nunca debajo del piso, aunque el competidor esté más abajo.
     expect(planSlots(input({ tags: mature, competitorMarginPct: 4, events: [] })).find((s) => s.layer === 'BASE')!.targetMarginPct).toBe(10);
     // Con margen sobre el competidor, el nombre dice a cuánto queda; si frena en el piso, también.
-    expect(planSlots(input({ tags: mature, competitorMarginPct: 17, competitorOverPct: 10, events: [] })).find((s) => s.layer === 'BASE')!.name).toBe('Descuento propio, para quedar 10 % arriba de la competencia');
+    expect(planSlots(input({ tags: mature, competitorMarginPct: 13, competitorOverPct: 10, events: [] })).find((s) => s.layer === 'BASE')!.name).toBe('Descuento propio, para quedar 10 % arriba de la competencia');
     expect(planSlots(input({ tags: mature, competitorMarginPct: 4, competitorOverPct: 10, events: [] })).find((s) => s.layer === 'BASE')!.name).toBe('Descuento propio, por la competencia: al piso de rentabilidad');
     // Si ya está más barata que el competidor, no hace falta base.
     expect(planSlots(input({ tags: mature, competitorMarginPct: 35, events: [] }))).toEqual([]);

@@ -171,7 +171,7 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
         }
       >
         <div className="grid gap-4 p-4 sm:grid-cols-2">
-          <Field label="Saludable" suffix="%" value={healthy} onChange={setHealthy} hint="Lo que busca una oferta cuando la receta no dice otra cosa: los eventos y los picos." />
+          <Field label="Techo" suffix="%" value={healthy} onChange={setHealthy} hint="Lo que busca toda promoción: el descuento propio, los eventos y los picos. Solo baja si la competencia (con Pelea por precio) o las reglas de la promoción en el canal no dejan llegar, nunca debajo del piso." />
           <Field label="Piso general" suffix="%" value={floor} onChange={setFloor} hint="El mínimo absoluto: ninguna oferta entra si deja menos. Si el tope del canal deja el piso o más, entra al tope; si no, queda afuera con el motivo." />
         </div>
         <div className="space-y-3 border-t p-4">
@@ -204,20 +204,14 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
           {LIFECYCLES.map((l) => {
             const r = recipes[l];
             return (
-              <div key={l} className="grid gap-x-4 gap-y-3 p-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
-                <p className="font-semibold sm:col-span-2 lg:col-span-4">{LIFECYCLE_LABEL[l]}</p>
+              <div key={l} className="grid gap-x-4 gap-y-3 p-4 text-sm sm:grid-cols-3">
+                <p className="font-semibold sm:col-span-3">{LIFECYCLE_LABEL[l]}</p>
                 <div className="space-y-2">
                   <label className="flex items-center gap-2">
                     <input type="checkbox" className="h-4 w-4 accent-[hsl(var(--primary))]" checked={r.base} onChange={(e) => setRecipe(l, { base: e.target.checked })} />
                     <span className="font-medium">Base, con el descuento propio</span>
                   </label>
-                  <Field label="Rentabilidad de la base" suffix="%" value={r.baseMarginPct} onChange={(v) => setRecipe(l, { baseMarginPct: v })} />
                 </div>
-                <label className="space-y-1">
-                  <span className="block font-medium">Escalones hacia el evento</span>
-                  <Input value={r.steps} placeholder="60:22, 30:18" onChange={(e) => setRecipe(l, { steps: e.target.value })} />
-                  <span className="block text-xs text-muted-foreground">Días antes y rentabilidad, separados por coma. 60:22 es 22 % cuando faltan 60 días o menos.</span>
-                </label>
                 <div className="space-y-2">
                   <label className="space-y-1">
                     <span className="block font-medium">Eventos del canal</span>
@@ -227,14 +221,12 @@ export function RulesForm({ accountSlug, thresholds, rules, paused }: { accountS
                       <option value="never">Nunca</option>
                     </select>
                   </label>
-                  <Field label="Rentabilidad en eventos" suffix="%" value={r.eventMarginPct} onChange={(v) => setRecipe(l, { eventMarginPct: v })} />
                 </div>
                 <div className="space-y-2">
                   <label className="flex items-center gap-2">
                     <input type="checkbox" className="h-4 w-4 accent-[hsl(var(--primary))]" checked={r.peaks} onChange={(e) => setRecipe(l, { peaks: e.target.checked })} />
                     <span className="font-medium">Picos: relámpago y oferta del día</span>
                   </label>
-                  <Field label="Rentabilidad en picos" suffix="%" value={r.peakMarginPct} onChange={(v) => setRecipe(l, { peakMarginPct: v })} />
                   <label className="flex items-center gap-2">
                     <input type="checkbox" className="h-4 w-4 accent-[hsl(var(--primary))]" checked={r.volume} onChange={(e) => setRecipe(l, { volume: e.target.checked })} />
                     <span className="font-medium">Descuento por cantidad</span>
