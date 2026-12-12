@@ -153,7 +153,7 @@ describe('promociones: el almanaque', () => {
     expect(planSlots(input({ tags: NO_TAGS, campaigns: [deal] }))).toEqual([]);
   });
 
-  it('en crecimiento: base escalonada hacia el evento, evento a lo saludable y los picos', () => {
+  it('en crecimiento: base escalonada hacia el evento, el evento busca lo mismo que la base de ese momento, y los picos', () => {
     const slots = planSlots(input({ campaigns: [deal, lightning] }));
     const base = slots.filter((s) => s.layer === 'BASE');
     // Tramos de 14 días hasta el horizonte, sin huecos.
@@ -162,10 +162,9 @@ describe('promociones: el almanaque', () => {
     expect(base.at(-1)!.finish).toEqual(day(90));
     // A 40 días del evento, 22 %; a 26 y a 12 días, 18 %; después del evento, 25 %.
     expect(base.slice(0, 4).map((s) => s.targetMarginPct)).toEqual([22, 18, 18, 25]);
-    // El evento va a lo saludable, y la base que lleva a él deja más.
+    // El evento nunca deja menos que la base de ese momento: sin competencia que empuje, la de la receta. Y no entra con menos.
     const event = slots.find((s) => s.layer === 'EVENT')!;
-    expect(event).toMatchObject({ kind: 'CAMPAIGN', group: 'DEAL:P1', eventId: 'e1', targetMarginPct: 15 });
-    expect(Math.min(...base.slice(0, 3).map((s) => s.targetMarginPct))).toBeGreaterThan(event.targetMarginPct);
+    expect(event).toMatchObject({ kind: 'CAMPAIGN', group: 'DEAL:P1', eventId: 'e1', targetMarginPct: 25, why: 'RECIPE', strict: true });
     expect(slots.find((s) => s.layer === 'PEAK')).toMatchObject({ group: 'LIGHTNING:P2', targetMarginPct: 15 });
   });
 

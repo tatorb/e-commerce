@@ -20,7 +20,7 @@ export type OptionEconomics = {
   listPrice: number | null;
 };
 
-export const OUT_REASONS = ['NOT_INVITED', 'BELOW_FLOOR', 'FORBIDDEN', 'UNDER_REVIEW', 'LOW_STOCK', 'NO_COST', 'CHANNEL_ONLY', 'REJECTED', 'MANUAL', 'NOT_PUBLISHED', 'TOO_SMALL', 'OVER_CAP', 'FULL_PRICE'] as const;
+export const OUT_REASONS = ['NOT_INVITED', 'BELOW_FLOOR', 'FORBIDDEN', 'UNDER_REVIEW', 'LOW_STOCK', 'NO_COST', 'CHANNEL_ONLY', 'REJECTED', 'MANUAL', 'NOT_PUBLISHED', 'TOO_SMALL', 'OVER_CAP', 'FULL_PRICE', 'BELOW_BASE'] as const;
 export type OutReason = (typeof OUT_REASONS)[number];
 export const OUT_REASON_LABEL: Record<OutReason, string> = {
   NOT_INVITED: 'No invitada',
@@ -36,6 +36,7 @@ export const OUT_REASON_LABEL: Record<OutReason, string> = {
   TOO_SMALL: 'Descuento menor al mínimo',
   OVER_CAP: 'Supera el tope de descuento',
   FULL_PRICE: 'Precio lleno',
+  BELOW_BASE: 'Deja menos que la base',
 };
 
 export type Decision =
@@ -85,7 +86,14 @@ export type Invite = {
  * Una campaña del canal. target: la rentabilidad que busca la franja; floor:
  * el piso. La que ya está adentro o anotada sigue adentro, con lo que deja.
  */
-export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | null; targetMarginPct: number; floorMarginPct: number; below?: number | null; maxDiscountPct?: number | null }): Decision {
+// Cuánto puede quedar debajo de lo buscado una campaña que no admite menos, por el redondeo del precio a pesos.
+const STRICT_SLACK_PCT = 0.5;
+
+/**
+ * strict: la campaña no entra dejando menos que lo buscado (lo que busca la base del producto). Si el precio más
+ * alto que acepta el canal deja menos que eso, queda afuera con el motivo.
+ */
+export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | null; targetMarginPct: number; floorMarginPct: number; below?: number | null; maxDiscountPct?: number | null; strict?: boolean }): Decision {
   const { eco, invite } = args;
   if (!invite) return { in: false, reason: 'NOT_INVITED', text: 'El canal no la invita a esta campaña.', price: null, marginPct: null };
   const listPrice = invite.listPrice ?? eco.listPrice;
@@ -99,6 +107,13 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
     text: `Supera el tope de descuento: el comprador pagaría ${formatPrice(price)} y con el tope de ${pctText(cap!)} no puede bajar de ${formatPrice(lowest!)}.`,
     price,
     marginPct: at(price) === null ? null : round2(at(price)!),
+  });
+  const belowBase = (price: number, margin: number, where: string): Decision => ({
+    in: false,
+    reason: 'BELOW_BASE',
+    text: `${where}, ${formatPrice(price)}, deja ${pctText(margin)}: menos que el ${pctText(args.targetMarginPct)} que busca la base del producto. Queda afuera.`,
+    price,
+    marginPct: round2(margin),
   });
   if (invite.status !== 'invited') {
     const margin = invite.price !== null ? at(invite.price) : null;
@@ -126,6 +141,7 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
     if (margin < args.floorMarginPct) {
       return { in: false, reason: 'BELOW_FLOOR', text: `Al precio del canal, ${formatPrice(invite.price)}, deja ${pctText(margin)}: menos que el piso de ${pctText(args.floorMarginPct)}.`, price: invite.price, marginPct: round2(margin) };
     }
+    if (args.strict && margin < args.targetMarginPct - STRICT_SLACK_PCT) return belowBase(invite.price, margin, 'Al precio del canal');
     return { in: true, capped: margin < args.targetMarginPct, price: invite.price, discountPct: null, marginPct: round2(margin), note: null };
   }
   // Sin la ventana de precios del canal no se puede saber de antemano si lo acepta: no se manda a ciegas.
@@ -155,6 +171,7 @@ export function decideCampaign(args: { eco: OptionEconomics; invite: Invite | nu
     const why = under <= (invite.maxPrice ?? Infinity) && Number.isFinite(under) ? `Tiene que quedar por debajo de lo que el comprador paga hoy; a ${formatPrice(price)}` : `Al tope del canal, ${formatPrice(price)},`;
     return { in: false, reason: 'BELOW_FLOOR', text: `${why} deja ${pctText(margin)}: menos que el piso de ${pctText(args.floorMarginPct)}.`, price, marginPct: round2(margin) };
   }
+  if (args.strict && margin < args.targetMarginPct - STRICT_SLACK_PCT) return belowBase(price, margin, 'Al precio más alto que acepta la campaña');
   return { in: true, capped: true, price, discountPct: null, marginPct: round2(margin), note: `Entra al tope del canal: deja ${pctText(margin)}.` };
 }
 

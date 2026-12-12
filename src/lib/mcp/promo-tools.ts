@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { layerFloor, type LayerFloors, type PromoLayer } from '@/domain/promo/rules';
 import { planLabel } from '@/domain/pricing';
-import { EVENT_TIERS, EVENT_TIER_LABEL, hasNoEnd, LAYER_LABEL } from '@/domain/promo/plan';
+import { EVENT_TIERS, EVENT_TIER_LABEL, hasNoEnd, LAYER_LABEL, TARGET_WHY_LABEL, TARGET_WHY_TEXT } from '@/domain/promo/plan';
 import { COMPETITION_LABEL, LIFECYCLE_LABEL, OBJECTIVE_LABEL, PRIORITY_LABEL, tagsText, type Competition, type Lifecycle, type Priority, type PromoTags, type TagGroup } from '@/domain/promo/tags';
 import { applyDue, confirmBigDiscounts, dueActions, failedDiscountSwaps, pendingConfirmations, putBack, takeOut, type AppliedAction, type DueAction } from '@/lib/promo/apply';
 import { BIG_DISCOUNT_PCT, brandKey, paramsProblem, patchParams, readParams, type ParamsPatch, type PromoParams, type ResolvedParams } from '@/domain/promo/params';
@@ -117,6 +117,7 @@ function columnOut(grid: ProductGrid, c: GridColumn, account: AccountRef, detail
     desde: when(c.start, account),
     hasta: when(c.finish, account),
     rentabilidad_buscada_pct: c.targetMarginPct,
+    ...(c.targetWhy ? { rentabilidad_buscada_por: TARGET_WHY_LABEL[c.targetWhy], rentabilidad_buscada_explicacion: TARGET_WHY_TEXT[c.targetWhy] } : {}),
     origen: c.source === 'PLAN' ? 'almanaque' : c.source === 'MANUAL' ? 'a_mano' : 'canal_sin_franja',
     ...(c.cancelled ? { no_va: true } : {}),
     ...(c.note ? { nota: c.note } : {}),
@@ -136,6 +137,8 @@ function columnOut(grid: ProductGrid, c: GridColumn, account: AccountRef, detail
               ...(cell.price !== null && o?.listPrice ? { descuento_sobre_el_publicado_pct: Math.round((1 - cell.price / o.listPrice) * 10_000) / 100 } : {}),
               ...(cell.confirm ? { espera_confirmacion: true } : {}),
               ...(cell.marginPct !== null ? { rentabilidad_pct: cell.marginPct } : {}),
+              // En una campaña del canal: lo que buscó para esta forma de cobro y de dónde sale.
+              ...(c.kind === 'CAMPAIGN' && c.layer === 'EVENT' && c.targetWhy ? { rentabilidad_buscada_pct: c.targetMarginPct, buscada_por: TARGET_WHY_LABEL[c.targetWhy] } : {}),
               ...(cell.text ? { motivo: cell.text } : {}),
               ...(cell.lastError ? { ultimo_error: cell.lastError } : {}),
             };
@@ -197,6 +200,7 @@ function previewOut(v: PlanPreview, account: AccountRef) {
       desde: when(s.start, account),
       hasta: hasNoEnd(s.finish) ? 'sin fin' : when(s.finish, account),
       rentabilidad_buscada_pct: s.targetMarginPct,
+      ...(s.why ? { rentabilidad_buscada_por: TARGET_WHY_LABEL[s.why] } : {}),
       que_pasaria: s.change === 'nueva' ? 'se crea' : s.change === 'cambia' ? 'cambia' : 'sigue como está',
       formas_de_cobro: s.items.map((i) => ({
         publicacion: i.externalId ?? i.publicationId,
@@ -218,7 +222,7 @@ const getPromotions = defineTool({
   section: 'promociones',
   title: 'Ver las promociones',
   description:
-    'Promociones de la cuenta, como la sección Promociones. Sin publicacion: la lista de productos con publicaciones en el canal, cada uno con sus etiquetas (ciclo de vida, competencia, control de stock, prioridad), su objetivo y cuántas formas de cobro tiene adentro, por entrar, afuera y con error, con filtros. Con publicacion: el producto de esa publicación, con la grilla de medidas por formas de cobro (cada forma de cobro es una publicación con su código, su precio de hoy y lo que deja hoy) y, por cada franja del almanaque y cada campaña del canal, qué pasa en cada casillero: adentro, por entrar, al tope o afuera y por qué (no invitada, bajo el piso, prohibida, en revisión, poco stock, sin costo), con el precio para el comprador y la rentabilidad que deja; y la bitácora. parametros: los parámetros de promoción que valen para el producto (tope de descuento sobre el precio publicado, rentabilidad saludable, piso y precio lleno) y de qué nivel sale cada uno (producto, marca o cuenta); parametros_guardados: lo cargado en cada nivel. Se cambian con set_promotion_params. Un casillero con espera_confirmacion es un descuento grande que no se manda hasta confirmarlo. La rentabilidad es sobre el costo, por forma de cobro, con el costo de sus cuotas. Las invitaciones salen de la copia que la app lee del canal: invitaciones_leidas dice de cuándo es; para leerlas de nuevo, review_invitations.',
+    'Promociones de la cuenta, como la sección Promociones. Sin publicacion: la lista de productos con publicaciones en el canal, cada uno con sus etiquetas (ciclo de vida, competencia, control de stock, prioridad), su objetivo y cuántas formas de cobro tiene adentro, por entrar, afuera y con error, con filtros. Con publicacion: el producto de esa publicación, con la grilla de medidas por formas de cobro (cada forma de cobro es una publicación con su código, su precio de hoy y lo que deja hoy) y, por cada franja del almanaque y cada campaña del canal, qué pasa en cada casillero: adentro, por entrar, al tope o afuera y por qué (no invitada, bajo el piso, prohibida, en revisión, poco stock, sin costo), con el precio para el comprador y la rentabilidad que deja; y la bitácora. parametros: los parámetros de promoción que valen para el producto (tope de descuento sobre el precio publicado, rentabilidad saludable, piso y precio lleno) y de qué nivel sale cada uno (producto, marca o cuenta); parametros_guardados: lo cargado en cada nivel. Se cambian con set_promotion_params. Un casillero con espera_confirmacion es un descuento grande que no se manda hasta confirmarlo. La rentabilidad es sobre el costo, por forma de cobro, con el costo de sus cuotas. Las invitaciones salen de la copia que la app lee del canal: invitaciones_leidas dice de cuándo es; para leerlas de nuevo, review_invitations. En las campañas del canal, cada franja y cada casillero dicen la rentabilidad que buscó (rentabilidad_buscada_pct) y de dónde sale (buscada_por): competencia o receta cuando sigue a lo que busca la base del producto, piso cuando vale la rentabilidad de los eventos. Una campaña nunca busca menos que la base; si pide bajar más que eso, la forma de cobro queda afuera (deja menos que la base), salvo que el producto vaya siempre a los eventos y la competencia lo pida.',
   input: z.object({
     cuenta: accountArg,
     publicacion: z.string().min(1).optional().describe('Una publicación del producto: su id en la app, su código en el canal o su link.'),
@@ -738,7 +742,7 @@ const generate = defineTool({
       .describe('true = si la franja base que ya está prendida quedaría con otra rentabilidad con las reglas de ahora, la corta y arranca otra desde este momento, para que el precio nuevo valga desde hoy. La app reemplaza el descuento en el canal en su próxima corrida. Sin esto, lo que ya empezó no se toca.'),
     reajustar_eventos: z
       .preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() === 'true' : v), z.boolean().optional())
-      .describe('true = mira también los eventos en curso: las formas de cobro que ya están adentro de una campaña del canal y que, con el piso de los eventos, el tope de descuento, el costo y las reglas de ahora, tendrían otro precio. En la campaña tradicional (DEAL) la app le cambia el precio sin sacarla, en su próxima corrida. En las co-fondeadas, las co-fondeadas automáticas y los precios competitivos el precio lo pone el canal y no se puede cambiar: no se tocan, y se dice cuánto dejan. La relámpago y la oferta del día tampoco se tocan. No toca lo armado o decidido a mano. Adentro de la campaña el canal deja de informar entre qué precios acepta: la app usa el rango de la invitación de esa publicación o el de otra publicación del producto en la misma campaña. Si no hay ninguno, solo manda el reajuste cuando sube el precio para el comprador y deja por lo menos 5 % de descuento (sin_rango_informado en el detalle): nunca baja el precio sin conocer el rango. El reajuste corre solo cuando se pide acá: ni la corrida automática ni lo_que_toca lo calculan por su cuenta, solo mandan lo que este pedido dejó anotado. Un reajuste que deja más de 20 % de descuento en un producto sin tope espera confirmación. Con solo_mostrar, devuelve en eventos_en_curso cada una con el precio de antes y el de después, sin guardar nada.'),
+      .describe('true = mira también los eventos en curso: las formas de cobro que ya están adentro de una campaña del canal y que, con lo que busca hoy la base del producto (quedar arriba del competidor más barato, o la receta si no hay competencia que empuje; nunca menos que la rentabilidad de los eventos), el tope de descuento, el costo y las reglas de ahora, tendrían otro precio. Si la campaña no acepta un precio tan alto, va a lo más alto que acepte. En la campaña tradicional (DEAL) la app le cambia el precio sin sacarla, en su próxima corrida. En las co-fondeadas, las co-fondeadas automáticas y los precios competitivos el precio lo pone el canal y no se puede cambiar: no se tocan, y se dice cuánto dejan. La relámpago y la oferta del día tampoco se tocan. No toca lo armado o decidido a mano. Adentro de la campaña el canal deja de informar entre qué precios acepta: la app usa el rango de la invitación de esa publicación o el de otra publicación del producto en la misma campaña. Si no hay ninguno, solo manda el reajuste cuando sube el precio para el comprador y deja por lo menos 5 % de descuento (sin_rango_informado en el detalle): nunca baja el precio sin conocer el rango. El reajuste corre solo cuando se pide acá: ni la corrida automática ni lo_que_toca lo calculan por su cuenta, solo mandan lo que este pedido dejó anotado. Un reajuste que deja más de 20 % de descuento en un producto sin tope espera confirmación. Con solo_mostrar, devuelve en eventos_en_curso cada una con el precio de antes y el de después, sin guardar nada.'),
     desde: z.coerce.number().int().min(0).optional().describe('Cuántos productos saltear, para seguir cuando no entraron todos. Con solo_mostrar hace falta: sin guardar, la lista no avanza sola.'),
   }),
   readOnly: false,
@@ -786,6 +790,8 @@ const generate = defineTool({
                     que_pasa: x.result === 'change' ? 'se le cambia el precio, sin sacarla' : 'no se toca',
                     precio_de_antes: x.before.price,
                     rentabilidad_de_antes_pct: x.before.marginPct,
+                    rentabilidad_buscada_pct: x.sought.marginPct,
+                    ...(x.sought.why ? { buscada_por: TARGET_WHY_LABEL[x.sought.why] } : {}),
                     ...(x.after ? { precio_de_despues: x.after.price, rentabilidad_de_despues_pct: x.after.marginPct } : {}),
                     ...(x.confirm ? { espera_confirmacion: true } : {}),
                     ...(x.result === 'change' ? (x.range === 'sin rango' ? { sin_rango_informado: true } : x.range !== 'canal' ? { rango_tomado_de: x.range === 'invitación' ? 'la invitación de esta publicación' : 'otra publicación del producto en la misma campaña' } : {}) : {}),

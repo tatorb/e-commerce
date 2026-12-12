@@ -478,7 +478,8 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     const { applyDue, dueActions } = await import('@/lib/promo/apply');
     const { savePromoSettings } = await import('@/lib/promo/settings');
     const { saveAccountParams } = await import('@/lib/promo/params');
-    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 20, floorMarginPct: 10, rules: { recipes: { GROWING: { eventMarginPct: 10 } } } });
+    // Sin base en la receta: el evento busca la rentabilidad de los eventos.
+    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 20, floorMarginPct: 10, rules: { recipes: { GROWING: { eventMarginPct: 10, base: false } } } });
     await saveAccountParams(db, { accountId, patch: { maxDiscountPct: 45 }, userId: null });
     // NAVIDAD, tradicional, ya empezó: la forma sin cuotas entra al 10 %.
     await db.channelPromotionItem.create({
@@ -1079,5 +1080,107 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     } finally {
       clock.mockRestore();
     }
+  });
+
+  // Una campaña del canal nunca deja menos que lo que busca la base del producto. Datos inventados, como los Dexco.
+  describe('la campaña sigue a la base', () => {
+    // NAVIDAD, tradicional, ya corriendo, con la forma sin cuotas adentro al 10 %: como entró con las reglas de antes.
+    const navidadAt10 = async (maxPrice: number | null = null) => {
+      const { generatePlan } = await import('@/lib/promo/plan');
+      const { applyDue } = await import('@/lib/promo/apply');
+      const { savePromoSettings } = await import('@/lib/promo/settings');
+      const { saveAccountParams } = await import('@/lib/promo/params');
+      await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 20, floorMarginPct: 10, rules: { recipes: { GROWING: { eventMarginPct: 10, base: false } } } });
+      await saveAccountParams(db, { accountId, patch: { maxDiscountPct: 45 }, userId: null });
+      await db.channelPromotionItem.create({
+        data: { publicationId: flat, group: 'DEAL:NAV', ref: JSON.stringify(['DEAL', 'NAV', null]), type: 'DEAL', name: 'NAVIDAD', kind: 'Campaña tradicional', status: 'invited', join: 'price', start: day(-1), finish: day(10), maxPrice: listOf(0) - 1, minPrice: 1000, listPrice: listOf(0), seenAt: now },
+      });
+      await generatePlan(db, { accountId, productId, now });
+      await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+      const slot = await db.promotionSlot.findFirstOrThrow({ where: { productId, group: 'DEAL:NAV' } });
+      const item = await db.promotionSlotItem.findFirstOrThrow({ where: { slotId: slot.id, publicationId: flat } });
+      const at10 = priceForMargin(eco(0, listOf(0)), 10)!;
+      expect(Number(item.price)).toBe(at10);
+      await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV' }, data: { status: 'active', price: item.price, ...(maxPrice !== null ? { maxPrice } : {}) } });
+      // La receta vuelve a llevar base: 25 % cuando no hay un evento por delante.
+      await savePromoSettings(db, { accountId, userId: null, rules: { recipes: { GROWING: { base: true } } } });
+      sent.length = 0;
+      return { slotId: slot.id, itemId: item.id, at10 };
+    };
+    // Un competidor que, con el 10 % por encima que piden las reglas, deja esa rentabilidad en la forma sin cuotas.
+    const competitorAt = async (marginPct: number) => {
+      await db.productPromotion.update({ where: { productId }, data: { competition: 'PRICE_FIGHT', manual: ['lifecycle', 'competition'] } });
+      await db.competitorListing.create({ data: { publicationId: flat, title: 'El más barato', listPrice: Math.round(priceForMargin(eco(0, listOf(0)), marginPct)! / 1.1), position: 0 } });
+    };
+
+    it('con competencia: la campaña en curso pasa de 10 % a lo que busca la base para quedar arriba del competidor, y se manda como cambio de precio', async () => {
+      const { generatePlan } = await import('@/lib/promo/plan');
+      const { applyDue } = await import('@/lib/promo/apply');
+      const { loadProductGrid } = await import('@/lib/promo/view');
+      const { slotId, itemId, at10 } = await navidadAt10();
+      await competitorAt(20.85);
+      const preview = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
+      const change = preview.readjust!.find((r) => r.publicationId === flat)!;
+      expect(change).toMatchObject({ result: 'change', type: 'DEAL', before: { price: at10 }, confirm: false, sought: { why: 'COMPETITION' } });
+      expect(change.sought.marginPct).toBeGreaterThan(20.5);
+      expect(change.sought.marginPct).toBeLessThan(21.2);
+      expect(change.after!.price).toBe(priceForMargin(eco(0, listOf(0)), change.sought.marginPct)!);
+      expect(change.after!.marginPct).toBeGreaterThanOrEqual(change.sought.marginPct);
+      // Solo mostrar no guarda nada.
+      expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: itemId } })).repriceTo).toBeNull();
+
+      await generatePlan(db, { accountId, productId, now, readjustEvents: true });
+      expect(await db.promotionSlot.findUniqueOrThrow({ where: { id: slotId } })).toMatchObject({ targetWhy: 'COMPETITION', strict: false });
+      expect(Number((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: itemId } })).repriceTo)).toBe(change.after!.price);
+      await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+      expect(sent).toContainEqual({ what: 'reprice', publicationId: flat, value: change.after!.price });
+      // La grilla dice qué buscó la campaña y por qué.
+      const grid = (await loadProductGrid(db, accountId, productId, now))!;
+      expect(grid.columns.find((c) => c.group === 'DEAL:NAV')).toMatchObject({ targetWhy: 'COMPETITION', targetMarginPct: change.sought.marginPct });
+    });
+
+    it('sin competencia que empuje: va a la receta, 25 %, o a lo más alto que acepte la campaña', async () => {
+      const { generatePlan } = await import('@/lib/promo/plan');
+      await navidadAt10();
+      const free = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
+      const a = free.readjust!.find((r) => r.publicationId === flat)!;
+      expect(a).toMatchObject({ result: 'change', sought: { marginPct: 25, why: 'RECIPE' } });
+      expect(a.after!.price).toBe(priceForMargin(eco(0, listOf(0)), 25)!);
+      // La campaña no acepta más que el precio que deja 20 %: va a ese, no queda afuera.
+      const top = priceForMargin(eco(0, listOf(0)), 20)!;
+      await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV' }, data: { maxPrice: top } });
+      const capped = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
+      const b = capped.readjust!.find((r) => r.publicationId === flat)!;
+      expect(b).toMatchObject({ result: 'change', sought: { marginPct: 25, why: 'RECIPE' }, after: { price: top } });
+      expect(b.after!.marginPct).toBeGreaterThanOrEqual(20);
+      expect(b.after!.marginPct).toBeLessThan(25);
+    });
+
+    it('con el competidor muy abajo sigue al piso: la base no pide más que la rentabilidad de los eventos', async () => {
+      const { generatePlan } = await import('@/lib/promo/plan');
+      await navidadAt10();
+      await competitorAt(2);
+      const r = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
+      expect(r.readjust!.find((x) => x.publicationId === flat)).toMatchObject({ result: 'same', sought: { marginPct: 10, why: 'FLOOR' } });
+    });
+
+    it('una campaña nueva que pide bajar más que la base: entra al tope solo si la competencia lo pide; si no, queda afuera con el motivo', async () => {
+      const { generatePlan } = await import('@/lib/promo/plan');
+      // HOT SALE acepta como mucho el precio que deja 16 %.
+      await invite(flat, 0);
+      await generatePlan(db, { accountId, productId, now });
+      const slot = await db.promotionSlot.findFirstOrThrow({ where: { productId, group: 'DEAL:P-1' }, include: { items: true } });
+      expect(slot).toMatchObject({ targetWhy: 'RECIPE', strict: true });
+      expect(slot.items.find((i) => i.publicationId === flat)).toMatchObject({ state: 'OUT', reason: 'BELOW_BASE' });
+      // Con un competidor más barato y el producto siempre en los eventos, entra al tope de la campaña.
+      await competitorAt(20.85);
+      await generatePlan(db, { accountId, productId, now });
+      const fight = await db.promotionSlot.findFirstOrThrow({ where: { productId, group: 'DEAL:P-1' }, include: { items: true } });
+      expect(fight).toMatchObject({ targetWhy: 'COMPETITION', strict: false });
+      const item = fight.items.find((i) => i.publicationId === flat)!;
+      expect(item).toMatchObject({ state: 'PLANNED', capped: true });
+      expect(Number(item.marginPct)).toBeGreaterThanOrEqual(16);
+      expect(Number(item.marginPct)).toBeLessThan(20);
+    });
   });
 });

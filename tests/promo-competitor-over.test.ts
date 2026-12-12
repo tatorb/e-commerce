@@ -7,7 +7,7 @@ import type { ProductPromo } from '@/lib/promo/product';
 // Datos inventados.
 const params = { channelFeePct: 14, taxesPct: 5, vatRatePct: 21, installmentsLowPct: 5, installments3Pct: 8, installments6Pct: 13, installments9Pct: 17, installments12Pct: 21, adsPct: 0, returnsPct: 0, shipping: 5000, packaging: 0, minMarginPct: 15, targetMarginPct: 30 };
 const eco: OptionEconomics = { cost: 50_000, params, plan: 0, listPrice: 120_000 };
-const promo = (brand: string) => ({ brand, competitor: { price: 90_000, seller: 'Otro', surveyedAt: null }, options: [{ plan: 0, eco }] }) as unknown as ProductPromo;
+const promo = (brand: string) => ({ brand, competitor: { price: 90_000, seller: 'Otro', surveyedAt: null }, options: [{ plan: 0, eco }], params: { fullPrice: { value: false } } }) as unknown as ProductPromo;
 
 describe('el margen sobre el competidor en Pelea por precio', () => {
   it('la rentabilidad buscada sale del competidor más el margen, no de igualarlo', () => {

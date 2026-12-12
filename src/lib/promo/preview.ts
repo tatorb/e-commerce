@@ -43,6 +43,7 @@ export type PreviewSlot = {
   start: Date;
   finish: Date;
   targetMarginPct: number;
+  why: PlannedSlot['why'];
   items: PreviewItem[];
 };
 
@@ -124,7 +125,7 @@ export async function previewPlan(db: Db, args: { accountId: string; productId: 
   for (const r of rows) {
     if (diff.remove.includes(r.id) || r.cancelled) continue;
     const u = diff.update.find((x) => x.id === r.id);
-    const before: PlannedSlot = { layer: r.layer as Layer, kind: r.kind as SlotKind, group: r.group, name: r.name, eventId: r.eventId, start: r.start, finish: r.finish, targetMarginPct: Number(r.targetMarginPct) };
+    const before: PlannedSlot = { layer: r.layer as Layer, kind: r.kind as SlotKind, group: r.group, name: r.name, eventId: r.eventId, start: r.start, finish: r.finish, targetMarginPct: Number(r.targetMarginPct), why: r.targetWhy as PlannedSlot['why'], strict: r.strict };
     const changed = u && (u.slot.start.getTime() !== r.start.getTime() || u.slot.finish.getTime() !== r.finish.getTime() || u.slot.targetMarginPct !== Number(r.targetMarginPct));
     const slot = u ? u.slot : before;
     stored.set(slot, r);
@@ -157,7 +158,7 @@ export async function previewPlan(db: Db, args: { accountId: string; productId: 
           big: prev.confirmNeeded && prev.state === 'PLANNED',
         }];
       }
-      const d = decideItem({ slot: { kind: slot.kind, group: slot.group, targetMarginPct: slot.targetMarginPct, layer: slot.layer }, option: o, promo: promo!, settings });
+      const d = decideItem({ slot: { kind: slot.kind, group: slot.group, targetMarginPct: slot.targetMarginPct, layer: slot.layer, strict: slot.strict }, option: o, promo: promo!, settings });
       const inside = d.state !== 'OUT';
       // Lo que la persona ya confirmó a ese precio o a uno más bajo no vuelve a esperar confirmación.
       const confirmed = prev?.confirmedPrice != null && d.price !== null && d.price >= Number(prev.confirmedPrice);
@@ -177,7 +178,7 @@ export async function previewPlan(db: Db, args: { accountId: string; productId: 
       }];
     });
     result.toConfirm += items.filter((i) => i.big).length;
-    result.slots.push({ change, layer: slot.layer, kind: slot.kind, group: slot.group, name: slot.name, start: slot.start, finish: slot.finish, targetMarginPct: slot.targetMarginPct, items });
+    result.slots.push({ change, layer: slot.layer, kind: slot.kind, group: slot.group, name: slot.name, start: slot.start, finish: slot.finish, targetMarginPct: slot.targetMarginPct, why: slot.why ?? null, items });
   }
   return result;
 }

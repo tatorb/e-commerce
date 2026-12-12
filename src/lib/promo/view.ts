@@ -1,7 +1,7 @@
 import type { PrismaClient } from '@/generated/prisma/client';
 import { planLabel } from '@/domain/pricing';
 import { marginAt, OUT_REASON_LABEL, type OptionEconomics, type OutReason } from '@/domain/promo/entry';
-import { layerOfType, type Layer, type SlotKind } from '@/domain/promo/plan';
+import { layerOfType, type Layer, type SlotKind, type TargetWhy } from '@/domain/promo/plan';
 import { objectiveOf, type Mode, type Objective, type PromoTags, type TagGroup } from '@/domain/promo/tags';
 import type { Calc } from '@/domain/promo/quote';
 import { calcOf } from './enroll';
@@ -46,6 +46,8 @@ export type GridColumn = {
   start: Date | null;
   finish: Date | null;
   targetMarginPct: number;
+  // En una campaña del canal, de dónde sale esa rentabilidad. Null: no es una campaña o todavía no se rearmó.
+  targetWhy: TargetWhy | null;
   // PLAN, MANUAL, o CHANNEL si todavía no está en el almanaque.
   source: 'PLAN' | 'MANUAL' | 'CHANNEL';
   cancelled: boolean;
@@ -175,6 +177,7 @@ export async function loadProductGrid(db: Db, accountId: string, productId: stri
       start: s.start,
       finish: s.finish,
       targetMarginPct: Number(s.targetMarginPct),
+      targetWhy: (s.targetWhy as TargetWhy | null) ?? null,
       source: s.source === 'MANUAL' ? 'MANUAL' : 'PLAN',
       cancelled: s.cancelled,
       note: s.note,
@@ -208,6 +211,7 @@ export async function loadProductGrid(db: Db, accountId: string, productId: stri
       start: starts.length > 0 ? new Date(Math.min(...starts.map((d) => d.getTime()))) : null,
       finish: finishes.length > 0 ? new Date(Math.max(...finishes.map((d) => d.getTime()))) : null,
       targetMarginPct: target,
+      targetWhy: null,
       source: 'CHANNEL',
       cancelled: false,
       note: null,

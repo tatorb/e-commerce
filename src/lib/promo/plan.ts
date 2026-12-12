@@ -2,7 +2,7 @@ import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { decideCampaign, decideOwnDiscount, decideVolume, marginAt, type Decision, type OutReason } from '@/domain/promo/entry';
 import { dealPrice } from '@/domain/promotions';
 import { formatPrice } from '@/domain/money';
-import { diffSlots, hasNoEnd, planSlots, type CalendarEvent, type ChannelCampaignInfo, type EventTier, type ExistingSlot, type Layer, type PlannedSlot, type SlotKind } from '@/domain/promo/plan';
+import { diffSlots, eventTargets, hasNoEnd, planSlots, type CalendarEvent, type ChannelCampaignInfo, type EventTier, type ExistingSlot, type Layer, type PlannedSlot, type SlotKind } from '@/domain/promo/plan';
 import { competitorOverPct, layerFloor, type ClassifyRules } from '@/domain/promo/rules';
 import { unitsLast90 } from '@/lib/sales/units';
 import { loadProductPromo, type ProductPromo, type PromoOption, type StoredCampaign } from './product';
@@ -67,14 +67,16 @@ export function campaignInfos(campaigns: StoredCampaign[]): ChannelCampaignInfo[
  * Lo que deja quedar al margen sobre el competidor más barato que piden las reglas (por defecto, 10 % por encima)
  * y lo que deja hoy el precio publicado, medido en la forma sin cuotas.
  */
-export function competitorMargins(promo: ProductPromo, classify: ClassifyRules): { competitorMarginPct: number | null; listMarginPct: number | null; competitorOverPct: number } {
+export function competitorMargins(promo: ProductPromo, classify: ClassifyRules): { competitorMarginPct: number | null; listMarginPct: number | null; competitorOverPct: number; fullPrice: boolean } {
   const over = competitorOverPct(classify, promo.brand);
+  const fullPrice = promo.params.fullPrice.value;
   const flat = promo.options.find((o) => o.plan === 0 && o.eco.cost !== null && o.eco.listPrice !== null);
-  if (!flat) return { competitorMarginPct: null, listMarginPct: null, competitorOverPct: over };
+  if (!flat) return { competitorMarginPct: null, listMarginPct: null, competitorOverPct: over, fullPrice };
   return {
     competitorMarginPct: promo.competitor ? marginAt(flat.eco, Math.round(promo.competitor.price * (1 + over / 100))) : null,
     listMarginPct: marginAt(flat.eco, flat.eco.listPrice!),
     competitorOverPct: over,
+    fullPrice,
   };
 }
 
@@ -117,7 +119,8 @@ const out = (o: PromoOption, reason: OutReason, text: string): ItemDecision => (
  */
 export function decideItem(args: {
   // layer: la capa de la franja, para saber qué piso le vale. Sin capa, el piso general.
-  slot: { kind: SlotKind; group: string | null; targetMarginPct: number; layer?: Layer };
+  // strict: una campaña que no entra dejando menos que lo buscado.
+  slot: { kind: SlotKind; group: string | null; targetMarginPct: number; layer?: Layer; strict?: boolean };
   option: PromoOption;
   promo: ProductPromo;
   settings: PromoSettings;
@@ -163,7 +166,7 @@ export function decideItem(args: {
   // Un pico (relámpago, oferta del día) tiene que mejorar lo que el comprador paga hoy con el descuento propio que ya tiene.
   const peak = invite?.type === 'LIGHTNING' || invite?.type === 'DOD';
   const today = peak ? o.buyerNow : null;
-  const d = decideCampaign({ eco: o.eco, invite, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor, below: today, maxDiscountPct: cap });
+  const d = decideCampaign({ eco: o.eco, invite, targetMarginPct: slot.targetMarginPct, floorMarginPct: floor, below: today, maxDiscountPct: cap, strict: !peak && slot.layer === 'EVENT' && slot.strict === true });
   if (d.in && invite?.type === 'LIGHTNING') {
     // La relámpago reserva unidades: va lo mínimo que pide el canal, y solo si están.
     const reserve = invite.stockMin ?? 1;
@@ -257,7 +260,7 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
     // rearmar el almanaque (reset), que es lo que pasa cuando cambia el precio o cuando alguien lo pide.
     const rejected = prev && ((prev.state === 'OUT' && prev.reason === 'REJECTED') || prev.state === 'FAILED');
     if (rejected && !args.reset) continue;
-    const d = decideItem({ slot: { kind: slot.kind as SlotKind, group: slot.group, targetMarginPct: Number(slot.targetMarginPct), layer: slot.layer as Layer }, option: o, promo, settings });
+    const d = decideItem({ slot: { kind: slot.kind as SlotKind, group: slot.group, targetMarginPct: Number(slot.targetMarginPct), layer: slot.layer as Layer, strict: slot.strict }, option: o, promo, settings });
     // Un descuento propio que ya está prendido se vuelve a mirar con el precio, el costo y los parámetros de ahora.
     // Si quedó bajo el piso o pasando el tope, entra de nuevo con lo que dan las reglas; si las reglas ya no lo
     // llevan, queda marcado para sacarlo del canal en la próxima corrida.
@@ -362,6 +365,8 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   const rows = await db.promotionSlot.findMany({ where: { productId: promo.productId, finish: { gt: now } }, include: { items: true } });
   const existing = rows.map((s) => existingOf(s, now));
   let planned: PlannedSlot[] = [];
+  // Lo que busca hoy cada campaña del canal, también las que ya empezaron.
+  let targets: ReturnType<typeof eventTargets> | undefined;
   if (promo.mode !== 'AUTO') result.skipped = 'Está en Manual: su almanaque lo arma una persona. Para que lo armen las reglas, pasalo a Automático.';
   else if (promo.tags.lifecycle === null) result.skipped = 'Todavía no tiene ciclo de vida: sin esa etiqueta no se arma el almanaque.';
   else if (promo.options.length === 0) result.skipped = 'No tiene publicaciones en el canal.';
@@ -378,6 +383,7 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
       ...competitorMargins(promo, settings.rules.classify),
     };
     planned = planSlots({ ...base, existing });
+    targets = eventTargets(base);
     if (args.restartBase) {
       // La base en curso que armó el almanaque: si con las reglas de ahora le toca otra rentabilidad, se corta acá y
       // la que sigue empieza ahora. El descuento del canal no se apaga: la nueva lo reemplaza al prenderse.
@@ -409,7 +415,7 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   const readjust = async (preview: boolean) => {
     if (!args.readjustEvents) return;
     const { readjustEvents } = await import('./readjust');
-    result.readjust = await readjustEvents(db, { accountId: args.accountId, productId: promo.productId, preview, now });
+    result.readjust = await readjustEvents(db, { accountId: args.accountId, productId: promo.productId, preview, now, targets });
   };
   if (args.preview) {
     await readjust(true);
@@ -417,7 +423,14 @@ export async function generatePlan(db: Db, args: { accountId: string; productId:
   }
 
   if (diff.remove.length > 0) await db.promotionSlot.deleteMany({ where: { id: { in: diff.remove } } });
-  const fields = (s: PlannedSlot) => ({ layer: s.layer, kind: s.kind, group: s.group, name: s.name, eventId: s.eventId, start: s.start, finish: s.finish, targetMarginPct: s.targetMarginPct });
+  const fields = (s: PlannedSlot) => ({ layer: s.layer, kind: s.kind, group: s.group, name: s.name, eventId: s.eventId, start: s.start, finish: s.finish, targetMarginPct: s.targetMarginPct, targetWhy: s.why ?? null, strict: s.strict ?? false });
+  // Las campañas que ya empezaron no se rearman, pero lo que buscan sigue a la base de ahora: vale para las formas de
+  // cobro que todavía no entraron. Las que ya están adentro no se mueven solas: eso es del reajuste de eventos.
+  for (const r of rows) {
+    const t = r.group ? targets?.get(r.group) : undefined;
+    if (!t || r.layer !== 'EVENT' || r.kind !== 'CAMPAIGN' || r.source === 'MANUAL' || r.cancelled || diff.remove.includes(r.id) || diff.update.some((u) => u.id === r.id)) continue;
+    if (Number(r.targetMarginPct) !== t.targetMarginPct || r.targetWhy !== t.why || r.strict !== t.strict) await db.promotionSlot.update({ where: { id: r.id }, data: { targetMarginPct: t.targetMarginPct, targetWhy: t.why, strict: t.strict } });
+  }
   for (const u of diff.update) await db.promotionSlot.update({ where: { id: u.id }, data: fields(u.slot) });
   for (const s of diff.create) await db.promotionSlot.create({ data: { accountId: args.accountId, productId: promo.productId, ...fields(s) } });
   await db.productPromotion.upsert({ where: { productId: promo.productId }, create: { productId: promo.productId, plannedAt: now }, update: { plannedAt: now, replanAt: null } });

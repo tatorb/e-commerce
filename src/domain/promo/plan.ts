@@ -43,7 +43,18 @@ export type ChannelCampaignInfo = { group: string; type: string; name: string; s
 /** Una franja que ya existe. locked: ya empezó o ya se hizo algo en el canal; el almanaque no la toca. */
 export type ExistingSlot = { id: string; layer: Layer; kind: SlotKind; group: string | null; eventId: string | null; start: Date; finish: Date; source: 'PLAN' | 'MANUAL'; cancelled: boolean; locked: boolean };
 
-export type PlannedSlot = { layer: Layer; kind: SlotKind; group: string | null; name: string; eventId: string | null; start: Date; finish: Date; targetMarginPct: number };
+// De dónde sale la rentabilidad que busca una campaña del canal: de lo que busca la base del producto (por la
+// competencia o por la receta) o de la rentabilidad de los eventos.
+export type TargetWhy = 'COMPETITION' | 'RECIPE' | 'FLOOR';
+export const TARGET_WHY_LABEL: Record<TargetWhy, string> = { COMPETITION: 'competencia', RECIPE: 'receta', FLOOR: 'piso' };
+export const TARGET_WHY_TEXT: Record<TargetWhy, string> = {
+  COMPETITION: 'Busca lo mismo que la base del producto, que sale de la competencia.',
+  RECIPE: 'Busca lo mismo que la base del producto, que sale de la receta: no hay competencia que empuje el precio.',
+  FLOOR: 'Busca la rentabilidad de los eventos: la base del producto no pide más.',
+};
+
+// why y strict: solo en las campañas del canal que son eventos. strict: no entra dejando menos que lo buscado.
+export type PlannedSlot = { layer: Layer; kind: SlotKind; group: string | null; name: string; eventId: string | null; start: Date; finish: Date; targetMarginPct: number; why?: TargetWhy | null; strict?: boolean };
 
 const DAY = 86_400_000;
 // Una franja sin fin: el descuento propio que el producto ya tenía, hasta que alguien le ponga fecha.
@@ -98,6 +109,8 @@ export type PlanInput = {
   competitorOverPct?: number;
   // La rentabilidad que deja hoy el precio publicado sin cuotas, para saber si la competencia pide base.
   listMarginPct: number | null;
+  // Precio lleno: el producto no lleva descuento propio, así que no hay base que la campaña tenga que respetar.
+  fullPrice?: boolean;
   existing: ExistingSlot[];
 };
 
@@ -153,6 +166,26 @@ export function planSlots(input: PlanInput): PlannedSlot[] {
 
   // La base. La competencia la prende aunque la receta la tenga apagada, y fija lo mínimo que tiene que bajar.
   const fight = tags.competition === 'PRICE_FIGHT' && input.competitorMarginPct !== null && (input.listMarginPct === null || input.competitorMarginPct < input.listMarginPct);
+  // Una campaña del canal nunca deja menos que lo que busca la base del producto en ese momento: quedar arriba del
+  // competidor más barato, o la receta si no hay competencia que empuje. Si la campaña pide bajar más que eso, entra
+  // igual (hasta el piso de los eventos) solo cuando el producto va siempre a los eventos y la competencia lo pide.
+  const alwaysEvents = recipe.events === 'always' || joinsEvents(tags);
+  const fightMargin = fight ? Math.max(baseFloor, Math.round(input.competitorMarginPct! * 100) / 100) : null;
+  for (const s of out) {
+    if (s.layer !== 'EVENT' || s.kind !== 'CAMPAIGN') continue;
+    const from = s.start.getTime() > today.getTime() ? s.start : today;
+    const next = eventStarts.filter((d) => d.getTime() > from.getTime()).sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
+    const fromRecipe = recipe.base ? targetMargin(baseMargin(recipe, next ? days(from, next) : null), t, 0, baseFloor) : null;
+    const base = input.fullPrice ? null : fromRecipe !== null && fightMargin !== null ? Math.min(fromRecipe, fightMargin) : (fromRecipe ?? fightMargin);
+    if (base === null || base <= eventMargin) {
+      s.why = 'FLOOR';
+      s.strict = false;
+    } else {
+      s.targetMarginPct = base;
+      s.why = fightMargin !== null && base === fightMargin ? 'COMPETITION' : 'RECIPE';
+      s.strict = !(alwaysEvents && fight);
+    }
+  }
   if (recipe.base || fight) {
     // Sigue desde donde termina el tramo de base en curso, para no moverla antes de tiempo.
     // El descuento propio sin fin que ya tenía no cuenta: la base de las reglas lo reemplaza al prenderse.
@@ -175,13 +208,22 @@ export function planSlots(input: PlanInput): PlannedSlot[] {
       // La base que lleva a un evento deja más rentabilidad que el evento: su descuento queda por debajo.
       const overEvent = fromRecipe !== null && next ? Math.max(fromRecipe, eventMargin + rules.timing.baseOverEventPct) : fromRecipe;
       // Por la competencia la base baja hasta el piso de la base, no más.
-      const fromFight = fight ? Math.max(baseFloor, Math.round(input.competitorMarginPct! * 100) / 100) : null;
+      const fromFight = fightMargin;
       const margin = overEvent !== null && fromFight !== null ? Math.min(overEvent, fromFight) : (overEvent ?? fromFight)!;
       out.push({ layer: 'BASE', kind: 'OWN_DISCOUNT', group: null, name: fromFight !== null && margin === fromFight ? fightName(input.competitorOverPct ?? 0, fromFight === baseFloor && input.competitorMarginPct! < baseFloor) : 'Descuento propio', eventId: null, start: cursor, finish, targetMarginPct: margin });
       cursor = finish;
     }
   }
   return out.sort((a, b) => a.start.getTime() - b.start.getTime());
+}
+
+/** Lo que busca hoy cada campaña del canal que es un evento, esté o no armada o empezada su franja. Por campaña. */
+export function eventTargets(input: Omit<PlanInput, 'existing'>): Map<string, { targetMarginPct: number; why: TargetWhy; strict: boolean }> {
+  const out = new Map<string, { targetMarginPct: number; why: TargetWhy; strict: boolean }>();
+  for (const s of planSlots({ ...input, existing: [] })) {
+    if (s.layer === 'EVENT' && s.kind === 'CAMPAIGN' && s.group) out.set(s.group, { targetMarginPct: s.targetMarginPct, why: s.why ?? 'FLOOR', strict: s.strict ?? false });
+  }
+  return out;
 }
 
 /** Con qué franja existente se corresponde una planeada: la misma campaña, la misma fecha propia o el mismo tramo de base. */

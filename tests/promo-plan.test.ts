@@ -206,9 +206,15 @@ describe.skipIf(!url)('promociones en la base', () => {
     const slots = await db.promotionSlot.findMany({ orderBy: { start: 'asc' }, include: { items: true } });
     const event = slots.find((s) => s.layer === 'EVENT')!;
     expect(event).toMatchObject({ kind: 'CAMPAIGN', group: 'DEAL:P-1', name: 'HOT SALE', source: 'PLAN' });
-    expect(Number(event.targetMarginPct)).toBe(15);
+    // La campaña busca lo mismo que la base de ese momento, la de la receta: 25 %. Su tope deja 16 % o menos, así que
+    // ninguna entra: no hay competencia que pida bajar más que la base.
+    expect(event).toMatchObject({ targetWhy: 'RECIPE', strict: true });
+    expect(Number(event.targetMarginPct)).toBe(25);
     expect(event.items).toHaveLength(12);
-    expect(event.items.filter((i) => i.state === 'PLANNED')).toHaveLength(8);
+    expect(event.items.filter((i) => i.state === 'PLANNED')).toHaveLength(0);
+    const sinCuotas = event.items.find((i) => i.publicationId === ids.MLA100)!;
+    expect(sinCuotas).toMatchObject({ state: 'OUT', reason: 'BELOW_BASE' });
+    expect(sinCuotas.reasonText).toContain('menos que el 25 % que busca la base del producto');
     expect(event.items.find((i) => i.publicationId === ids.MLA112)).toMatchObject({ state: 'OUT', reason: 'BELOW_FLOOR' });
     // La base: tramos de 14 días con el descuento propio, escalonados hacia el evento.
     const base = slots.filter((s) => s.layer === 'BASE');

@@ -1,7 +1,7 @@
 import type { PrismaClient } from '@/generated/prisma/client';
 import { decideCampaign, marginAt, OWN_DISCOUNT_RANGE, priceForMargin } from '@/domain/promo/entry';
 import { BIG_DISCOUNT_PCT, capPrice, discountOf } from '@/domain/promo/params';
-import { targetMargin } from '@/domain/promo/plan';
+import { targetMargin, type TargetWhy } from '@/domain/promo/plan';
 import { layerFloor } from '@/domain/promo/rules';
 import { canRepriceCampaign } from '@/lib/channel-campaigns';
 import { settingsFor } from './params';
@@ -36,6 +36,8 @@ export type Readjust = {
   // De dónde sale el rango de precios que acepta el canal: lo informa ahora, lo informó en la invitación de esta
   // publicación, se tomó de otra publicación del producto en la misma campaña, o no hay ninguno.
   range: 'canal' | 'invitación' | 'familia' | 'sin rango';
+  // La rentabilidad que busca la campaña con las reglas de ahora, y de dónde sale.
+  sought: { marginPct: number; why: TargetWhy | null };
 };
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -47,7 +49,7 @@ const pct = (n: number) => `${round2(n).toLocaleString('es-AR')} %`;
  * mande la corrida, y la franja queda con la rentabilidad de ahora. No toca los picos, ni lo armado o decidido a
  * mano, ni los productos en Manual.
  */
-export async function readjustEvents(db: Db, args: { accountId: string; productId: string; preview?: boolean; now?: Date }): Promise<Readjust[]> {
+export async function readjustEvents(db: Db, args: { accountId: string; productId: string; preview?: boolean; now?: Date; targets?: Map<string, { targetMarginPct: number; why: TargetWhy; strict: boolean }> }): Promise<Readjust[]> {
   const now = args.now ?? new Date();
   const promo = await loadProductPromo(db, args.accountId, args.productId);
   if (!promo) throw new PromoError('El producto no es de esta cuenta.');
@@ -64,7 +66,11 @@ export async function readjustEvents(db: Db, args: { accountId: string; productI
   const out: Readjust[] = [];
   for (const slot of slots) {
     // La rentabilidad que busca el evento con las reglas de ahora, nunca debajo de su piso.
-    const target = recipe ? targetMargin(recipe.eventMarginPct, settings.thresholds, 0, floor) : Math.max(floor, Number(slot.targetMarginPct));
+    // Lo que busca la base del producto si es más que la rentabilidad de los eventos. Una que ya está adentro no
+    // sale por eso: va a lo más alto que acepte la campaña.
+    const fresh = slot.group ? args.targets?.get(slot.group) : undefined;
+    const why: TargetWhy | null = fresh ? fresh.why : ((slot.targetWhy as TargetWhy | null) ?? null);
+    const target = fresh ? Math.max(floor, fresh.targetMarginPct) : slot.targetWhy ? Math.max(floor, Number(slot.targetMarginPct)) : recipe ? targetMargin(recipe.eventMarginPct, settings.thresholds, 0, floor) : Math.max(floor, Number(slot.targetMarginPct));
     let changes = false;
     for (const item of slot.items) {
       // Solo las que ya están adentro, y no lo sacado ni lo cargado a mano.
@@ -104,7 +110,7 @@ export async function readjustEvents(db: Db, args: { accountId: string; productI
           }
         }
       }
-      const base = { itemId: item.id, slotId: slot.id, slot: slot.name, publicationId: item.publicationId, externalId: item.publication.externalId, type: row.type, kind: row.kind, before: { price: priceNow, marginPct: marginNow === null ? null : round2(marginNow) }, confirm: false, range };
+      const base = { itemId: item.id, slotId: slot.id, slot: slot.name, publicationId: item.publicationId, externalId: item.publication.externalId, type: row.type, kind: row.kind, before: { price: priceNow, marginPct: marginNow === null ? null : round2(marginNow) }, confirm: false, range, sought: { marginPct: target, why } };
       const under = marginNow !== null && marginNow < floor ? ` Hoy deja ${pct(marginNow)}, menos que el piso de ${pct(floor)} de los eventos: si no la querés ahí, sacala a mano.` : '';
       if (!canRepriceCampaign(item.publication.store.channel.kind, row.ref)) {
         out.push({ ...base, result: 'untouched', after: null, why: `${row.kind}: en este tipo de campaña ${promo.channelName} no deja cambiar el precio de una publicación que ya participa (el precio lo pone el canal). No se toca.${under}` });
@@ -159,7 +165,7 @@ export async function readjustEvents(db: Db, args: { accountId: string; productI
         changes = true;
       }
     }
-    if (changes && Number(slot.targetMarginPct) !== target) await db.promotionSlot.update({ where: { id: slot.id }, data: { targetMarginPct: target } });
+    if (changes && (Number(slot.targetMarginPct) !== target || (fresh && slot.targetWhy !== fresh.why))) await db.promotionSlot.update({ where: { id: slot.id }, data: { targetMarginPct: target, ...(fresh ? { targetWhy: fresh.why, strict: fresh.strict } : {}) } });
   }
   return out;
 }

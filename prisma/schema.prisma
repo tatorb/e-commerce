@@ -3276,6 +3276,10 @@ model PromotionSlot {
   start           DateTime
   finish          DateTime
   targetMarginPct Decimal         @db.Decimal(6, 2)
+  // En una campaña del canal, de dónde sale esa rentabilidad: COMPETITION, RECIPE (las dos, lo que busca la base) o FLOOR (la de los eventos).
+  targetWhy       String?
+  // La campaña no entra dejando menos que lo buscado: queda afuera.
+  strict          Boolean         @default(false)
   // PLAN: la armó el almanaque. MANUAL: la puso o la cambió una persona, y el almanaque no la toca.
   source          String          @default("PLAN")
   // CANCELLED: decidido a mano que no va; el almanaque no la vuelve a armar.
