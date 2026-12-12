@@ -685,6 +685,66 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       expect((await db.publication.findUniqueOrThrow({ where: { id: std.id } })).media).toEqual([{ kind: 'channel', id: 'P2', url: 'https://ml/P2.jpg' }]);
     });
 
+    it('push_media: las que comparten las fotos en el canal se suben una vez, y el cambio que hizo la app en la otra no es un conflicto', async () => {
+      process.env.DATABASE_URL ??= url;
+      const { PUSH_TOOLS } = await import('@/lib/mcp/push-tools');
+      const tool = PUSH_TOOLS.find((t) => t.name === 'push_media')!;
+      await db.user.create({ data: { id: 'u-comparten', name: 'Persona', email: 'comparten@example.com' } });
+      const ctx: McpContext = { db, userId: 'u-comparten', access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const run = async (args: Record<string, unknown>): Promise<any> => tool.run(ctx, tool.input.parse(args));
+      const sola = (userProduct: string): Item => ({
+        title: 'Aros Ford Sigma',
+        price: 100,
+        sold: 0,
+        category_id: 'MLA999',
+        attributes: [],
+        pictures: [
+          { id: 'P1', secure_url: 'https://ml/P1.jpg' },
+          { id: 'P2', secure_url: 'https://ml/P2.jpg' },
+        ],
+        sku: 'A-00',
+        userProduct,
+      });
+      // Dos formas de cobro de la misma medida: en el canal comparten las fotos.
+      items.MLA3 = sola('UP-00');
+      items.MLA4 = sola('UP-00');
+      const main = await db.publication.create({ data: { productId, storeId, externalId: 'MLA3', title: 'Aros Ford Sigma' } });
+      const option = await db.publication.create({ data: { productId, storeId, externalId: 'MLA4', title: 'Aros Ford Sigma', mainOptionId: main.id } });
+      await readAll();
+      // Las dos quedaron con la misma galería elegida, como al ordenar una familia.
+      const refs: PhotoRef[] = [{ kind: 'channel', id: 'P2', url: '' }, { kind: 'channel', id: 'P1', url: '' }];
+      for (const id of [option.id, main.id]) await saveMedia(db, { accountId, publicationId: id, refs });
+      // En el canal, al cambiar una cambia la otra.
+      items.MLA4.pictures = [...items.MLA4.pictures].reverse();
+      calls.length = 0;
+      const r = await run({ cuenta: 'prueba', publicaciones: ['MLA4', 'MLA3'] });
+      // Va la principal, una sola vez; la otra figura subida con ella.
+      expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['PUT /items/MLA3']);
+      expect(r.subidas.map((x: { publicacion: string; resultado: string; confirmado_en_el_canal: boolean }) => [x.publicacion, x.resultado, x.confirmado_en_el_canal])).toEqual([
+        ['MLA3', 'subida', true],
+        ['MLA4', 'subida', true],
+      ]);
+      expect(r.subidas[1].aviso).toContain('Comparte las fotos con MLA3');
+      expect(r.salteadas).toBeUndefined();
+      for (const id of [main.id, option.id]) expect(await state(id)).toEqual({ draft: [], choose: [], rejected: [] });
+
+      // Una que quedó "para elegir" de antes: tiene borrador, sus fotos cambiaron en el canal y ya son las de la otra.
+      await saveMedia(db, { accountId, publicationId: option.id, refs: [{ kind: 'channel', id: 'P2', url: '' }] });
+      items.MLA3.pictures = [{ id: 'P1', secure_url: 'https://ml/P1.jpg' }];
+      items.MLA4.pictures = [{ id: 'P1', secure_url: 'https://ml/P1.jpg' }];
+      await db.channelSync.updateMany({ data: { startedAt: new Date(Date.now() - 3 * 3600_000) } });
+      await readAll();
+      expect((await state(option.id)).choose).toEqual(['photos']);
+      calls.length = 0;
+      const stuck = await run({ cuenta: 'prueba', publicaciones: ['MLA4'] });
+      expect(stuck.ya_las_tienen).toEqual([{ publicacion: 'MLA4', comparte_las_fotos_con: 'MLA3' }]);
+      expect(stuck.subidas).toEqual([]);
+      expect(stuck.salteadas).toBeUndefined();
+      expect(calls).toEqual([]);
+      expect(await state(option.id)).toEqual({ draft: [], choose: [], rejected: [] });
+    });
+
     it('lee las fotos de cada medida, guarda las que se marcan a mano y las sube con cada medida', async () => {
       const pub = await db.publication.create({ data: { productId, storeId, externalId: 'MLA2', title: 'Aros Ford Sigma' } });
       await readAll();

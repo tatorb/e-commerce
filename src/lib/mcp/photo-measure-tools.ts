@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { FamilyError, setPublicationMeasure } from '@/lib/families';
-import { accountMeasureIssues, measureCheck, PhotoMeasureError, setPhotoMeasures, stateText, type MeasureCheck } from '@/lib/photo-measures';
+import { accountMeasureIssues, measureCheck, PhotoMeasureError, photoStepsFor, setPhotoMeasures, setPhotoSteps, stateText, type MeasureCheck } from '@/lib/photo-measures';
 import { McpToolError, accountArg, appLink, defineTool, publicationArg, resolveAccount, resolvePublication } from './tool';
 
 // Las medidas de las fotos de los productos con varias medidas: cuáles quedaron
@@ -104,4 +104,52 @@ const setTool = defineTool({
   },
 });
 
-export const PHOTO_MEASURE_TOOLS = [checkTool, setTool];
+const stepTool = defineTool({
+  name: 'set_photo_step',
+  section: ['pipeline', 'productos'],
+  title: 'Marcar el paso del protocolo de una foto corregida',
+  description:
+    'Le marca a fotos corregidas del producto de una publicación el paso del protocolo de Registro de productos al que corresponden, para las que se subieron sueltas y no lo tienen. Con el paso marcado, la foto entra al ordenar como el protocolo (set_publication_media con ordenar_como_el_protocolo) en el lugar de ese paso, y media_audit la cuenta como del protocolo. Sin fotos, solo muestra los pasos que se pueden marcar y las fotos corregidas con el paso que tiene cada una. paso es el título del paso, o "ninguno" para sacárselo. Si un paso ya tiene otra foto de la misma medida, al ordenar va una sola: la primera. No toca el canal: después hay que ordenar y subir con push_media.',
+  input: z.object({
+    cuenta: accountArg,
+    publicacion: publicationArg.describe('Una publicación del producto.'),
+    fotos: z.array(z.object({ foto: z.string().min(1).describe('El id de la foto, como en get_publication_media (corregida:<id> o solo el id).'), paso: z.string().min(1) })).max(100).optional(),
+  }),
+  readOnly: false,
+  destructive: false,
+  async run(ctx, args) {
+    const account = await resolveAccount(ctx, args.cuenta);
+    const id = await resolvePublication(ctx, account.id, args.publicacion);
+    const pub = await ctx.db.publication.findUniqueOrThrow({ where: { id }, select: { productId: true } });
+    try {
+      const steps = await photoStepsFor(ctx.db, { accountId: account.id, productId: pub.productId });
+      const stepOf = (name: string): string | null => {
+        const n = name.trim().toLowerCase();
+        if (n === 'ninguno') return null;
+        const found = steps.filter((s) => s.title.trim().toLowerCase() === n || s.id === name.trim());
+        if (found.length === 0) throw new McpToolError(`No hay un paso «${name}». Los pasos son: ${steps.map((s) => s.title).join(', ')}.`);
+        if (found.length > 1) throw new McpToolError(`Hay ${found.length} pasos que se llaman «${name}»: mandá el id del paso.`);
+        return found[0].id;
+      };
+      const changed = args.fotos?.length
+        ? await setPhotoSteps(ctx.db, { accountId: account.id, productId: pub.productId, photos: args.fotos.map((f) => ({ editId: f.foto.replace(/^corregida:/, ''), stepId: stepOf(f.paso) })) })
+        : 0;
+      const photos = await ctx.db.photoEdit.findMany({
+        where: { productId: pub.productId, archivedAt: null },
+        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+        select: { id: true, originalName: true, variantLabel: true, shootStep: { select: { title: true } } },
+      });
+      return {
+        ...(args.fotos?.length ? { listo: true, fotos_cambiadas: changed } : {}),
+        pasos: steps.map((s) => ({ paso: s.title, id: s.id, protocolo: s.protocol, lugar_en_multimedia: s.place })),
+        fotos: photos.map((p, i) => ({ foto: `corregida:${p.id}`, numero: i + 1, nombre: p.originalName, medida: p.variantLabel ?? 'todas', paso: p.shootStep?.title ?? null })),
+        link_app: appLink(ctx, account, id),
+      };
+    } catch (e) {
+      if (e instanceof PhotoMeasureError) throw new McpToolError(e.message);
+      throw e;
+    }
+  },
+});
+
+export const PHOTO_MEASURE_TOOLS = [checkTool, setTool, stepTool];

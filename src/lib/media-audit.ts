@@ -43,7 +43,7 @@ export type AuditRow = {
 /** La revisión de multimedia de la cuenta, o de esos productos: una fila por producto y medida publicada. */
 export async function mediaAudit(db: Db, args: { accountId: string; productIds?: string[] }): Promise<AuditRow[]> {
   const product = { accountId: args.accountId, ...(args.productIds ? { id: { in: args.productIds } } : {}) };
-  const [pubs, edits, texts, clips, videos] = await Promise.all([
+  const [pubs, ready, texts, clips, videos] = await Promise.all([
     db.publication.findMany({
       where: { product, channelStatus: { notIn: ['CLOSED', 'DELETED'] }, externalId: { not: null } },
       orderBy: { createdAt: 'asc' },
@@ -58,15 +58,15 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
         channelCopy: { select: { photoIds: true, photoOrigins: true, variations: true, details: true, missingSince: true } },
       },
     }),
-    // Las corregidas listas para usar que salieron de un paso del protocolo. Las sueltas no cuentan.
+    // Las corregidas listas para usar. Las que salieron de un paso del protocolo son las que se cuentan; las sueltas
+    // no, pero tampoco son fotos viejas cuando están en la galería.
     db.photoEdit.findMany({
       where: {
         product,
         archivedAt: null,
-        shootStepId: { not: null },
         OR: [{ asIs: true }, { runs: { some: { step: LAST_PHOTO_STEP, status: 'APPROVED', jpgUrl: { not: null } } } }],
       },
-      select: { id: true, productId: true, variantKey: true, shootStep: { select: { title: true, mediaPosition: true, protocol: { select: { position: true } } } } },
+      select: { id: true, productId: true, variantKey: true, shootStepId: true, shootStep: { select: { title: true, mediaPosition: true, protocol: { select: { position: true } } } } },
     }),
     db.publicationTextImage.findMany({
       where: { publication: { product }, textImage: { pngRef: { not: null } } },
@@ -78,6 +78,7 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
       select: { productId: true, variantKey: true, editedBy: { select: { id: true, status: true, video: { select: { variantKey: true } } } } },
     }),
   ]);
+  const edits = ready.filter((e) => e.shootStepId !== null);
   const uploaded = new Set(clips.map((c) => c.publicationId));
   const rows = new Map<string, AuditRow & { pubIds: Set<string>; photoIds: Set<string>; origins: Set<string>; originOf: Map<string, string>; known: string[]; mainGallery: string[] }>();
   for (const p of pubs) {
@@ -133,9 +134,12 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
   for (const row of rows.values()) {
     // Le tocan las fotos de su medida y las de todas. Si la publicación lleva todas las medidas, todas.
     const mine = edits.filter((e) => e.productId === row.productId && (row.measureKey === null || e.variantKey === null || e.variantKey === row.measureKey));
-    row.protocolPhotos = mine.length;
+    // Se cuenta un paso por medida, no fotos: con dos fotos del mismo paso y medida el orden sube una sola.
+    const shots = new Map<string, typeof mine>();
+    for (const e of mine) shots.set(`${e.shootStepId}|${e.variantKey ?? ''}`, [...(shots.get(`${e.shootStepId}|${e.variantKey ?? ''}`) ?? []), e]);
+    row.protocolPhotos = shots.size;
     row.steps = [...new Set(mine.flatMap((e) => (e.shootStep ? [e.shootStep.title] : [])))];
-    row.inChannel = mine.filter((e) => row.origins.has(e.id)).length;
+    row.inChannel = [...shots.values()].filter((list) => list.some((e) => row.origins.has(e.id))).length;
     for (const t of texts.filter((x) => row.pubIds.has(x.publicationId))) {
       const slot = t.textImage.fromDrive && /tabla/i.test(t.textImage.fileName ?? '') ? row.techTable : t.textImage.fromDrive ? null : row.textImage;
       if (!slot) continue;
@@ -145,14 +149,15 @@ export async function mediaAudit(db: Db, args: { accountId: string; productIds?:
     // Dos distintas con el mismo número entre la principal y sus formas de cobro: falta elegir cuál queda.
     if (row.publications.some((x) => (shared.get(x.id)?.conflicts.length ?? 0) > 0)) row.textImage.conflict = true;
     // Lo que quedaría de antes: lo que hay en el canal que no salió de una foto del protocolo ni es imagen con texto o tabla.
-    const mineIds = new Set(mine.map((e) => e.id));
+    // Una corregida del producto, de esta medida o de todas, no es una foto vieja aunque no tenga el paso marcado.
+    const mineIds = new Set(ready.filter((e) => e.productId === row.productId && (row.measureKey === null || e.variantKey === null || e.variantKey === row.measureKey)).map((e) => e.id));
     const textCodes = new Set(texts.filter((x) => row.pubIds.has(x.publicationId)).flatMap((x) => (x.channelPhotoId ? [x.channelPhotoId] : [])));
     row.oldPhotos = [...row.photoIds].filter((id) => !textCodes.has(id) && !mineIds.has(row.originOf.get(id) ?? ''));
     const gallery = row.mainGallery;
     const olds = new Set(row.oldPhotos);
     row.oldCover = gallery.length > 0 && olds.has(gallery[0]);
     // El orden de la galería armada: la primera del protocolo de portada, la imagen con texto 1 segunda y la tabla técnica tercera.
-    if (mine.length > 0 && gallery.length > 0 && row.oldPhotos.length === 0 && row.inChannel >= mine.length) {
+    if (mine.length > 0 && gallery.length > 0 && row.oldPhotos.length === 0 && row.inChannel >= shots.size) {
       const placeOf = (e: (typeof mine)[number]) => [e.shootStep?.protocol.position ?? 0, e.shootStep?.mediaPosition ?? 0] as const;
       const first = mine.reduce((a, b) => (placeOf(b)[0] < placeOf(a)[0] || (placeOf(b)[0] === placeOf(a)[0] && placeOf(b)[1] < placeOf(a)[1]) ? b : a));
       const firsts = new Set(mine.filter((e) => placeOf(e)[0] === placeOf(first)[0] && placeOf(e)[1] === placeOf(first)[1]).map((e) => e.id));

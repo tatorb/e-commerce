@@ -6,7 +6,8 @@ import { upgradeCatalogPrints } from '@/lib/channel-sync';
 import { z } from 'zod';
 import { ConnectError } from '@/channels/connect';
 import { logActivity } from '@/lib/activity';
-import { pushDrafts, PushError } from '@/lib/channel-push';
+import { pushDrafts, PushError, settleIfSharedPhotosMatch } from '@/lib/channel-push';
+import { photoSiblings } from '@/lib/media';
 import { listToPush } from '@/lib/queries/sync';
 import { PUSH_BUDGET_MS } from './price-tools';
 import { runInGroups } from '@/lib/pool';
@@ -31,6 +32,8 @@ const RESOLVE_MS = 12_000;
 const UPGRADE_MS = 6_000;
 // Lo que se usa como mucho para volver a leer del canal las garantías pedidas.
 const REREAD_BUDGET_MS = 12_000;
+// Lo que se usa como mucho para empezar subidas de fotos en una vuelta: lo que no entra vuelve en quedan.
+const PHOTOS_PUSH_MS = 22_000;
 
 type Field = 'title' | 'description' | 'warranty' | 'photos' | 'attributes';
 
@@ -65,7 +68,7 @@ const TEXTS: Record<Field, { name: string; title: string; the: string; it: strin
     from: 'set_publication_media u Organización de multimedia',
     show: 'qué fotos se van a mandar, en qué orden y a cuáles',
     more:
-      'Sube exactamente las elegidas de get_publication_media, en ese orden: la primera es la portada. Van también las imágenes con texto, las generadas y las del Drive. En una familia, cada medida lleva sus fotos según las medidas marcadas. Las fotos que ya están en el canal se reusan por su código, sin volver a subirlas. Los clips no se tocan: se suben a mano desde el paso Videos. Después de subir vuelve a leer las fotos del canal: confirmado_en_el_canal es true solo si quedaron las mismas y en el mismo orden.',
+      'Sube exactamente las elegidas de get_publication_media, en ese orden: la primera es la portada. Van también las imágenes con texto, las generadas y las del Drive. En una familia, cada medida lleva sus fotos según las medidas marcadas. Las fotos que ya están en el canal se reusan por su código, sin volver a subirlas. Los clips no se tocan: se suben a mano desde el paso Videos. Después de subir vuelve a leer las fotos del canal: confirmado_en_el_canal es true solo si quedaron las mismas y en el mismo orden. Las formas de cobro de una medida comparten las fotos en el canal: se sube una vez por medida, desde la principal, y las demás figuran subidas con el aviso de con cuál las comparten. Las que ya tienen en el canal las mismas fotos que otra ya subida vuelven en ya_las_tienen: no son un conflicto. Con muchas familias la tanda se parte sola: lo que no entra vuelve en quedan.',
   },
   attributes: {
     name: 'push_catalog_data',
@@ -152,7 +155,20 @@ function pushFieldTool(field: Field) {
         (
           await ctx.db.publication.findMany({
             where: { id: { in: ids } },
-            select: { id: true, familyId: true, externalId: true, title: true, description: true, warranty: true, store: { select: { channel: { select: { name: true } } } } },
+            select: {
+              id: true,
+              familyId: true,
+              externalId: true,
+              title: true,
+              description: true,
+              warranty: true,
+              mainOptionId: true,
+              productId: true,
+              storeId: true,
+              variantKey: true,
+              store: { select: { channel: { select: { name: true } } } },
+              channelCopy: { select: { variations: true, details: true } },
+            },
           })
         ).map((p) => [p.id, p]),
       );
@@ -182,6 +198,26 @@ function pushFieldTool(field: Field) {
         }
       }
 
+      // Las fotos se comparten en el canal entre las formas de cobro de una medida. Las que ya tienen allá las mismas
+      // que otra que no tiene nada pendiente quedaron bien al subir esa otra: no son un conflicto ni hay que subirlas.
+      const yaLasTienen: { publicacion: string; comparte_las_fotos_con: string }[] = [];
+      const settled = new Set<string>();
+      if (field === 'photos') {
+        for (const id of ids) {
+          if (stateOf(id) === null || Date.now() - started > RESOLVE_MS) continue;
+          const other = await settleIfSharedPhotosMatch(ctx.db, id);
+          if (other) settled.add(id);
+          if (other) yaLasTienen.push({ publicacion: pubs.get(id)!.externalId ?? id, comparte_las_fotos_con: other });
+        }
+        if (yaLasTienen.length > 0) pending = new Map((await listToPush(account.id, ctx.db)).map((r) => [r.id, r]));
+        // La principal de cada medida primero: las demás quedan cubiertas con su subida.
+        ids = [...ids.filter((id) => !pubs.get(id)!.mainOptionId), ...ids.filter((id) => pubs.get(id)!.mainOptionId)];
+      }
+      // Las que comparten las fotos con una que ya se subió en esta vuelta, y con cuál.
+      const covered = new Map<string, string>();
+      // Las que figuran para elegir: si las cubre la subida de otra, no hay nada que elegir.
+      const deferred = new Set<string>();
+
       // Primero lo que se saltea; lo que hay que subir va a la cola, en el orden pedido.
       const queue: string[] = [];
       for (const id of ids) {
@@ -189,8 +225,14 @@ function pushFieldTool(field: Field) {
         const code = p.externalId ?? id;
         const channelName = p.store.channel.name;
         const state = stateOf(id);
+        if (settled.has(id)) continue;
         if (!p.externalId) {
           if (asked.has(id)) salteadas.push({ publicacion: code, motivo: `Todavía no está publicada en ${channelName}: primero hay que crearla allá.` });
+          continue;
+        }
+        if (state === 'choose' && field === 'photos') {
+          deferred.add(id);
+          queue.push(id);
           continue;
         }
         if (state === 'choose') {
@@ -220,8 +262,16 @@ function pushFieldTool(field: Field) {
           ...(field === 'description' ? { caracteres: value.length } : {}),
           ...(field === 'warranty' ? { garantia: warrantyLabel(warranty) } : {}),
         };
+        // Se sube una vez por medida: la que comparte las fotos con una ya subida en esta vuelta quedó con ellas.
+        if (field === 'photos' && covered.has(id)) {
+          return { ...base, resultado: t.it, aviso: `Comparte las fotos con ${covered.get(id)} en ${p.store.channel.name}: quedaron al subir esa.`, confirmado_en_el_canal: true, _id: id };
+        }
+        if (deferred.has(id)) return { ...base, _skip: `${upper} cambió también en ${p.store.channel.name}: primero hay que elegir cuál queda, en la publicación o en Por subir.` };
         try {
           const r = await pushDrafts(ctx.db, { accountId: account.id, publicationId: id, fields: [field], campaigns: false, userId: ctx.userId, ...(forced.has(id) ? { force: [field] } : {}) });
+          if (field === 'photos' && r.sent.includes(field)) {
+            for (const s of await photoSiblings(ctx.db, { id: p.id, productId: p.productId, storeId: p.storeId, variantKey: p.variantKey, copy: p.channelCopy })) covered.set(s.id, code);
+          }
           const rejected = r.rejected.find((x) => x.field === field);
           const sent = r.sent.includes(field);
           // Como el botón de Por subir: queda en la actividad de la persona, hecho por Claude.
@@ -263,13 +313,23 @@ function pushFieldTool(field: Field) {
 
       // Cada una se sube y se vuelve a leer del canal: varias a la vez, las de
       // una misma familia de a una (comparten lo que se lee del canal).
-      const { done, left } = await runInGroups(queue, (id) => pubs.get(id)!.familyId ?? id, pushOne, {
+      // Las fotos, las del mismo producto de a una: las formas de cobro de una medida las comparten aunque no sean de una familia.
+      const { done, left } = await runInGroups(queue, (id) => pubs.get(id)!.familyId ?? (field === 'photos' ? pubs.get(id)!.productId : id), pushOne, {
         concurrency: PUSH_CONCURRENCY,
         // Armar la lista puede llevar su tiempo con muchas: igual queda un rato para subir, así cada vuelta avanza.
         // Y nunca más que lo que queda del minuto que dura el pedido: lo que no entra vuelve en quedan.
-        budgetMs: Math.max(MIN_PUSH_MS, Math.min(PUSH_BUDGET_MS, TOTAL_MS - (Date.now() - started))),
+        // Subir fotos es lo más lento: cada una manda todas sus fotos y vuelve a leer a las que las comparten.
+        budgetMs: Math.max(MIN_PUSH_MS, Math.min(field === 'photos' ? PHOTOS_PUSH_MS : PUSH_BUDGET_MS, TOTAL_MS - (Date.now() - started))),
       });
-      const subidas = queue.flatMap((id) => (done.has(id) ? [done.get(id)!] : []));
+      const subidas = queue.flatMap((id) => {
+        const r = done.get(id);
+        if (!r) return [];
+        if (r._skip) {
+          salteadas.push({ publicacion: String(r.publicacion), motivo: String(r._skip) });
+          return [];
+        }
+        return [r];
+      });
       const quedan = [...left.map((id) => pubs.get(id)!.externalId!), ...sinBuscar];
       // Las fotos: confirmadas solo si, releídas del canal, son las mismas y en el mismo orden que las elegidas.
       if (field === 'photos' && subidas.some((x) => x._id)) {
@@ -288,6 +348,7 @@ function pushFieldTool(field: Field) {
       return {
         subidas,
         ...(releidas > 0 ? { distintas_en_el_canal: releidas, aviso_de_garantia: `Releídas del canal, ${releidas} tenían otra garantía que la de la app: quedaron por subir.` } : {}),
+        ...(yaLasTienen.length > 0 ? { ya_las_tienen: yaLasTienen, aviso_de_fotos_compartidas: 'Estas comparten las fotos en el canal con otra que ya se subió: ya tienen las fotos correctas, no había nada que subir ni que elegir.' } : {}),
         ...(salteadas.length > 0 ? { salteadas } : {}),
         ...(quedan.length > 0 ? { quedan, aviso: 'No entraron todas en esta vuelta: volvé a llamar con la lista de quedan.' } : {}),
         ...(ids.length === 0 && salteadas.length === 0 ? { aviso: t.none } : {}),

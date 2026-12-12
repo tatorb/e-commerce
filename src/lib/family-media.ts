@@ -1,5 +1,5 @@
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
-import { cleanMedia, parseVideoVariants, photoKey, withMarks, type PhotoRef } from '@/domain/media';
+import { cleanMedia, parseVideoVariants, photoKey, withFixedPlaces, withMarks, type PhotoRef } from '@/domain/media';
 import { familyOf } from '@/lib/families';
 import { knownMarks, knownVariants, loadMediaSources, MediaError, measuresOf, protocolLeftOut, protocolMedia, soleMeasurePhotos, type MediaItem, type MediaSources } from '@/lib/media';
 import { setClips } from '@/lib/videos';
@@ -85,6 +85,32 @@ export async function loadFamilyMedia(db: Db, accountId: string, publicationId: 
     videos: lead.videos.map((v) => ({ ...v, variants: knownVariants(videoMarks[v.id] ?? [], measures) })),
     clipIds,
   };
+}
+
+/**
+ * La galería de una medida que no tiene fotos del protocolo: conserva las que tiene, en su orden, con cada imagen
+ * con texto de lugar fijo en su lugar (la imagen con texto 1 segunda, detrás de la portada de esa medida, y la tabla
+ * tercera) y sin las imágenes con texto y tablas viejas. Si la imagen con texto de ahora ya está entre las del canal,
+ * se usa esa, para no subirla de nuevo. Vacío si la medida no tiene ninguna foto propia.
+ */
+export function keptGallery(
+  current: MediaItem[],
+  texts: { item: MediaItem; place: number }[],
+  inChannel: { textImageId: string; photoId: string; outdated: boolean }[],
+): PhotoRef[] {
+  const plain = <T extends PhotoRef>(r: T): T => withMarks(r, { ...r, variants: [], positions: {} });
+  const fixedIds = new Set(texts.flatMap((t) => (t.item.ref.kind === 'text' ? [t.item.ref.id] : [])));
+  // Las fotos del canal que son una imagen con texto de lugar fijo: la de ahora se usa; una con un PNG anterior, se saca.
+  const codes = inChannel.filter((m) => fixedIds.has(m.textImageId));
+  const fresh = new Map(codes.filter((m) => !m.outdated).map((m) => [m.textImageId, m.photoId]));
+  const fixed = texts.map((t) => {
+    const code = t.item.ref.kind === 'text' ? fresh.get(t.item.ref.id) : undefined;
+    const there = code ? current.find((c) => c.ref.kind === 'channel' && c.ref.id === code) : undefined;
+    return { item: plain(there?.ref ?? t.item.ref), place: t.place };
+  });
+  const out = new Set([...fixed.map((f) => photoKey(f.item)), ...texts.map((t) => t.item.key), ...codes.map((m) => photoKey({ kind: 'channel', id: m.photoId, url: '' }))]);
+  const rest = current.filter((c) => !out.has(c.key) && !c.old).map((c) => plain(c.ref));
+  return rest.length === 0 ? [] : withFixedPlaces(rest, fixed);
 }
 
 /**

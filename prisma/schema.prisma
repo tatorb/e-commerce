@@ -393,6 +393,7 @@ model Product {
   comboItems       ComboItem[]      @relation("ComboItems")
   // Si es individual, los combos de los que forma parte.
   inCombos         ComboItem[]      @relation("ComboComponent")
+  textImageVersions TextImageVersion[]
   photoEdits       PhotoEdit[]
   videos           ProductVideo[]
   videoScript      VideoScript?
@@ -1611,6 +1612,10 @@ model ChannelCopy {
   // Las de photoOrigins que no subió la app: las reconoció comparando las fotos
   // del canal con las corregidas. Y lo ya comparado, para no volver a bajarlas.
   photoFound        Json          @default("[]")
+  // Las fotos del canal que son una versión anterior de una imagen con texto (TEXT) o de una tabla del Drive (TABLE),
+  // por su código allá: { "<código>": "TEXT" }. oldTextsKey: lo que ya se comparó.
+  oldTexts          Json?
+  oldTextsKey       String?
   photoCheckedKey   String?
   // Cada variante de la publicación en el canal, con el código de sus fotos:
   // lista de { sku, measure, photoIds }.
@@ -2812,6 +2817,24 @@ model TextImage {
 
   @@index([accountId])
   @@map("text_images")
+}
+
+// Una versión anterior de una imagen con texto o de una tabla del Drive de un producto: un archivo de la carpeta
+// Imágenes con texto que ya no es el de ahora (también los de la papelera), con su huella para reconocerlo en el canal.
+model TextImageVersion {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  // TEXT: una imagen con texto. TABLE: una tabla.
+  kind      String
+  // El archivo en el Drive.
+  fileId    String
+  name      String?
+  print     String
+  createdAt DateTime @default(now())
+
+  @@unique([productId, fileId])
+  @@map("text_image_versions")
 }
 
 // Qué publicaciones usan cada imagen con texto.

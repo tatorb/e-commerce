@@ -97,6 +97,35 @@ export async function setPhotoMeasures(
   });
 }
 
+/** Los pasos de foto que se le pueden marcar a una foto del producto: los del protocolo de su tipo y, si no hay, los de todos los protocolos en uso. */
+export async function photoStepsFor(db: Db, args: { accountId: string; productId: string }): Promise<{ id: string; title: string; protocol: string; place: number }[]> {
+  const product = await db.product.findFirst({ where: { id: args.productId, accountId: args.accountId }, select: { productType: true } });
+  if (!product) throw new PhotoMeasureError('El producto no es de esta cuenta.');
+  const protocols = await db.shootProtocol.findMany({
+    where: { accountId: args.accountId, archivedAt: null },
+    orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+    select: { name: true, productType: true, steps: { where: { archivedAt: null, kind: 'PHOTO' }, orderBy: [{ mediaPosition: 'asc' }, { position: 'asc' }], select: { id: true, title: true, mediaPosition: true } } },
+  });
+  const type = product.productType?.trim().toLowerCase() ?? '';
+  const own = protocols.filter((p) => type !== '' && p.productType?.trim().toLowerCase() === type);
+  return (own.length > 0 ? own : protocols).flatMap((p) => p.steps.map((s) => ({ id: s.id, title: s.title, protocol: p.name, place: s.mediaPosition + 1 })));
+}
+
+/** Le marca a fotos del producto el paso del protocolo con que se sacaron, o se lo saca (null). Así entran al armar como el protocolo. */
+export async function setPhotoSteps(db: Db, args: { accountId: string; productId: string; photos: { editId: string; stepId: string | null }[] }): Promise<number> {
+  const allowed = new Set((await photoStepsFor(db, args)).map((s) => s.id));
+  for (const p of args.photos) if (p.stepId !== null && !allowed.has(p.stepId)) throw new PhotoMeasureError('Ese paso no es de un protocolo de fotos de la cuenta.');
+  return db.$transaction(async (tx) => {
+    let n = 0;
+    for (const p of args.photos) {
+      const r = await tx.photoEdit.updateMany({ where: { id: p.editId, productId: args.productId, archivedAt: null }, data: { shootStepId: p.stepId } });
+      if (r.count === 0) throw new PhotoMeasureError('Una de las fotos ya no está en el producto. Recargá la página.');
+      n += r.count;
+    }
+    return n;
+  });
+}
+
 /** Lo que hay que revisar en toda la cuenta: los productos con fotos, videos o publicaciones de familia con una medida que ya no está. */
 export async function accountMeasureIssues(db: Db, accountId: string) {
   // Solo los que tienen dos medidas o más y algo marcado o una familia.

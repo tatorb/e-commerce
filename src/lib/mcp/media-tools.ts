@@ -1,6 +1,7 @@
 import { syncDriveTextImagesFor } from '@/lib/text-images/drive-files';
 import { z } from 'zod';
-import { loadFamilyMedia, saveFamilyMedia } from '@/lib/family-media';
+import { keptGallery, loadFamilyMedia, saveFamilyMedia } from '@/lib/family-media';
+import { findOldTextsQuietly } from '@/lib/text-images/old-versions';
 import { familyOf } from '@/lib/families';
 import { mediaAudit } from '@/lib/media-audit';
 import { findCorrectedPhotosInChannel, MARGIN, SAME_MAX } from '@/lib/photo-channel-codes';
@@ -90,6 +91,7 @@ function mediaOut(
     ...origin(m),
     ...(m.inChannelOf && m.inChannelOf.length > 0 ? { en_el_canal_en_la_medida: m.inChannelOf } : {}),
     ...(m.blocked ? { no_se_puede_usar: m.blocked } : {}),
+    ...(m.old ? { es: m.old } : {}),
     ...(m.note && m.ref.kind === 'channel' ? { nota: m.note } : {}),
   });
   const ready = new Set(sources.available.corrected.map((m) => m.key));
@@ -126,6 +128,7 @@ function mediaOut(
       link: linkOf(ctx, m.thumb),
       medidas: measureNames(photoVariants(m.ref), sources),
       ...origin(m),
+      ...(m.old ? { es: m.old } : {}),
       ...(m.note ? { nota: m.note } : {}),
     })),
     ...(sources.protocol
@@ -164,6 +167,9 @@ function mediaOut(
   };
 }
 
+// Lo que se usa como mucho para buscar las imágenes con texto viejas entre las fotos del canal.
+const OLD_TEXTS_MS = 12_000;
+
 /** En una familia, las fotos con que quedó cada medida: la publicación principal de la medida y su lista, en orden. */
 async function familyResult(ctx: McpContext, accountId: string, publicationId: string) {
   const family = await familyOf(ctx.db, publicationId);
@@ -181,6 +187,9 @@ async function familyResult(ctx: McpContext, accountId: string, publicationId: s
 async function loadOut(ctx: McpContext, accountId: string, publicationId: string) {
   // Antes, las imágenes subidas a mano a la carpeta Imágenes con texto del Drive.
   await syncDriveTextImagesFor(ctx.db, { accountId, publicationId });
+  // Y las imágenes con texto y tablas viejas que quedaron entre las fotos del canal.
+  const own = await ctx.db.publication.findUnique({ where: { id: publicationId }, select: { productId: true } });
+  if (own) await findOldTextsQuietly(ctx.db, { productIds: [own.productId], budgetMs: OLD_TEXTS_MS });
   // En una familia, como la pantalla: todas sus medidas juntas, cada foto con las medidas donde va.
   const sources = (await loadFamilyMedia(ctx.db, accountId, publicationId)) ?? (await loadMediaSources(ctx.db, accountId, publicationId));
   const lines = await ctx.db.photoEdit.findMany({
@@ -240,6 +249,9 @@ function shortName(m: MediaItem, known: Map<string, MediaItem>): string {
  * Devuelve un resumen corto.
  */
 async function arrangeByProtocol(ctx: McpContext, accountId: string, id: string) {
+  // Antes, las imágenes con texto y tablas viejas del canal: al ordenar se sacan.
+  const own = await ctx.db.publication.findUnique({ where: { id }, select: { productId: true } });
+  if (own) await findOldTextsQuietly(ctx.db, { productIds: [own.productId], budgetMs: OLD_TEXTS_MS });
   const familySources = await loadFamilyMedia(ctx.db, accountId, id);
   const sources = familySources ?? (await loadMediaSources(ctx.db, accountId, id));
   if (sources.measureIssue) throw new McpToolError(sources.measureIssue);
@@ -251,8 +263,27 @@ async function arrangeByProtocol(ctx: McpContext, accountId: string, id: string)
   const without = sources.measures.filter((x) => !withPhotos.includes(x));
   if (shots.length === 0) throw new McpToolError('Las medidas que vende esta publicación no tienen fotos del protocolo: conserva las que tiene.');
   const warnings: string[] = [];
+  // Las medidas sin fotos del protocolo: de cuántas imágenes con texto o tablas viejas se limpió cada una.
+  const cleaned = new Map<string, number>();
   if (familySources) {
     await saveFamilyMedia(ctx.db, { accountId, publicationId: id, refs, userId: ctx.userId, ...(sources.measures.length >= 2 ? { only: withPhotos.map((x) => x.key) } : {}) });
+    // La medida sin fotos del protocolo conserva las suyas, con la imagen con texto 1 segunda, detrás de su portada,
+    // la tabla tercera, y sin las imágenes con texto y tablas viejas.
+    const fam = without.length > 0 ? await familyOf(ctx.db, id) : null;
+    for (const x of without) {
+      const members = fam?.members.filter((m) => m.variantKey === x.key) ?? [];
+      const main = members.find((m) => !m.mainOptionId) ?? members[0];
+      if (!main) continue;
+      const s = await loadMediaSources(ctx.db, accountId, main.id);
+      const gallery = keptGallery(s.current, s.protocolTexts, s.textInChannel);
+      if (gallery.length === 0) {
+        warnings.push(`La medida ${x.label} no tiene fotos propias: queda como está.`);
+        continue;
+      }
+      cleaned.set(x.key, s.current.filter((c) => c.old).length);
+      if (gallery.map(photoKey).join('|') === s.current.map((c) => c.key).join('|')) continue;
+      for (const m of members) await saveMedia(ctx.db, { accountId, publicationId: m.id, refs: gallery, userId: ctx.userId });
+    }
   } else {
     await saveMedia(ctx.db, { accountId, publicationId: id, refs, userId: ctx.userId });
     if (without.length > 0) warnings.push(`En esta publicación, ${without.map((x) => x.label).join(', ')} no ${without.length === 1 ? 'tiene' : 'tienen'} fotos del protocolo: ${without.length === 1 ? 'queda' : 'quedan'} solo con las imágenes con texto. Revisalo antes de subir.`);
@@ -274,7 +305,7 @@ async function arrangeByProtocol(ctx: McpContext, accountId: string, id: string)
       publicacion: m.externalId,
       medida: m.measure ?? 'todas',
       fotos: current.length,
-      ...(keeps ? { conserva_las_del_canal: true } : { orden: current.map((x) => shortName(x, known)).join(', ') }),
+      ...(keeps ? { conserva_las_del_canal: true, orden: current.map((x) => shortName(x, known)).join(', '), ...((cleaned.get(m.variantKey ?? '') ?? 0) > 0 ? { imagenes_con_texto_o_tablas_viejas_sacadas: cleaned.get(m.variantKey ?? '') } : {}) } : { orden: current.map((x) => shortName(x, known)).join(', ') }),
     });
   }
   return { producto: sources.publication.externalId, galerias: galleries, ...(without.length > 0 && family ? { medidas_que_conservan_las_del_canal: without.map((x) => x.label) } : {}), ...(warnings.length > 0 ? { avisos: warnings } : {}) };
@@ -285,7 +316,7 @@ const setMediaTool = defineTool({
   section: ['pipeline', 'publicaciones'],
   title: 'Elegir y ordenar las fotos y los videos de una publicación',
   description:
-    'Elige qué fotos lleva la publicación y en qué orden (la primera es la portada), en qué medidas va cada una, qué videos son clips y de qué medidas es cada video. Usá las claves de get_publication_media. Lo que no mandes queda como está; «fotos» reemplaza la lista entera. ordenar_como_el_protocolo arma la galería completa: primero la foto del protocolo con lugar 1, segunda la imagen con texto 1, tercera la tabla técnica del Drive si existe, y después el resto de las fotos del protocolo en su orden, cada una en su medida (el orden_del_protocolo de get_publication_media). Las corregidas que no salieron de un paso del protocolo no entran, y de dos fotos de un mismo paso y medida va la primera: avisos dice cuáles quedaron afuera. En una familia, la medida sin fotos del protocolo conserva las que tiene en el canal. Con publicaciones (hasta 50) lo hace en tanda y devuelve un resumen corto de cada una. Sin medidas, o con «todas», la foto va en todas. Cada medida ve sus fotos y las de todas en el orden de la lista: una foto de todas puesta segunda queda segunda en cada medida. En una familia, como Organización de multimedia: se elige una vez para todas sus medidas, y cada publicación de la familia queda con las fotos de su medida; por_medida dice cómo quedó cada una. Si una foto pedida no queda en ninguna medida, da error y lo dice. usar_las_del_canal vuelve a las que tiene en el canal. Queda en el borrador: se sube al canal desde la app, con Subir. Mostrale a la persona cómo va a quedar y esperá que confirme.',
+    'Elige qué fotos lleva la publicación y en qué orden (la primera es la portada), en qué medidas va cada una, qué videos son clips y de qué medidas es cada video. Usá las claves de get_publication_media. Lo que no mandes queda como está; «fotos» reemplaza la lista entera. ordenar_como_el_protocolo arma la galería completa: primero la foto del protocolo con lugar 1, segunda la imagen con texto 1, tercera la tabla técnica del Drive si existe, y después el resto de las fotos del protocolo en su orden, cada una en su medida (el orden_del_protocolo de get_publication_media). Las corregidas que no salieron de un paso del protocolo no entran, y de dos fotos de un mismo paso y medida va la primera: avisos dice cuáles quedaron afuera. En una familia, la medida sin fotos del protocolo conserva las que tiene en el canal, con la imagen con texto 1 segunda, detrás de la portada de esa medida, y la tabla tercera. Las fotos del canal que son una imagen con texto vieja o una tabla vieja (una versión anterior, reconocida comparando con las de la carpeta Imágenes con texto del Drive, también las de la papelera) se sacan solas: get_publication_media las marca con es. Para que una corregida suelta entre, primero se le marca el paso con set_photo_step. Con publicaciones (hasta 50) lo hace en tanda y devuelve un resumen corto de cada una. Sin medidas, o con «todas», la foto va en todas. Cada medida ve sus fotos y las de todas en el orden de la lista: una foto de todas puesta segunda queda segunda en cada medida. En una familia, como Organización de multimedia: se elige una vez para todas sus medidas, y cada publicación de la familia queda con las fotos de su medida; por_medida dice cómo quedó cada una. Si una foto pedida no queda en ninguna medida, da error y lo dice. usar_las_del_canal vuelve a las que tiene en el canal. Queda en el borrador: se sube al canal desde la app, con Subir. Mostrale a la persona cómo va a quedar y esperá que confirme.',
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg.optional(),
@@ -552,7 +583,7 @@ const auditTool = defineTool({
   section: ['pipeline', 'publicaciones'],
   title: 'Revisar en tanda qué publicaciones tienen que cambiar fotos o clip',
   description:
-    'Revisa en tanda la multimedia de unos productos: una fila por producto y medida publicada (las finalizadas no cuentan), con sus publicaciones (la principal y sus formas de cobro) y su estado en el canal; fotos_del_protocolo: cuántas fotos corregidas del paso Fotos le tocan a esa medida, solo las que salieron de un paso del protocolo de Registro de productos (las sueltas no cuentan), y de qué pasos; en_el_canal: cuántas de esas ya están en la galería de esa medida en el canal, las que subió la app y las que reconoció comparando las imágenes (find_corrected_photos_in_channel); imagen_con_texto y tabla_tecnica: si existen y si están en la galería del canal (la imagen con texto es de la medida: vale la de la principal o la de cualquiera de sus formas de cobro); fotos_viejas_que_quedarian: los códigos de las fotos que la medida tiene hoy en el canal y la app no reconoce como del protocolo, ni como imagen con texto ni tabla, para mirarlas antes de reemplazarlas; clip: en el canal, listo sin aprobar (con la clave de la edición, para review_video_edit), aprobado sin subir o sin video; y accion: subir fotos, reordenar, aprobar clip, nada o revisar, con el motivo. Cuando una medida tiene fotos del protocolo, la galería va con el combo completo nuevo de portada, la imagen con texto 1 segunda, la tabla técnica tercera y el resto del protocolo, sin ninguna foto vieja del canal: si queda alguna vieja, aunque las nuevas ya estén, da subir fotos (portada_vieja dice si es la portada); si están todas y sin viejas pero la portada, la imagen con texto 1 o la tabla no están en su lugar, da reordenar (fuera_de_lugar). Se arregla con set_publication_media y ordenar_como_el_protocolo, y subiendo. Hay que dar al menos un filtro: marca, tipo_de_producto o publicaciones. No cambia nada.',
+    'Revisa en tanda la multimedia de unos productos: una fila por producto y medida publicada (las finalizadas no cuentan), con sus publicaciones (la principal y sus formas de cobro) y su estado en el canal; fotos_del_protocolo: cuántos pasos del protocolo de Registro de productos tienen foto corregida para esa medida (se cuenta un paso por medida, no fotos: dos fotos del mismo paso y medida son una; las sueltas no cuentan, y se les marca el paso con set_photo_step), y de qué pasos; en_el_canal: cuántas de esas ya están en la galería de esa medida en el canal, las que subió la app y las que reconoció comparando las imágenes (find_corrected_photos_in_channel); imagen_con_texto y tabla_tecnica: si existen y si están en la galería del canal (la imagen con texto es de la medida: vale la de la principal o la de cualquiera de sus formas de cobro); fotos_viejas_que_quedarian: (una corregida del producto que está en la galería no es una foto vieja, tenga o no el paso marcado) los códigos de las fotos que la medida tiene hoy en el canal y la app no reconoce como del protocolo, ni como imagen con texto ni tabla, para mirarlas antes de reemplazarlas; clip: en el canal, listo sin aprobar (con la clave de la edición, para review_video_edit), aprobado sin subir o sin video; y accion: subir fotos, reordenar, aprobar clip, nada o revisar, con el motivo. Cuando una medida tiene fotos del protocolo, la galería va con el combo completo nuevo de portada, la imagen con texto 1 segunda, la tabla técnica tercera y el resto del protocolo, sin ninguna foto vieja del canal: si queda alguna vieja, aunque las nuevas ya estén, da subir fotos (portada_vieja dice si es la portada); si están todas y sin viejas pero la portada, la imagen con texto 1 o la tabla no están en su lugar, da reordenar (fuera_de_lugar). Se arregla con set_publication_media y ordenar_como_el_protocolo, y subiendo. Hay que dar al menos un filtro: marca, tipo_de_producto o publicaciones. No cambia nada.',
   input: z.object({
     cuenta: accountArg,
     marca: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Marca del producto, de la ficha. Sin importar mayúsculas.'),

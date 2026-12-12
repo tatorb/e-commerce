@@ -1,3 +1,4 @@
+import { OLD_LABEL, oldTextsOf } from '@/lib/text-images/old-versions';
 import { conflictNotes, sharedTexts } from '@/lib/text-images/sharing';
 import { familyMemberIds } from '@/domain/family-members';
 import type { PrismaClient } from '@/generated/prisma/client';
@@ -55,6 +56,8 @@ export type MediaItem = {
   note: string | null;
   // Por qué no se puede elegir para este canal, por ejemplo un original que no acepta tal cual.
   blocked?: string;
+  // Una foto del canal que es una versión anterior de una imagen con texto o de una tabla del Drive.
+  old?: 'imagen con texto vieja' | 'tabla vieja';
   // En una familia: en qué medidas está hoy esta foto en el canal, por su nombre.
   inChannelOf?: string[];
   // Las fotos del paso Fotos que se sacaron en Registro de productos: el paso del protocolo y la medida.
@@ -351,7 +354,7 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
         },
       },
       clips: { orderBy: [{ position: 'asc' }, { chosenAt: 'asc' }], select: { videoId: true } },
-      channelCopy: { select: { photos: true, photoIds: true, photoOrigins: true, photoFound: true, variations: true, details: true, missingSince: true } },
+      channelCopy: { select: { photos: true, photoIds: true, photoOrigins: true, photoFound: true, oldTexts: true, variations: true, details: true, missingSince: true } },
     },
   });
   if (!p) throw new MediaError('La publicación no está en la cuenta.');
@@ -370,20 +373,26 @@ export async function loadMediaSources(db: Db, accountId: string, publicationId:
   const editName = new Map(edits.map((e, i) => [e.id, editLabel(e, i + 1)]));
 
   const channelRefs = channelPhotos(copy?.photos, copy?.photoIds, copy?.variations);
+  const oldTexts = oldTextsOf(copy?.oldTexts);
   // Cuál de las del canal es cada imagen con texto, por el código que le dio el canal.
   const textMarks = await channelTextMarks(db, { productId: p.productId, photoIds: channelRefs.flatMap((r) => (r.kind === 'channel' ? [r.id] : [])) });
   const channel: MediaItem[] = channelRefs.map((ref, i) => {
     const id = ref.kind === 'channel' ? ref.id : '';
     const from = origins[id];
     const text = textMarks.get(id);
+    // Una versión anterior de una imagen con texto o de una tabla, reconocida comparando con las del Drive.
+    const old = !text && oldTexts[id] ? OLD_LABEL[oldTexts[id]] : undefined;
     return {
       ref,
       key: photoKey(ref),
       thumb: ref.kind === 'channel' ? ref.url || null : null,
       label: `En ${channelName}, foto ${i + 1}`,
+      ...(old ? { old } : {}),
       note: text
         ? channelTextNote(text)
-        : from && editName.has(from)
+        : old
+          ? `Es una ${old}: una versión anterior, reconocida comparando con las del Drive. Al ordenar como el protocolo se saca`
+          : from && editName.has(from)
           ? `Es ${editName.get(from)!.startsWith('Original') ? 'el' : 'la'} ${editName.get(from)!.toLowerCase()}${recognized.has(id) ? ' (reconocida comparando las fotos)' : ''}`
           : null,
     };

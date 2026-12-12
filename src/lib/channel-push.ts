@@ -764,6 +764,52 @@ async function pushPhotos(
       console.error('No se pudo volver a leer la que comparte las fotos', sibling.externalId, e instanceof Error ? e.message : e),
     );
   }
+  // Ese cambio en el canal lo hizo la app: no es un conflicto, y no hace falta subirlas otra vez desde cada una.
+  await settleSharedPhotos(db, siblings.map((s) => s.id));
+}
+
+/**
+ * Las publicaciones que comparten las fotos en el canal con una que la app acaba de subir: sus fotos del canal
+ * cambiaron por esa subida. Quedan como acordadas y sin borrador de fotos, para que no figuren como "cambió también
+ * en el canal" ni se suban de nuevo.
+ */
+export async function settleSharedPhotos(db: Db, publicationIds: string[]): Promise<void> {
+  for (const id of publicationIds) {
+    const copy = await db.channelCopy.findUnique({ where: { publicationId: id }, select: { fingerprints: true, agreed: true, rejections: true } });
+    const print = copy ? parseFingerprints(copy.fingerprints).photos : undefined;
+    if (!copy || !print) continue;
+    const rejections = parseRejections(copy.rejections);
+    delete rejections.photos;
+    await db.$transaction([
+      db.channelCopy.update({ where: { publicationId: id }, data: { agreed: { ...parseFingerprints(copy.agreed), photos: print }, rejections } }),
+      db.publication.update({ where: { id }, data: { media: Prisma.DbNull } }),
+    ]);
+  }
+}
+
+/**
+ * Una publicación con las fotos por subir o por elegir que ya tiene en el canal las mismas fotos que otra con la que
+ * las comparte, y esa otra no tiene nada pendiente: sus fotos ya son las correctas, porque se subieron desde la otra.
+ * Queda en regla y devuelve el código de esa otra. Null si no es el caso.
+ */
+export async function settleIfSharedPhotosMatch(db: Db, publicationId: string): Promise<string | null> {
+  const p = await db.publication.findUnique({
+    where: { id: publicationId },
+    select: { id: true, productId: true, storeId: true, variantKey: true, channelCopy: { select: { variations: true, details: true, photoIds: true, missingSince: true } } },
+  });
+  if (!p?.channelCopy || p.channelCopy.missingSince) return null;
+  const mine = JSON.stringify(p.channelCopy.photoIds ?? []);
+  if (mine === '[]') return null;
+  for (const s of await photoSiblings(db, { id: p.id, productId: p.productId, storeId: p.storeId, variantKey: p.variantKey, copy: p.channelCopy })) {
+    const other = await db.publication.findUnique({ where: { id: s.id }, select: { media: true, channelCopy: { select: { photoIds: true, fingerprints: true, agreed: true, missingSince: true } } } });
+    if (!other?.channelCopy || other.channelCopy.missingSince || other.media !== null) continue;
+    const print = parseFingerprints(other.channelCopy.fingerprints).photos;
+    if (!print || print !== parseFingerprints(other.channelCopy.agreed).photos) continue;
+    if (JSON.stringify(other.channelCopy.photoIds ?? []) !== mine) continue;
+    await settleSharedPhotos(db, [p.id]);
+    return s.externalId;
+  }
+  return null;
 }
 
 // ───────────────────────────── Renovar el descuento ─────────────────────────────

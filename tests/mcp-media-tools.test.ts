@@ -32,7 +32,7 @@ describe.skipIf(!url)('fotos y videos desde Claude', () => {
 
   beforeEach(async () => {
     await db.$executeRawUnsafe(
-      'TRUNCATE publication_clips, product_videos, channel_copies, assets, photo_edits, competitor_listings, pipeline_movements, publications, products, stores, channels, accounts, users CASCADE',
+      'TRUNCATE text_image_versions, text_images, publication_clips, product_videos, channel_copies, assets, photo_edits, competitor_listings, pipeline_movements, publications, products, stores, channels, accounts, users CASCADE',
     );
     await db.user.create({ data: { id: 'u1', name: 'Persona', email: 'persona@example.com' } });
     const channel = await db.channel.create({ data: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
@@ -156,15 +156,93 @@ describe.skipIf(!url)('fotos y videos desde Claude', () => {
     const arranged = (await call('set_publication_media', { publicaciones: ['MLA1110001', 'MLA1110002'], ordenar_como_el_protocolo: true })).data;
     // Las dos son de la misma familia: se arma una vez.
     expect(arranged.publicaciones).toHaveLength(1);
+    // La STD no tiene fotos del protocolo: conserva las suyas, con la imagen con texto 1 segunda, detrás de su portada, y la tabla tercera.
     expect(arranged.publicaciones[0].galerias).toEqual([
-      { publicacion: 'MLA1110001', medida: 'STD', fotos: 2, conserva_las_del_canal: true },
+      { publicacion: 'MLA1110001', medida: 'STD', fotos: 4, conserva_las_del_canal: true, orden: 'foto del canal, imagen con texto 1, tabla técnica, foto del canal' },
       { publicacion: 'MLA1110002', medida: '0.50', fotos: 4, orden: 'combo completo, imagen con texto 1, tabla técnica, aros' },
     ]);
     expect(arranged.publicaciones[0].medidas_que_conservan_las_del_canal).toEqual(['STD']);
     expect(arranged.publicaciones[0].avisos.join(' ')).toMatch(/no ser de un paso del protocolo.*segunda foto de un mismo paso/);
-    // La STD sigue con las suyas del canal; la 0.50, con las nuevas.
-    expect((await db.publication.findUniqueOrThrow({ where: { id: kitId } })).media).toBeNull();
-    expect(((await db.publication.findUniqueOrThrow({ where: { id: otherId } })).media as { editId?: string; id?: string }[]).map((m) => m.editId ?? m.id)).toEqual([comboId, text.id, table.id, arosId]);
+    // La STD sigue con las suyas del canal, su portada primera; la 0.50, con las nuevas.
+    const ids = async (id: string) => ((await db.publication.findUniqueOrThrow({ where: { id } })).media as { editId?: string; id?: string }[]).map((m) => m.editId ?? m.id);
+    expect(await ids(kitId)).toEqual(['F1', text.id, table.id, 'F2']);
+    expect(await ids(otherId)).toEqual([comboId, text.id, table.id, arosId]);
+
+    // El control cuenta un paso por medida, no fotos: Aros tiene dos fotos de 0.50 y cuenta una vez.
+    const row = async (measure: string) => (await call('media_audit', { publicaciones: ['MLA1110001'] })).data.medidas.find((m: { medida: string }) => m.medida === measure);
+    expect(await row('0.50')).toMatchObject({ fotos_del_protocolo: 2, en_el_canal: 0, fotos_viejas_que_quedarian: ['G1'] });
+    // Una corregida suelta que está en la galería del canal no es una foto vieja.
+    const loose = await db.photoEdit.findFirstOrThrow({ where: { originalName: 'suelta.jpg' } });
+    await db.channelCopy.update({ where: { publicationId: otherId }, data: { photoOrigins: { G1: loose.id } } });
+    expect((await row('0.50')).fotos_viejas_que_quedarian).toEqual([]);
+
+    // A la suelta se le marca el paso: entra al ordenar, en todas las medidas, y ya no queda afuera.
+    const steps = (await call('set_photo_step', { publicacion: 'MLA1110001' })).data;
+    expect(steps.pasos.map((x: { paso: string }) => x.paso)).toEqual(['Combo completo', 'Aros']);
+    expect(steps.fotos.find((f: { foto: string }) => f.foto === `corregida:${loose.id}`).paso).toBeNull();
+    expect((await call('set_photo_step', { publicacion: 'MLA1110001', fotos: [{ foto: `corregida:${loose.id}`, paso: 'no existe' }] })).text).toContain('No hay un paso');
+    const marked = (await call('set_photo_step', { publicacion: 'MLA1110001', fotos: [{ foto: `corregida:${loose.id}`, paso: 'aros' }] })).data;
+    expect(marked).toMatchObject({ listo: true, fotos_cambiadas: 1 });
+    expect(marked.fotos.find((f: { foto: string }) => f.foto === `corregida:${loose.id}`).paso).toBe('Aros');
+    const again = (await call('set_publication_media', { publicacion: 'MLA1110001', ordenar_como_el_protocolo: true })).data;
+    expect((again.avisos ?? []).join(' ')).not.toContain('no ser de un paso del protocolo');
+    expect(await ids(kitId)).toEqual([loose.id, text.id, table.id]);
+    expect(await ids(otherId)).toEqual([comboId, text.id, table.id, arosId, loose.id]);
+  });
+
+  it('las imágenes con texto y tablas viejas del canal se reconocen comparando con las versiones anteriores del Drive, y se sacan al ordenar', async () => {
+    const sharp = (await import('sharp')).default;
+    const { findOldTextsInChannel } = await import('@/lib/text-images/old-versions');
+    const { keptGallery } = await import('@/lib/family-media');
+    const { loadMediaSources } = await import('@/lib/media');
+    // Tres imágenes bien distintas: una imagen con texto vieja, una tabla vieja y una foto común.
+    const image = async (draw: (x: number, y: number) => number) => {
+      const raw = Buffer.alloc(64 * 64 * 3);
+      for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) raw.fill(draw(x, y), (y * 64 + x) * 3, (y * 64 + x) * 3 + 3);
+      return new Uint8Array(await sharp(raw, { raw: { width: 64, height: 64, channels: 3 } }).png().toBuffer());
+    };
+    const oldText = await image((x, y) => ((x >> 3) + (y >> 4)) % 2 === 0 ? 240 : 20);
+    const oldTable = await image((x, y) => (y % 12 < 2 || x % 20 < 2 ? 0 : 255));
+    const common = await image((x, y) => Math.min(255, Math.round(Math.hypot(x - 20, y - 40) * 5)));
+    const account = await db.account.findFirstOrThrow();
+    const product = await db.product.findFirstOrThrow();
+    // La imagen con texto de ahora, que no está en el canal.
+    await db.textImage.create({ data: { accountId: account.id, content: {}, slot: 1, pngRef: 'drive:texto-nuevo', pngAt: new Date(), publications: { create: [{ publicationId: kitId }] } } });
+    const loaders = {
+      // La carpeta del Drive, con la papelera: la de ahora y dos versiones anteriores.
+      folder: async () => [
+        { id: 'texto-nuevo', name: 'imagen con texto 1.png', app: true },
+        { id: 'texto-viejo', name: 'imagen con texto 1 vieja.png', app: true },
+        { id: 'tabla-vieja', name: 'Tabla técnica vieja.jpg', app: false },
+      ],
+      file: async (id: string) => (id === 'texto-viejo' ? oldText : id === 'tabla-vieja' ? oldTable : common),
+      photo: async (url: string) => (url.includes('F1') ? common : url.includes('F2') ? oldText : oldTable),
+    };
+    await db.channelCopy.update({ where: { publicationId: kitId }, data: { photos: ['F1', 'F2', 'F3'].map((p) => `https://ml.ejemplo.com/${p}.jpg`), photoIds: ['F1', 'F2', 'F3'], variations: [] } });
+    const r = await findOldTextsInChannel(db, { productIds: [product.id], budgetMs: 60_000, loaders });
+    expect(r.pending).toBe(false);
+    expect(r.found.filter((f) => f.externalId === 'MLA1110001').map((f) => [f.photoId, f.kind])).toEqual([
+      ['F2', 'TEXT'],
+      ['F3', 'TABLE'],
+    ]);
+    // La de ahora no se guarda como versión vieja.
+    expect((await db.textImageVersion.findMany({ orderBy: { fileId: 'asc' } })).map((v) => [v.fileId, v.kind])).toEqual([
+      ['tabla-vieja', 'TABLE'],
+      ['texto-viejo', 'TEXT'],
+    ]);
+    // get_publication_media las marca.
+    const view = (await call('get_publication_media', { publicacion: 'MLA1110001' })).data;
+    expect(view.para_elegir.en_el_canal.map((f: { foto: string; es?: string }) => [f.foto, f.es ?? null])).toEqual([
+      ['canal:F1', null],
+      ['canal:F2', 'imagen con texto vieja'],
+      ['canal:F3', 'tabla vieja'],
+    ]);
+    // Al armar la galería de una medida sin fotos del protocolo, las viejas salen y la de ahora va segunda.
+    const s = await loadMediaSources(db, account.id, kitId);
+    expect(keptGallery(s.current, s.protocolTexts, s.textInChannel).map((x) => (x.kind === 'channel' ? x.id : x.kind))).toEqual(['F1', 'text']);
+    // Ya comparado: no se vuelve a bajar nada hasta que cambien las fotos del canal.
+    const none = { ...loaders, photo: async () => { throw new Error('no hacía falta'); } };
+    expect((await findOldTextsInChannel(db, { productIds: [product.id], budgetMs: 60_000, loaders: none })).found).toEqual([]);
   });
 
   it('muestra lo que hay para elegir, con claves que sirven para elegir', async () => {

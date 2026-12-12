@@ -79,18 +79,18 @@ export function channelTextNote(m: ChannelTextMark): string {
 // ───────────────────────────── Reconocer las que ya estaban ─────────────────────────────
 
 /** Huella de la imagen: 16 × 16 comparaciones de brillo entre vecinos, en gris. */
-type Print = Uint8Array;
+export type Print = Uint8Array;
 
 const PRINT_W = 17;
 const PRINT_H = 16;
 // Cuántas de las 256 pueden ser distintas para que sea la misma imagen.
-const SAME_MAX = 28;
+export const SAME_MAX = 28;
 // Cuánto mejor tiene que ser que la segunda, para no confundir dos parecidas.
 const MARGIN = 12;
 // Las fotos del canal que se comparan por publicación, como mucho.
 const MAX_CANDIDATES = 15;
 
-async function printOf(data: Uint8Array): Promise<{ print: Print; square: boolean } | null> {
+export async function printOf(data: Uint8Array): Promise<{ print: Print; square: boolean } | null> {
   const sharp = (await import('sharp')).default;
   try {
     const img = sharp(Buffer.from(data));
@@ -106,7 +106,7 @@ async function printOf(data: Uint8Array): Promise<{ print: Print; square: boolea
   }
 }
 
-function distance(a: Print, b: Print): number {
+export function distance(a: Print, b: Print): number {
   let d = 0;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
   return d;
