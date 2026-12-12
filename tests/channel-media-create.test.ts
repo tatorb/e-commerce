@@ -687,7 +687,7 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
 
     it('push_media: las que comparten las fotos en el canal se suben una vez, y el cambio que hizo la app en la otra no es un conflicto', async () => {
       process.env.DATABASE_URL ??= url;
-      const { PUSH_TOOLS } = await import('@/lib/mcp/push-tools');
+      const { PUSH_TOOLS, photoWait } = await import('@/lib/mcp/push-tools');
       const tool = PUSH_TOOLS.find((t) => t.name === 'push_media')!;
       await db.user.create({ data: { id: 'u-comparten', name: 'Persona', email: 'comparten@example.com' } });
       const ctx: McpContext = { db, userId: 'u-comparten', access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
@@ -744,9 +744,29 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       expect(again.subidas).toEqual([expect.objectContaining({ publicacion: 'MLA3', resultado: 'subida', confirmado_en_el_canal: true, formas_de_cobro_con_las_mismas_fotos: '1/1' })]);
       // Si releída del canal una forma de cobro todavía no muestra las mismas fotos, no se da por confirmado.
       await db.publication.update({ where: { id: main.id }, data: { media: [{ kind: 'asset', url: 'https://otra/foto.jpg' }, { kind: 'channel', id: 'P1', url: '' }] } });
+      const waits: number[] = [];
+      photoWait.sleep = async (ms) => void waits.push(ms);
       const late = await run({ cuenta: 'prueba', publicaciones: ['MLA3'] });
+      expect(waits).toHaveLength(photoWait.tries);
       expect(late.subidas[0]).toMatchObject({ publicacion: 'MLA3', resultado: 'subida', confirmado_en_el_canal: false, formas_de_cobro_con_las_mismas_fotos: '0/1' });
       expect(late.subidas[0].aviso).toContain('MLA4');
+      // Si el canal las pasa mientras se espera, se releen y la respuesta ya sale confirmada.
+      await db.publication.update({ where: { id: main.id }, data: { media: [{ kind: 'channel', id: 'P1', url: '' }] } });
+      items.MLA4.pictures = [{ id: 'P2', secure_url: 'https://ml/P2.jpg' }];
+      waits.length = 0;
+      photoWait.sleep = async (ms) => {
+        waits.push(ms);
+        if (waits.length === 2) items.MLA4.pictures = items.MLA3.pictures;
+      };
+      const caught = await run({ cuenta: 'prueba', publicaciones: ['MLA3'] });
+      expect(waits).toHaveLength(2);
+      expect(caught.subidas[0]).toMatchObject({ publicacion: 'MLA3', resultado: 'subida', confirmado_en_el_canal: true, formas_de_cobro_con_las_mismas_fotos: '1/1' });
+      expect(caught.subidas[0].aviso).toBeUndefined();
+      expect(await state(option.id)).toEqual({ draft: [], choose: [], rejected: [] });
+      // Otra vez atrasada, para lo que sigue.
+      photoWait.sleep = async (ms) => void waits.push(ms);
+      await db.publication.update({ where: { id: main.id }, data: { media: [{ kind: 'asset', url: 'https://otra/foto.jpg' }, { kind: 'channel', id: 'P1', url: '' }] } });
+      await run({ cuenta: 'prueba', publicaciones: ['MLA3'] });
       items.MLA4.pictures = items.MLA3.pictures;
       await db.channelSync.updateMany({ data: { startedAt: new Date(Date.now() - 3 * 3600_000) } });
       await readAll();

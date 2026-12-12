@@ -6,7 +6,8 @@ import { upgradeCatalogPrints } from '@/lib/channel-sync';
 import { z } from 'zod';
 import { ConnectError } from '@/channels/connect';
 import { logActivity } from '@/lib/activity';
-import { pushDrafts, PushError, settleIfSharedPhotosMatch } from '@/lib/channel-push';
+import { pushDrafts, PushError, settleIfSharedPhotosMatch, settleSharedPhotos } from '@/lib/channel-push';
+import { readOne } from '@/lib/channel-sync';
 import { photoSiblings } from '@/lib/media';
 import { listToPush } from '@/lib/queries/sync';
 import { PUSH_BUDGET_MS } from './price-tools';
@@ -34,6 +35,15 @@ const UPGRADE_MS = 6_000;
 const REREAD_BUDGET_MS = 12_000;
 // Lo que se usa como mucho para empezar subidas de fotos en una vuelta: lo que no entra vuelve en quedan.
 const PHOTOS_PUSH_MS = 22_000;
+/**
+ * El canal tarda en pasar las fotos nuevas a las otras formas de cobro de la medida: antes de confirmar, se espera
+ * y se vuelven a leer las que todavía muestran las de antes. Hasta `tries` veces, sin pasarse del tiempo de la llamada.
+ */
+export const photoWait = {
+  ms: 4_000,
+  tries: 3,
+  sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
+};
 
 type Field = 'title' | 'description' | 'warranty' | 'photos' | 'attributes';
 
@@ -68,7 +78,7 @@ const TEXTS: Record<Field, { name: string; title: string; the: string; it: strin
     from: 'set_publication_media u Organización de multimedia',
     show: 'qué fotos se van a mandar, en qué orden y a cuáles',
     more:
-      'Sube exactamente las elegidas de get_publication_media, en ese orden: la primera es la portada. Van también las imágenes con texto, las generadas y las del Drive. En una familia, cada medida lleva sus fotos según las medidas marcadas. Las fotos que ya están en el canal se reusan por su código, sin volver a subirlas. Los clips no se tocan: se suben a mano desde el paso Videos. Después de subir vuelve a leer las fotos del canal: confirmado_en_el_canal es true solo si quedaron las mismas y en el mismo orden. Las formas de cobro de una medida comparten las fotos en el canal: se sube una vez por medida, desde la principal, y las demás figuran subidas con el aviso de con cuál las comparten. Las que ya tienen en el canal las mismas fotos que otra ya subida vuelven en ya_las_tienen: no son un conflicto. Con muchas familias la tanda se parte sola: lo que no entra vuelve en quedan.',
+      'Sube exactamente las elegidas de get_publication_media, en ese orden: la primera es la portada. Van también las imágenes con texto, las generadas y las del Drive. En una familia, cada medida lleva sus fotos según las medidas marcadas. Las fotos que ya están en el canal se reusan por su código, sin volver a subirlas. Los clips no se tocan: se suben a mano desde el paso Videos. Después de subir vuelve a leer las fotos del canal: confirmado_en_el_canal es true solo si quedaron las mismas y en el mismo orden. Las formas de cobro de una medida comparten las fotos en el canal: se sube una vez por medida, desde la principal, y las demás figuran subidas con el aviso de con cuál las comparten. Antes de confirmar lee las fotos de cada forma de cobro; si alguna todavía muestra las de antes, espera unos segundos y la vuelve a leer hasta tres veces, y recién si sigue atrasada da confirmado_en_el_canal false con el aviso de cuáles. Las que ya tienen en el canal las mismas fotos que otra ya subida vuelven en ya_las_tienen: no son un conflicto. Con muchas familias la tanda se parte sola: lo que no entra vuelve en quedan.',
   },
   attributes: {
     name: 'push_catalog_data',
@@ -276,9 +286,20 @@ function pushFieldTool(field: Field) {
             const siblings = await photoSiblings(ctx.db, { id: p.id, productId: p.productId, storeId: p.storeId, variantKey: p.variantKey, copy: p.channelCopy });
             for (const s of siblings) covered.set(s.id, code);
             if (siblings.length > 0) {
-              const copies = await ctx.db.channelCopy.findMany({ where: { publicationId: { in: [p.id, ...siblings.map((s) => s.id)] } }, select: { publicationId: true, photoIds: true } });
-              const mine = JSON.stringify(copies.find((c) => c.publicationId === p.id)?.photoIds ?? []);
-              shared = { total: siblings.length, different: siblings.filter((s) => JSON.stringify(copies.find((c) => c.publicationId === s.id)?.photoIds ?? null) !== mine).map((s) => s.externalId) };
+              const behind = async () => {
+                const copies = await ctx.db.channelCopy.findMany({ where: { publicationId: { in: [p.id, ...siblings.map((s) => s.id)] } }, select: { publicationId: true, photoIds: true } });
+                const mine = JSON.stringify(copies.find((c) => c.publicationId === p.id)?.photoIds ?? []);
+                return siblings.filter((s) => JSON.stringify(copies.find((c) => c.publicationId === s.id)?.photoIds ?? null) !== mine);
+              };
+              let late = await behind();
+              // Las atrasadas: se espera y se vuelven a leer del canal antes de dar la respuesta.
+              for (let i = 0; late.length > 0 && i < photoWait.tries && Date.now() - started + photoWait.ms < TOTAL_MS; i++) {
+                await photoWait.sleep(photoWait.ms);
+                for (const s of late) await readOne(ctx.db, { accountId: account.id, publicationId: s.id }).catch(() => null);
+                await settleSharedPhotos(ctx.db, late.map((s) => s.id));
+                late = await behind();
+              }
+              shared = { total: siblings.length, different: late.map((s) => s.externalId) };
             }
           }
           const rejected = r.rejected.find((x) => x.field === field);
@@ -304,7 +325,7 @@ function pushFieldTool(field: Field) {
             ...(shared
               ? {
                   formas_de_cobro_con_las_mismas_fotos: `${shared.total - shared.different.length}/${shared.total}`,
-                  ...(shared.different.length > 0 ? { aviso: `Releídas del canal, estas todavía no muestran las mismas fotos que ${code}: ${shared.different.join(', ')}. Mercado Libre puede tardar unos minutos en pasarlas: volvé a leerlas con sync_now.` } : {}),
+                  ...(shared.different.length > 0 ? { aviso: `Releídas del canal, estas todavía no muestran las mismas fotos que ${code}: ${shared.different.join(', ')}. Se esperó y se volvieron a leer, y Mercado Libre puede tardar unos minutos más en pasarlas: volvé a leerlas con sync_now.` } : {}),
                 }
               : {}),
             ...(r.ficha
