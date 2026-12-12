@@ -204,7 +204,8 @@ function pushFieldTool(field: Field) {
       const settled = new Set<string>();
       if (field === 'photos') {
         for (const id of ids) {
-          if (stateOf(id) === null || Date.now() - started > RESOLVE_MS) continue;
+          // Solo las que figuran para elegir: una galería por subir se compara con el canal y se sube.
+          if (stateOf(id) !== 'choose' || Date.now() - started > RESOLVE_MS) continue;
           const other = await settleIfSharedPhotosMatch(ctx.db, id);
           if (other) settled.add(id);
           if (other) yaLasTienen.push({ publicacion: pubs.get(id)!.externalId ?? id, comparte_las_fotos_con: other });
@@ -269,8 +270,16 @@ function pushFieldTool(field: Field) {
         if (deferred.has(id)) return { ...base, _skip: `${upper} cambió también en ${p.store.channel.name}: primero hay que elegir cuál queda, en la publicación o en Por subir.` };
         try {
           const r = await pushDrafts(ctx.db, { accountId: account.id, publicationId: id, fields: [field], campaigns: false, userId: ctx.userId, ...(forced.has(id) ? { force: [field] } : {}) });
+          // Las que comparten las fotos con esta: quedan cubiertas, y se confirma leyendo las fotos de cada una.
+          let shared: { total: number; different: string[] } | null = null;
           if (field === 'photos' && r.sent.includes(field)) {
-            for (const s of await photoSiblings(ctx.db, { id: p.id, productId: p.productId, storeId: p.storeId, variantKey: p.variantKey, copy: p.channelCopy })) covered.set(s.id, code);
+            const siblings = await photoSiblings(ctx.db, { id: p.id, productId: p.productId, storeId: p.storeId, variantKey: p.variantKey, copy: p.channelCopy });
+            for (const s of siblings) covered.set(s.id, code);
+            if (siblings.length > 0) {
+              const copies = await ctx.db.channelCopy.findMany({ where: { publicationId: { in: [p.id, ...siblings.map((s) => s.id)] } }, select: { publicationId: true, photoIds: true } });
+              const mine = JSON.stringify(copies.find((c) => c.publicationId === p.id)?.photoIds ?? []);
+              shared = { total: siblings.length, different: siblings.filter((s) => JSON.stringify(copies.find((c) => c.publicationId === s.id)?.photoIds ?? null) !== mine).map((s) => s.externalId) };
+            }
           }
           const rejected = r.rejected.find((x) => x.field === field);
           const sent = r.sent.includes(field);
@@ -291,7 +300,13 @@ function pushFieldTool(field: Field) {
             ...(rejected ? { motivo: rejected.message } : {}),
             ...(r.notes?.some((n) => n.field === field) ? { aviso: r.notes.filter((n) => n.field === field).map((n) => n.message).join(' ') } : {}),
             // Si releído sigue algo que se mandó a borrar, no se da por confirmado.
-            confirmado_en_el_canal: r.confirmed && !(sent && rejected),
+            confirmado_en_el_canal: r.confirmed && !(sent && rejected) && !(shared && shared.different.length > 0),
+            ...(shared
+              ? {
+                  formas_de_cobro_con_las_mismas_fotos: `${shared.total - shared.different.length}/${shared.total}`,
+                  ...(shared.different.length > 0 ? { aviso: `Releídas del canal, estas todavía no muestran las mismas fotos que ${code}: ${shared.different.join(', ')}. Mercado Libre puede tardar unos minutos en pasarlas: volvé a leerlas con sync_now.` } : {}),
+                }
+              : {}),
             ...(r.ficha
               ? {
                   de_la_ficha: r.ficha.sent.map((f) => ({ dato: f.label, en_el_canal_antes: f.from, se_mando: f.to ?? 'borrarlo, porque la ficha lo tiene vacío', lo_tomo: r.confirmed ? !r.ficha!.notTaken.some((n) => n.field === f.field) : 'sin confirmar' })),

@@ -788,16 +788,23 @@ export async function settleSharedPhotos(db: Db, publicationIds: string[]): Prom
 }
 
 /**
- * Una publicación con las fotos por subir o por elegir que ya tiene en el canal las mismas fotos que otra con la que
- * las comparte, y esa otra no tiene nada pendiente: sus fotos ya son las correctas, porque se subieron desde la otra.
- * Queda en regla y devuelve el código de esa otra. Null si no es el caso.
+ * Una forma de cobro que figura "cambió también en el canal" solo porque la app subió las fotos desde otra publicación
+ * con la que las comparte: sus fotos del canal cambiaron después de lo último acordado, hoy son las mismas que las de
+ * esa otra, esa otra no tiene nada pendiente y lo último que pasó con sus fotos fue una subida de la app. Queda en
+ * regla y devuelve el código de esa otra. Null si no es el caso.
+ *
+ * Nunca vale para la principal de la medida ni para una galería elegida que todavía no se subió: eso se compara con
+ * las fotos que hoy tiene el canal y, si son distintas, se sube.
  */
 export async function settleIfSharedPhotosMatch(db: Db, publicationId: string): Promise<string | null> {
   const p = await db.publication.findUnique({
     where: { id: publicationId },
-    select: { id: true, productId: true, storeId: true, variantKey: true, channelCopy: { select: { variations: true, details: true, photoIds: true, missingSince: true } } },
+    select: { id: true, productId: true, storeId: true, variantKey: true, mainOptionId: true, channelCopy: { select: { variations: true, details: true, photoIds: true, missingSince: true, fingerprints: true, agreed: true } } },
   });
-  if (!p?.channelCopy || p.channelCopy.missingSince) return null;
+  if (!p?.channelCopy || p.channelCopy.missingSince || !p.mainOptionId) return null;
+  // Solo si sus fotos del canal cambiaron desde lo último acordado: si no cambiaron, lo que hay es un borrador sin subir.
+  const channelPrint = parseFingerprints(p.channelCopy.fingerprints).photos;
+  if (!channelPrint || channelPrint === parseFingerprints(p.channelCopy.agreed).photos) return null;
   const mine = JSON.stringify(p.channelCopy.photoIds ?? []);
   if (mine === '[]') return null;
   for (const s of await photoSiblings(db, { id: p.id, productId: p.productId, storeId: p.storeId, variantKey: p.variantKey, copy: p.channelCopy })) {
@@ -806,6 +813,9 @@ export async function settleIfSharedPhotosMatch(db: Db, publicationId: string): 
     const print = parseFingerprints(other.channelCopy.fingerprints).photos;
     if (!print || print !== parseFingerprints(other.channelCopy.agreed).photos) continue;
     if (JSON.stringify(other.channelCopy.photoIds ?? []) !== mine) continue;
+    // Y lo último que pasó con las fotos de esa otra fue una subida de la app.
+    const last = await db.channelSyncChange.findFirst({ where: { publicationId: s.id, field: 'photos' }, orderBy: { createdAt: 'desc' }, select: { kind: true } });
+    if (last?.kind !== 'SENT') continue;
     await settleSharedPhotos(db, [p.id]);
     return s.externalId;
   }

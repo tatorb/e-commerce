@@ -729,12 +729,33 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       expect(r.salteadas).toBeUndefined();
       for (const id of [main.id, option.id]) expect(await state(id)).toEqual({ draft: [], choose: [], rejected: [] });
 
-      // Una que quedó "para elegir" de antes: tiene borrador, sus fotos cambiaron en el canal y ya son las de la otra.
-      await saveMedia(db, { accountId, publicationId: option.id, refs: [{ kind: 'channel', id: 'P2', url: '' }] });
-      items.MLA3.pictures = [{ id: 'P1', secure_url: 'https://ml/P1.jpg' }];
+      expect(r.subidas[0].formas_de_cobro_con_las_mismas_fotos).toBe('1/1');
+
+      // La principal con una galería nueva y las mismas fotos del canal que su forma de cobro: se sube igual.
+      // Lo que cuenta es la galería elegida contra las fotos que hoy tiene el canal.
+      await saveMedia(db, { accountId, publicationId: main.id, refs: [{ kind: 'channel', id: 'P1', url: '' }] });
+      expect((await state(main.id)).draft).toEqual(['photos']);
       items.MLA4.pictures = [{ id: 'P1', secure_url: 'https://ml/P1.jpg' }];
+      calls.length = 0;
+      const again = await run({ cuenta: 'prueba', publicaciones: ['MLA3'] });
+      expect(again.ya_las_tienen).toBeUndefined();
+      expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['PUT /items/MLA3']);
+      expect(calls[0].body).toEqual({ pictures: [{ id: 'P1' }] });
+      expect(again.subidas).toEqual([expect.objectContaining({ publicacion: 'MLA3', resultado: 'subida', confirmado_en_el_canal: true, formas_de_cobro_con_las_mismas_fotos: '1/1' })]);
+      // Si releída del canal una forma de cobro todavía no muestra las mismas fotos, no se da por confirmado.
+      await db.publication.update({ where: { id: main.id }, data: { media: [{ kind: 'asset', url: 'https://otra/foto.jpg' }, { kind: 'channel', id: 'P1', url: '' }] } });
+      const late = await run({ cuenta: 'prueba', publicaciones: ['MLA3'] });
+      expect(late.subidas[0]).toMatchObject({ publicacion: 'MLA3', resultado: 'subida', confirmado_en_el_canal: false, formas_de_cobro_con_las_mismas_fotos: '0/1' });
+      expect(late.subidas[0].aviso).toContain('MLA4');
+      items.MLA4.pictures = items.MLA3.pictures;
       await db.channelSync.updateMany({ data: { startedAt: new Date(Date.now() - 3 * 3600_000) } });
       await readAll();
+
+      // Una forma de cobro que quedó "para elegir" de antes: tiene un borrador viejo y sus fotos del canal cambiaron
+      // por la subida de la principal. Ya tiene las correctas: queda en regla sin subir nada.
+      await db.publication.update({ where: { id: option.id }, data: { media: [{ kind: 'channel', id: 'P2', url: '' }] } });
+      const copy = await db.channelCopy.findUniqueOrThrow({ where: { publicationId: option.id }, select: { agreed: true } });
+      await db.channelCopy.update({ where: { publicationId: option.id }, data: { agreed: { ...(copy.agreed as object), photos: 'de-antes' } } });
       expect((await state(option.id)).choose).toEqual(['photos']);
       calls.length = 0;
       const stuck = await run({ cuenta: 'prueba', publicaciones: ['MLA4'] });
