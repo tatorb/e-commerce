@@ -1483,8 +1483,11 @@ model PhotoEdit {
   // La medida que eligió el operario (variantKey) y cómo se llamaba. Sin medida: todas.
   variantKey   String?
   variantLabel String?
+  // Copiada de otro producto: la foto de la que salió. Así no se copia dos veces.
+  copiedFromId String?
 
   @@index([productId, position])
+  @@index([productId, copiedFromId])
   @@index([shot, placedAt])
   @@map("photo_edits")
 }
@@ -1715,6 +1718,10 @@ enum SyncChangeKind {
   RENEWED
   // Cambió la opción de venta principal de la medida: el trabajo del pipeline pasó a otro código.
   MAIN_OPTION_CHANGED
+  // Se copiaron fotos de otro producto: de cuál, queda en message.
+  COPIED_FROM_PRODUCT
+  // Se pasaron a este producto fotos que estaban en otro por error.
+  MOVED_FROM_PRODUCT
 }
 
 // Un dato que cambió por la sincronización: lo que llegó del canal, lo que se

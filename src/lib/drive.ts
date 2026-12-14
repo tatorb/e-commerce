@@ -291,6 +291,16 @@ export async function moveFile(token: string, fileId: string, args: { to: string
   });
 }
 
+/** Una copia del archivo en otra carpeta, con su nombre. Devuelve la copia. */
+export async function copyFile(token: string, fileId: string, args: { to: string; name: string }): Promise<{ id: string; name: string; size: number }> {
+  const f = await driveJson<{ id: string; name?: string; size?: string }>(token, `/drive/v3/files/${encodeURIComponent(fileId)}/copy?fields=id,name,size`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: args.name, parents: [args.to] }),
+  });
+  return { id: f.id, name: f.name ?? args.name, size: Number(f.size ?? 0) };
+}
+
 /** El archivo entero, para leerlo desde la app. Null si ya no está. */
 export async function fileContent(token: string, fileId: string): Promise<Response | null> {
   try {

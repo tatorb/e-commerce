@@ -11,6 +11,7 @@ import { addDriveOriginal, addUploadedOriginals, syncOriginals } from '@/lib/pho
 import { approveStep, archivePhoto, claimNext, redoStep } from '@/lib/photo-queue';
 import { createWorkerKey, verifyWorkerRequest } from '@/lib/image-worker';
 import { readStored, removeStored } from '@/lib/stored-files';
+import { copyPhotosToProduct, movePhotosToProduct } from '@/lib/photo-copy';
 import { startFakeGoogle, type FakeGoogle } from './fake-google';
 
 // Las fotos y los archivos del fabricante en el Drive del estudio, contra un
@@ -82,7 +83,7 @@ describe.skipIf(!url)('fotos y archivos en el Drive', () => {
 
   beforeEach(async () => {
     await db.$executeRawUnsafe(
-      'TRUNCATE drive_connections, drive_folders, photo_step_runs, photo_edits, product_files, image_workers, products, accounts, users CASCADE',
+      'TRUNCATE drive_connections, drive_folders, photo_step_runs, photo_edits, product_files, image_workers, shoot_protocols, products, accounts, users CASCADE',
     );
     google.files.clear();
     blobs.clear();
@@ -177,6 +178,69 @@ describe.skipIf(!url)('fotos y archivos en el Drive', () => {
     await archivePhoto(db, edit.id);
     expect((await syncOriginals(db, { accountId, productId })).added).toBe(0);
     await expect(syncOriginals(db, { accountId: 'otra', productId })).rejects.toThrow('no es de esta cuenta');
+  });
+
+  it('las fotos de detalle se copian a otro producto con su paso, sin las propias de cada uno, y las mal ubicadas se pasan', async () => {
+    const channel = await db.channel.upsert({ where: { kind: 'MERCADOLIBRE' }, update: {}, create: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
+    const store = await db.store.create({ data: { accountId, channelId: channel.id, name: 'Tienda' } });
+    const protocol = await db.shootProtocol.create({ data: { accountId, name: 'Subconjuntos' } });
+    const step = async (title: string, mediaPosition: number) => (await db.shootStep.create({ data: { protocolId: protocol.id, title, position: mediaPosition, mediaPosition } })).id;
+    const steps = { combo: await step('Combo completo', 0), arriba: await step('Pistón desde arriba', 1), cajas: await step('Cajas del lado de la etiqueta', 2), aros: await step('Aros', 3) };
+    const comboId = (await db.product.create({ data: { accountId, name: 'Combo de 4', productType: 'Pistón' } })).id;
+    const oldId = (await db.product.create({ data: { accountId, name: 'Individual viejo', productType: 'Pistón' } })).id;
+    const pub = async (id: string) => (await db.publication.create({ data: { productId: id, storeId: store.id, title: 'Publicación', channelStatus: 'UNPUBLISHED' } })).id;
+    const [boxPub, comboPub, oldPub] = [await pub(productId), await pub(comboId), await pub(oldId)];
+    const shot = async (product: string, name: string, shootStepId: string | null) => {
+      const owner = await photoOwner(db, product);
+      const parent = await withDriveToken(db, (token, email) => ensureFolder(db, token, email, photoFolder(owner.account, owner.product, 'originales')));
+      const file = google.addFile({ name, mimeType: 'image/jpeg', parents: [parent], data: Buffer.from(name) });
+      return (await addDriveOriginal(db, { productId: product, file: { id: file.id, name, size: 10 }, userId, asIs: true, shot: { shootStepId, variantKey: null, variantLabel: null } })).id;
+    };
+    const box = { combo: await shot(productId, 'caja-combo.jpg', steps.combo), arriba: await shot(productId, 'caja-arriba.jpg', steps.arriba), cajas: await shot(productId, 'caja-cajas.jpg', steps.cajas), aros: await shot(productId, 'caja-aros.jpg', steps.aros), suelta: await shot(productId, 'caja-suelta.jpg', null) };
+    const mislaid = { combo: await shot(oldId, 'combo-completo.jpg', steps.combo), cajas: await shot(oldId, 'combo-cajas.jpg', steps.cajas) };
+
+    // Las del combo que quedaron en otro producto: pasan con su paso.
+    const moved = await movePhotosToProduct(db, { accountId, fromPublicationId: oldPub, toPublicationId: comboPub, editIds: [mislaid.combo, mislaid.cajas], userId });
+    expect(moved.moved.map((m) => m.step)).toEqual(['Combo completo', 'Cajas del lado de la etiqueta']);
+    expect(await db.photoEdit.count({ where: { productId: oldId } })).toBe(0);
+    expect((await db.photoEdit.findMany({ where: { productId: comboId }, orderBy: { position: 'asc' }, select: { id: true, shootStepId: true } }))).toEqual([
+      { id: mislaid.combo, shootStepId: steps.combo },
+      { id: mislaid.cajas, shootStepId: steps.cajas },
+    ]);
+    await expect(movePhotosToProduct(db, { accountId, fromPublicationId: oldPub, toPublicationId: comboPub, editIds: [box.aros], userId })).rejects.toThrow('No están entre las fotos');
+
+    // Las de detalle de la caja: todas menos las que dicen cuánto trae.
+    const r = await copyPhotosToProduct(db, { accountId, fromPublicationId: boxPub, toPublicationId: comboPub, steps: ['todos', 'sin paso'], userId });
+    expect(r.copied.map((c) => c.step)).toEqual(['Pistón desde arriba', 'Aros', null]);
+    expect(r.own.sort()).toEqual(['Cajas del lado de la etiqueta', 'Combo completo']);
+    const copies = await db.photoEdit.findMany({ where: { productId: comboId, copiedFromId: { not: null } }, orderBy: { position: 'asc' } });
+    expect(copies.map((c) => [c.copiedFromId, c.shootStepId, c.asIs])).toEqual([
+      [box.arriba, steps.arriba, true],
+      [box.aros, steps.aros, true],
+      [box.suelta, null, true],
+    ]);
+    // Cada copia es un archivo propio, en la carpeta del combo.
+    const owner = await photoOwner(db, comboId);
+    const comboFolder = await withDriveToken(db, (token, email) => ensureFolder(db, token, email, photoFolder(owner.account, owner.product, 'originales')));
+    expect(namesIn(comboFolder)).toEqual(['caja-aros · de Kit de pistones.jpg', 'caja-arriba · de Kit de pistones.jpg', 'caja-suelta · de Kit de pistones.jpg']);
+    expect(new Set([...copies.map((c) => c.originalUrl), ...Object.values(box).map((id) => id)]).size).toBe(8);
+    // La caja conserva todas las suyas.
+    expect(await db.photoEdit.count({ where: { productId } })).toBe(5);
+    // Quedan elegidas en el combo, en el lugar de su paso, con la suya de portada: ninguna de la caja va primera.
+    const media = (await db.publication.findUniqueOrThrow({ where: { id: comboPub } })).media as { editId: string }[];
+    expect(media.map((m) => m.editId)).toEqual([mislaid.combo, copies[0].id, mislaid.cajas, copies[1].id, copies[2].id]);
+    // En el registro de la de destino, con el producto del que salieron.
+    const log = await db.channelSyncChange.findMany({ where: { publicationId: comboPub }, orderBy: { id: 'asc' } });
+    expect(log.map((l) => [l.kind, l.message])).toEqual([
+      ['MOVED_FROM_PRODUCT', '2 fotos pasadas desde Individual viejo: Combo completo, Cajas del lado de la etiqueta.'],
+      ['COPIED_FROM_PRODUCT', '3 fotos copiadas de Kit de pistones: Pistón desde arriba, Aros, sin paso.'],
+    ]);
+
+    // Otra vez: no se repiten. Y pedir solo un paso propio no copia nada.
+    const again = await copyPhotosToProduct(db, { accountId, fromPublicationId: boxPub, toPublicationId: comboPub, steps: ['todos', 'sin paso'], userId });
+    expect([again.copied.length, again.already]).toEqual([0, 3]);
+    expect(await db.photoEdit.count({ where: { productId: comboId } })).toBe(5);
+    await expect(copyPhotosToProduct(db, { accountId, fromPublicationId: boxPub, toPublicationId: comboPub, steps: ['Combo completo'], userId })).rejects.toThrow('no tiene fotos listas');
   });
 
   it('lee y manda a la papelera lo que está en el Drive', async () => {

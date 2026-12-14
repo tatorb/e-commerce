@@ -274,6 +274,14 @@ export async function startFakeGoogle(port = 0): Promise<FakeGoogle> {
       const file = addFile({ name: meta.name, mimeType: meta.mimeType, parents: meta.parents, appProperties: meta.appProperties });
       return json(res, 200, { id: file.id });
     }
+    const cp = url.pathname.match(/^\/drive\/v3\/files\/([^/]+)\/copy$/);
+    if (cp && req.method === 'POST') {
+      const source = files.get(decodeURIComponent(cp[1]));
+      if (!source) return fail(res, 404, 'notFound');
+      const meta = JSON.parse(raw.toString() || '{}');
+      const file = addFile({ name: meta.name ?? source.name, mimeType: source.mimeType, parents: meta.parents ?? source.parents, data: source.data });
+      return json(res, 200, { id: file.id, name: file.name, size: String(file.data.length) });
+    }
     const fm = url.pathname.match(/^\/drive\/v3\/files\/([^/]+)$/);
     if (fm) {
       const file = files.get(decodeURIComponent(fm[1]));

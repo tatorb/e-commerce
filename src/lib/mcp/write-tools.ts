@@ -1,4 +1,8 @@
 import { setPiecesPerUnit } from '@/lib/pieces';
+import { OWN_STEPS } from '@/domain/photo-copy';
+import { copyPhotosToProduct, movePhotosToProduct, PhotoCopyError } from '@/lib/photo-copy';
+import { PhotoError } from '@/lib/photos';
+import { DriveError } from '@/lib/drive';
 import { CatalogError } from '@/domain/catalog-data';
 import { z } from 'zod';
 import { noteTitleNotPushed } from '@/lib/title-push-state';
@@ -1454,7 +1458,7 @@ const copyResearchTool = defineTool({
   title: 'Copiar datos de otra publicación del mismo producto',
   description: `Copia a una publicación los datos que son de cada publicación desde otra del mismo producto, eligiendo qué copiar: ${Object.entries(COPYABLE)
     .map(([k, v]) => `${k} (${v})`)
-    .join(', ')}. Lo que se copia reemplaza lo que tenía la de destino; lo que la de origen no tiene no se toca. Las corregidas y las del producto se copian siempre. Las fotos del canal de la otra se copian si esta también las tiene; si esta todavía no está publicada, pasan a ser fotos del producto por su link en el canal, quedan elegidas en el mismo orden y create_in_channel las manda al crear. Las fotos quedan en el borrador hasta que se suben. La ficha y la investigación del producto no hace falta copiarlas: ya las comparten. Confirmalo con la persona antes.`,
+    .join(', ')}. Lo que se copia reemplaza lo que tenía la de destino; lo que la de origen no tiene no se toca. Las corregidas y las del producto se copian siempre. Las fotos del canal de la otra se copian si esta también las tiene; si esta todavía no está publicada, pasan a ser fotos del producto por su link en el canal, quedan elegidas en el mismo orden y create_in_channel las manda al crear. Las fotos quedan en el borrador hasta que se suben. La ficha y la investigación del producto no hace falta copiarlas: ya las comparten. Confirmalo con la persona antes. Entre productos distintos, solo con permitir_otro_producto: true y solo fotos del paso Fotos: pasos dice de qué pasos del protocolo se copian (sus títulos, "todos" para todos, y "sin paso" para sumar las que no salieron de un paso). Sirve para llevar a un combo las fotos de detalle de la pieza con la que se arma. Cada foto se copia en el Drive a la carpeta del producto de destino, queda allá lista para usar tal cual con su paso del protocolo, elegida en las publicaciones de ese producto en el lugar de su paso, y create_in_channel la manda al crear; una foto ya copiada no se repite. Nunca se copian entre productos los pasos ${OWN_STEPS.map((x) => `"${x}"`).join(' y ')} ni las imágenes con texto, porque dicen cuántas cajas o piezas trae cada uno: cada producto conserva las suyas. mover_fotos pasa al producto de destino fotos que quedaron por error en el de origen (corregida:<id>), de cualquier paso, con su paso del protocolo: dejan de estar en el de origen. La copia y el pase quedan en el registro de la publicación de destino, con el producto del que salieron. El orden final se arma con set_publication_media.`,
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg.describe('La publicación a la que se copia: su id, su código en el canal o su link.'),
@@ -1462,7 +1466,15 @@ const copyResearchTool = defineTool({
     copiar: z
       .array(z.enum(Object.keys(COPYABLE) as [Copyable, ...Copyable[]]))
       .min(1)
-      .describe('Qué copiar.'),
+      .optional()
+      .describe('Qué copiar. Entre productos distintos, solo "fotos".'),
+    permitir_otro_producto: z.boolean().optional().describe('true para copiar o pasar fotos desde una publicación de otro producto. Sin esto, solo se copia entre publicaciones del mismo producto.'),
+    pasos: z
+      .array(z.string().min(1)).max(60).optional()
+      .describe('Con permitir_otro_producto y "fotos": los pasos del protocolo que se copian, por su título, "todos" para todos, y "sin paso" para las fotos que no salieron de un paso.'),
+    mover_fotos: z
+      .array(z.string().min(1)).max(60).optional()
+      .describe('Con permitir_otro_producto: fotos que quedaron por error en el producto de origen y pasan al de destino, como en get_publication_media (corregida:<id>).'),
   }),
   readOnly: false,
   destructive: true,
@@ -1470,6 +1482,35 @@ const copyResearchTool = defineTool({
     const { account, id } = await target(ctx, args);
     const fromId = await resolvePublication(ctx, account.id, args.desde);
     if (fromId === id) throw new McpToolError('La publicación de origen y la de destino son la misma.');
+    const what = [...new Set(args.copiar ?? [])];
+    const move = (args.mover_fotos ?? []).map((f) => f.trim().replace(/^corregida:/, '')).filter(Boolean);
+    if (what.length === 0 && move.length === 0) throw new McpToolError('Decí qué copiar, en copiar.');
+    if (args.permitir_otro_producto) {
+      if (what.some((w) => w !== 'fotos')) throw new McpToolError('Entre productos distintos solo se copian fotos: lo demás es de cada producto.');
+      if (what.includes('fotos') && !args.pasos?.length) throw new McpToolError('Decí en pasos de qué pasos del protocolo se copian las fotos, o "todos".');
+      try {
+        const moved = move.length > 0 ? await movePhotosToProduct(ctx.db, { accountId: account.id, fromPublicationId: fromId, toPublicationId: id, editIds: move, userId: ctx.userId }) : null;
+        const copy = what.includes('fotos') ? await copyPhotosToProduct(ctx.db, { accountId: account.id, fromPublicationId: fromId, toPublicationId: id, steps: args.pasos!, userId: ctx.userId }) : null;
+        return {
+          listo: true,
+          desde_el_producto: copy?.fromProduct ?? moved?.fromProduct,
+          ...(moved ? { fotos_pasadas: moved.moved.map((m) => ({ foto: `corregida:${m.id}`, paso_del_protocolo: m.step })) } : {}),
+          ...(copy
+            ? {
+                fotos_copiadas: copy.copied.map((c) => ({ foto: `corregida:${c.to}`, copia_de: `corregida:${c.from}`, paso_del_protocolo: c.step })),
+                ...(copy.already > 0 ? { ya_estaban_copiadas: copy.already } : {}),
+                ...(copy.own.length > 0 ? { no_se_copian_nunca: copy.own, motivo: 'Dicen cuántas cajas o piezas trae cada producto: cada uno conserva las suyas.' } : {}),
+              }
+            : {}),
+          aviso: 'Quedaron en el producto de destino, elegidas en el lugar de su paso. El orden final se arma con set_publication_media y se ve con get_publication_media.',
+          link_app: appLink(ctx, account, id),
+        };
+      } catch (e) {
+        if (e instanceof PhotoCopyError || e instanceof PhotoError || e instanceof DriveError) throw new McpToolError(e.message);
+        throw e;
+      }
+    }
+    if (move.length > 0 || args.pasos?.length) throw new McpToolError('mover_fotos y pasos son para copiar desde otro producto: hace falta permitir_otro_producto: true.');
     const select = {
       productId: true,
       title: true,
@@ -1481,13 +1522,13 @@ const copyResearchTool = defineTool({
       ctx.db.publication.findUniqueOrThrow({ where: { id: fromId }, select }),
       ctx.db.publication.findUniqueOrThrow({ where: { id }, select }),
     ]);
-    if (from.productId !== to.productId) throw new McpToolError('Solo se copia entre publicaciones del mismo producto.');
+    if (from.productId !== to.productId) throw new McpToolError('Solo se copia entre publicaciones del mismo producto. Para llevar fotos del paso Fotos a otro producto, por ejemplo a un combo, va permitir_otro_producto: true con los pasos.');
     // La competencia de cada una: la propia o, si el tipo la comparte, la del producto.
     const [fromOwner, toOwner] = await Promise.all([competitorOwner(ctx.db, fromId), competitorOwner(ctx.db, id)]);
     const fromCompetitors = fromOwner ? await loadCompetitors(ctx.db, fromOwner, COMPETITOR_SELECT) : [];
     const sameList = fromOwner?.scope === 'PRODUCT' && toOwner?.scope === 'PRODUCT';
 
-    const wanted = [...new Set(args.copiar)];
+    const wanted = what;
     const copied: Record<string, unknown> = {};
     const skipped: string[] = [];
     const seeds = Array.isArray(from.titleWork?.seeds) ? (from.titleWork.seeds as string[]) : null;
