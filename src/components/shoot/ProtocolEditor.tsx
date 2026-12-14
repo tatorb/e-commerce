@@ -439,14 +439,18 @@ function StepForm({
           <span className="text-sm font-medium">Es</span>
           <div role="radiogroup" aria-label="Foto, video o sin registro" className="flex overflow-hidden rounded-md border">
             {(['PHOTO', 'VIDEO', 'CHECK'] as const).map((k) => (
-              <label
+              // Un botón común: no depende de cómo cada navegador trata una opción escondida adentro de su etiqueta.
+              <button
                 key={k}
-                className={`flex cursor-pointer items-center gap-1.5 border-l px-3 py-2 text-sm first:border-l-0 ${values.kind === k ? 'bg-foreground text-background' : 'bg-background hover:bg-muted'}`}
+                type="button"
+                role="radio"
+                aria-checked={values.kind === k}
+                onClick={() => setValues((v) => ({ ...v, kind: k }))}
+                className={`flex flex-1 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap border-l px-3 py-2 text-sm first:border-l-0 sm:flex-none ${values.kind === k ? 'bg-foreground text-background' : 'bg-background hover:bg-muted'}`}
               >
-                <input type="radio" className="sr-only" name={`${idPrefix}-kind`} checked={values.kind === k} onChange={() => setValues((v) => ({ ...v, kind: k }))} />
-                <ShootKindIcon kind={k} className="h-4 w-4" />
+                <ShootKindIcon kind={k} className="h-4 w-4 pointer-events-none" />
                 {SHOOT_KIND_LABEL[k]}
-              </label>
+              </button>
             ))}
           </div>
         </div>
