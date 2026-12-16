@@ -69,7 +69,7 @@ describe('herramientas de escritura en la lista', () => {
       expect(tools.get(name)).toMatchObject({ readOnlyHint: false, destructiveHint: true });
     }
     for (const name of ['classify_promotions', 'generate_promotion_plan', 'measure_promotion_result']) expect(tools.get(name)).toMatchObject({ readOnlyHint: false, destructiveHint: false });
-    expect(tools.size).toBe(160);
+    expect(tools.size).toBe(161);
   });
 });
 
@@ -699,6 +699,80 @@ describe.skipIf(!url)('herramientas de escritura', () => {
     expect(untitled.data.titulo).toBeNull();
     const board = (await call('get_pipeline_board', {})).data;
     expect(JSON.stringify(board)).not.toContain('"titulo":"Kit de embrague Gol"');
+  });
+
+  it('save_information_batch: carga el paso Información de varios productos, cada uno entero o nada, y valida sin guardar', async () => {
+    const kit = await db.publication.findFirstOrThrow({ where: { externalId: 'MLA1110001' }, select: { id: true, productId: true } });
+    const other = await db.publication.findFirstOrThrow({ where: { externalId: 'MLA2220002' }, select: { id: true, productId: true } });
+    const full = {
+      publicacion: 'MLA1110001',
+      ficha: { linea: 'Liviano nafta', origen: 'Brasil' },
+      ficha_tecnica: [{ nombre: 'Diámetro del disco', valor: '200 mm' }],
+      contenido_del_kit: '1 placa, 1 disco y 1 rulemán',
+      fabricante: { sitio: 'https://fabricante.example.com', texto: 'Kit completo de embrague.' },
+      lo_que_sabe_la_tienda: 'Se vende con garantía.',
+      aclaraciones_para_imagenes: 'No mostrar la caja abierta.',
+      competencia: [{ titulo: 'Kit Embrague Otro', vendidos: 30, vendedor: 'Otro', precio_de_lista: 50000, cuotas_sin_interes: 3, relevado: '2026-10-02' }],
+      preguntas_competencia: '¿Trae el rulemán?',
+      dolores: ['No saber si le sirve'],
+      objeciones: ['Es caro'],
+      garantia_canal: { tipo: 'vendedor', tiempo: 15, unidad: 'dias' },
+      nota: 'Información cargada en tanda.',
+    };
+    const snapshot = async () => ({
+      kit: await db.product.findUniqueOrThrow({ where: { id: kit.productId }, select: { line: true, origin: true, specs: true, kitContents: true } }),
+      other: await db.product.findUniqueOrThrow({ where: { id: other.productId }, select: { specs: true } }),
+      competitors: await db.competitorListing.count(),
+      insights: await db.buyerInsight.count(),
+      notes: await db.publicationNote.count(),
+      warranty: (await db.publication.findUniqueOrThrow({ where: { id: kit.id }, select: { warranty: true } })).warranty,
+    });
+    const empty = await snapshot();
+
+    // Validar: revisa con las mismas reglas y no guarda nada.
+    const checked = await call('save_information_batch', { solo_validar: true, productos: [full] });
+    expect(checked.isError).toBe(false);
+    expect(checked.data.productos).toHaveLength(1);
+    expect(checked.data.productos[0]).toMatchObject({ publicacion: 'MLA1110001', guardado: false, valido: true });
+    expect(checked.data.productos[0].secciones).toEqual(['ficha', 'ficha_tecnica', 'contenido_del_kit', 'fabricante', 'lo_que_sabe_la_tienda', 'aclaraciones_para_imagenes', 'competencia', 'preguntas_competencia', 'dolores', 'objeciones', 'garantia_canal']);
+    expect(await snapshot()).toEqual(empty);
+
+    // Guardar: el que tiene un error no guarda nada suyo, ni lo que estaba bien; los demás sí.
+    const r = await call('save_information_batch', {
+      productos: JSON.stringify({
+        productos: [
+          full,
+          { publicacion: 'MLA2220002', ficha_tecnica: [{ nombre: 'Largo', valor: '10 cm' }], competencia: [{ vendidos: 3 }] },
+          { publicacion: 'MLA9999999', contenido_del_kit: 'Nada' },
+          { publicacion: 'MLA1110001', contenido_del_kit: 'Otra vez' },
+        ],
+      }),
+    });
+    expect(r.isError).toBe(false);
+    expect(r.data.resumen).toBe('1 guardados, 3 con errores.');
+    const [first, second, third, fourth] = r.data.productos;
+    expect(first).toMatchObject({ publicacion: 'MLA1110001', guardado: true });
+    expect(first.secciones).toContain('nota');
+    // El puntaje de antes y el de después, el mismo que muestra la publicación.
+    expect(first).toHaveProperty('puntaje_antes');
+    expect(first.puntaje_despues).toBe((await call('get_publication', { publicacion: 'MLA1110001' })).data.puntaje.valor);
+    expect(second).toMatchObject({ publicacion: 'MLA2220002', guardado: false });
+    expect(second.errores[0]).toMatch(/^competencia: /);
+    expect(third).toMatchObject({ publicacion: 'MLA9999999', guardado: false });
+    expect(fourth.errores[0]).toContain('dos veces');
+    // La respuesta es corta: no devuelve los textos.
+    expect(r.text).not.toContain('Kit completo de embrague');
+    expect(r.text.length).toBeLessThan(1500);
+
+    const after = await snapshot();
+    expect(after.kit).toMatchObject({ line: 'Liviano nafta', origin: 'Brasil', kitContents: '1 placa, 1 disco y 1 rulemán' });
+    expect(JSON.stringify(after.kit.specs)).toContain('200 mm');
+    expect(after.other).toEqual(empty.other);
+    expect([after.competitors - empty.competitors, after.insights - empty.insights, after.notes - empty.notes]).toEqual([1, 2, 1]);
+    expect(after.warranty).not.toEqual(empty.warranty);
+    expect((await db.publicationNote.findFirstOrThrow({ orderBy: { createdAt: 'desc' } })).text).toBe('Información cargada en tanda.');
+    // Queda en la actividad, una vez por producto guardado.
+    expect(await db.activityLog.count({ where: { summary: 'Cargó el paso Información', publicationId: kit.id } })).toBe(1);
   });
 
   it('copy_publication_data: copia lo elegido desde otra del mismo producto', async () => {
