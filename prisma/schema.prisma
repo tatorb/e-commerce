@@ -1485,6 +1485,8 @@ model PhotoEdit {
   variantLabel String?
   // Copiada de otro producto: la foto de la que salió. Así no se copia dos veces.
   copiedFromId String?
+  // El archivo de esa foto cuando se copió: si la del producto se rehace, cambia y se copia de nuevo.
+  copiedFromFile String?
 
   @@index([productId, position])
   @@index([productId, copiedFromId])
@@ -2181,6 +2183,8 @@ enum ShootKind {
   PHOTO
   VIDEO
   CHECK
+  // Foto de producto: no se saca, se trae del producto que forma el combo.
+  PRODUCT
 }
 
 // Un protocolo para sacar las fotos y los videos de un producto: los pasos que
@@ -2234,6 +2238,11 @@ model ShootStep {
   illustrationUrl  String?
   illustrationType String?
   illustrationName String?
+  // En un paso Foto de producto: el paso de foto de otro protocolo del que se trae
+  // la foto, de cada producto que forma el combo.
+  sourceStepId     String?
+  sourceStep       ShootStep?     @relation("StepSource", fields: [sourceStepId], references: [id], onDelete: SetNull)
+  usedBySteps      ShootStep[]    @relation("StepSource")
   // Sacado del protocolo: lo que se sacó con él sigue anotado.
   archivedAt       DateTime?
   createdAt        DateTime       @default(now())
@@ -2243,6 +2252,7 @@ model ShootStep {
   checks           ShootCheck[]
 
   @@index([protocolId, position])
+  @@index([sourceStepId])
   @@map("shoot_steps")
 }
 

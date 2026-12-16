@@ -27,6 +27,7 @@ import {
   type ShootKind,
 } from '@/domain/shoot';
 import { driveRef, ensureFolder, getFile, protocolsFolder, startResumableUpload, withDriveToken } from '@/lib/drive';
+import { combosTouchedBy, combosWithProductSteps, syncComboPhotos, type ComboPhotoResult } from '@/lib/combo-photos';
 import { familyByMeasure } from '@/lib/families';
 import { measuresOf, productPublicationsMedia, readyPhotoIds, type Measure } from '@/lib/media';
 import { originalTypeFor, photoFolderId, photoOwner } from '@/lib/photo-files';
@@ -64,7 +65,7 @@ export async function listProtocols(db: Db, accountId: string, opts: { archived?
       steps: {
         where: { archivedAt: null },
         orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-        select: { id: true, title: true, kind: true, driveDefault: true, mediaPosition: true, position: true, explanation: true, editorNotes: true, moments: true, illustrationUrl: true, illustrationName: true, updatedAt: true },
+        select: { id: true, title: true, kind: true, driveDefault: true, mediaPosition: true, position: true, explanation: true, editorNotes: true, moments: true, illustrationUrl: true, illustrationName: true, updatedAt: true, sourceStepId: true, sourceStep: { select: { title: true, archivedAt: true, protocol: { select: { id: true, name: true } } } } },
       },
     },
   });
@@ -83,6 +84,11 @@ export async function listProtocols(db: Db, accountId: string, opts: { archived?
       editorNotes: s.editorNotes,
       moments: parseMoments(s.moments),
       illustration: s.illustrationUrl ? { href: illustrationHref(s.id, s.updatedAt), name: s.illustrationName ?? 'Ilustración' } : null,
+      // En un paso Foto de producto: de qué paso de qué protocolo trae la foto. Null si ese paso ya no está.
+      source:
+        s.kind === 'PRODUCT' && s.sourceStepId && s.sourceStep && !s.sourceStep.archivedAt
+          ? { stepId: s.sourceStepId, title: s.sourceStep.title, protocolId: s.sourceStep.protocol.id, protocolName: s.sourceStep.protocol.name }
+          : null,
     })),
     // Los pasos de foto en el orden en que aparecen sus fotos en Organización de multimedia.
     mediaOrder: mediaOrderOf(p.steps).map((s) => s.id),
@@ -93,9 +99,9 @@ export async function listProtocols(db: Db, accountId: string, opts: { archived?
 export type ProtocolView = Awaited<ReturnType<typeof listProtocols>>[number];
 export type StepView = ProtocolView['steps'][number];
 
-/** Los pasos de foto en su orden en multimedia; a igual lugar, en el orden en que se sacan. */
+/** Los pasos que dejan fotos (los de foto y los de foto de producto) en su orden en multimedia; a igual lugar, en el orden en que se sacan. */
 function mediaOrderOf<T extends { kind: string; mediaPosition: number; position: number }>(steps: T[]): T[] {
-  return steps.filter((s) => s.kind === 'PHOTO').sort((a, b) => a.mediaPosition - b.mediaPosition || a.position - b.position);
+  return steps.filter((s) => s.kind === 'PHOTO' || s.kind === 'PRODUCT').sort((a, b) => a.mediaPosition - b.mediaPosition || a.position - b.position);
 }
 
 /** Dónde se ve la ilustración de un paso. Cambia con el paso, para no mostrar una vieja. */
@@ -184,14 +190,32 @@ export async function moveProtocol(db: Db, args: { accountId: string; protocolId
   });
 }
 
+/**
+ * De dónde trae la foto un paso Foto de producto: un paso de foto, en uso, de otro protocolo de la cuenta.
+ * En los demás pasos no hay origen.
+ */
+async function stepSource(db: Db, args: { accountId: string; protocolId: string; kind: string; sourceStepId: string | null }): Promise<string | null> {
+  if (args.kind !== 'PRODUCT') return null;
+  if (!args.sourceStepId) throw new ShootError('Elegí de qué protocolo y de qué paso se trae la foto.');
+  const source = await db.shootStep.findFirst({
+    where: { id: args.sourceStepId, archivedAt: null, protocol: { accountId: args.accountId } },
+    select: { id: true, kind: true, protocolId: true },
+  });
+  if (!source) throw new ShootError('El paso del que se trae la foto no está en los protocolos de la cuenta.');
+  if (source.kind !== 'PHOTO') throw new ShootError('La foto se trae de un paso de foto.');
+  if (source.protocolId === args.protocolId) throw new ShootError('La foto se trae de un paso de otro protocolo, el de los productos que forman el combo.');
+  return source.id;
+}
+
 export async function addStep(db: Db, args: { accountId: string; protocolId: string; input: unknown }): Promise<string> {
   await protocolIn(db, args.accountId, args.protocolId);
   const data = parsed(stepInput, args.input);
   // Un paso nuevo va último, para sacarlo y en multimedia.
   const last = await db.shootStep.aggregate({ where: { protocolId: args.protocolId }, _max: { position: true, mediaPosition: true } });
   const driveDefault = data.kind === 'VIDEO' && data.driveDefault;
+  const sourceStepId = await stepSource(db, { accountId: args.accountId, protocolId: args.protocolId, kind: data.kind, sourceStepId: data.sourceStepId });
   const s = await db.shootStep.create({
-    data: { protocolId: args.protocolId, ...data, driveDefault, position: (last._max.position ?? -1) + 1, mediaPosition: (last._max.mediaPosition ?? -1) + 1 },
+    data: { protocolId: args.protocolId, ...data, sourceStepId, driveDefault, position: (last._max.position ?? -1) + 1, mediaPosition: (last._max.mediaPosition ?? -1) + 1 },
   });
   if (driveDefault) await db.shootStep.updateMany({ where: { protocolId: args.protocolId, id: { not: s.id } }, data: { driveDefault: false } });
   return s.id;
@@ -202,8 +226,9 @@ export async function updateStep(db: Db, args: { accountId: string; stepId: stri
   const data = parsed(stepInput, args.input);
   // Solo un paso de video puede ser el de los videos del Drive, y uno por protocolo.
   const driveDefault = data.kind === 'VIDEO' && data.driveDefault;
+  const sourceStepId = await stepSource(db, { accountId: args.accountId, protocolId: step.protocolId, kind: data.kind, sourceStepId: data.sourceStepId });
   await db.$transaction([
-    db.shootStep.update({ where: { id: args.stepId }, data: { ...data, driveDefault } }),
+    db.shootStep.update({ where: { id: args.stepId }, data: { ...data, sourceStepId, driveDefault } }),
     ...(driveDefault ? [db.shootStep.updateMany({ where: { protocolId: step.protocolId, id: { not: args.stepId } }, data: { driveDefault: false } })] : []),
   ]);
 }
@@ -227,7 +252,7 @@ export async function moveStep(db: Db, args: { accountId: string; stepId: string
 /** Corre un paso de foto un lugar en el orden de Organización de multimedia. No cambia el orden en que se sacan. */
 export async function moveStepInMedia(db: Db, args: { accountId: string; stepId: string; by?: number; to?: number }): Promise<void> {
   const step = await stepIn(db, args.accountId, args.stepId);
-  if (step.kind !== 'PHOTO') throw new ShootError('Solo los pasos de foto tienen lugar en multimedia.');
+  if (step.kind !== 'PHOTO' && step.kind !== 'PRODUCT') throw new ShootError('Solo los pasos de foto tienen lugar en multimedia.');
   const steps = await db.shootStep.findMany({
     where: { protocolId: step.protocolId, archivedAt: null },
     select: { id: true, kind: true, mediaPosition: true, position: true },
@@ -376,7 +401,8 @@ export async function shootPlan(db: Db, accountId: string, productId: string) {
     product: pickOf(p),
     // Todas, aunque sea una sola: la medida siempre se elige. Sin nombre, se nombra por su SKU.
     measures: measures.map((m) => ({ key: m.key, label: m.label, named: m.measure !== null })),
-    protocols,
+    // Los pasos Foto de producto no se sacan: se llenan solos.
+    protocols: protocols.map((pr) => ({ ...pr, steps: pr.steps.filter((st) => st.kind !== 'PRODUCT') })),
     shots,
   };
 }
@@ -770,6 +796,26 @@ export async function placeShotPhotosQuietly(db: Db, productId: string): Promise
   } catch (e) {
     console.error('No se pudieron sumar las fotos registradas a las publicaciones.', e);
   }
+  try {
+    await refreshComboPhotos(db, productId);
+  } catch (e) {
+    console.error('No se pudieron llenar las fotos de producto de los combos.', e);
+  }
+}
+
+/**
+ * Las fotos de producto de los combos que arma este producto, y las suyas si es un combo: se copian las que
+ * faltan, se cambian las que se rehicieron y quedan elegidas en las publicaciones del combo, en el lugar de su paso.
+ */
+export async function refreshComboPhotos(db: Db, productId: string, opts: { userId?: string | null } = {}): Promise<ComboPhotoResult[]> {
+  const out: ComboPhotoResult[] = [];
+  for (const comboId of await combosTouchedBy(db, productId)) {
+    const r = await syncComboPhotos(db, comboId, opts);
+    if (!r) continue;
+    if (r.added > 0) await placeShotPhotos(db, comboId);
+    out.push(r);
+  }
+  return out;
 }
 
 /** Para la tarea de cada hora: suma las fotos registradas que quedaron listas sin sumarse. */
@@ -786,6 +832,16 @@ export async function placeAllShotPhotos(db: Db, opts: { budgetMs: number }): Pr
   for (const [i, r] of rows.entries()) {
     if (i > 0 && Date.now() - begun > opts.budgetMs) return { placed, pending: true };
     placed += await placeShotPhotos(db, r.productId);
+  }
+  // Las fotos de producto de los combos: las que faltaban y las que se rehicieron.
+  for (const comboId of await combosWithProductSteps(db)) {
+    if (Date.now() - begun > opts.budgetMs) return { placed, pending: true };
+    try {
+      const r = await syncComboPhotos(db, comboId);
+      if (r && r.added > 0) placed += await placeShotPhotos(db, comboId);
+    } catch (e) {
+      console.error('No se pudieron llenar las fotos de producto del combo', comboId, e instanceof Error ? e.message : e);
+    }
   }
   return { placed, pending: false };
 }

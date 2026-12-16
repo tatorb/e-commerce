@@ -12,6 +12,8 @@ import { approveStep, archivePhoto, claimNext, redoStep } from '@/lib/photo-queu
 import { createWorkerKey, verifyWorkerRequest } from '@/lib/image-worker';
 import { readStored, removeStored } from '@/lib/stored-files';
 import { copyPhotosToProduct, movePhotosToProduct } from '@/lib/photo-copy';
+import { comboPhotoPlan } from '@/lib/combo-photos';
+import { addStep, listProtocols, placeShotPhotosQuietly, refreshComboPhotos, shootPlan } from '@/lib/shoot';
 import { startFakeGoogle, type FakeGoogle } from './fake-google';
 
 // Las fotos y los archivos del fabricante en el Drive del estudio, contra un
@@ -241,6 +243,93 @@ describe.skipIf(!url)('fotos y archivos en el Drive', () => {
     expect([again.copied.length, again.already]).toEqual([0, 3]);
     expect(await db.photoEdit.count({ where: { productId: comboId } })).toBe(5);
     await expect(copyPhotosToProduct(db, { accountId, fromPublicationId: boxPub, toPublicationId: comboPub, steps: ['Combo completo'], userId })).rejects.toThrow('no tiene fotos listas');
+  });
+
+  it('las fotos de producto de un combo se llenan solas según su protocolo, siguen al producto y esperan a las que faltan', async () => {
+    const channel = await db.channel.upsert({ where: { kind: 'MERCADOLIBRE' }, update: {}, create: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
+    const store = await db.store.create({ data: { accountId, channelId: channel.id, name: 'Tienda' } });
+    const protocol = async (name: string, productType: string, position: number) => (await db.shootProtocol.create({ data: { accountId, name, productType, position } })).id;
+    const [rods, bearings, kit] = [await protocol('Bielas', 'Biela', 0), await protocol('Cojinetes', 'Cojinete', 1), await protocol('Biela con cojinetes', 'Combo de biela', 2)];
+    const rodFront = await addStep(db, { accountId, protocolId: rods, input: { title: 'Frente', kind: 'PHOTO' } });
+    await addStep(db, { accountId, protocolId: rods, input: { title: 'Lateral', kind: 'PHOTO' } });
+    const bearingFront = await addStep(db, { accountId, protocolId: bearings, input: { title: 'Frente', kind: 'PHOTO' } });
+    const spin = await addStep(db, { accountId, protocolId: bearings, input: { title: 'Giro', kind: 'VIDEO' } });
+    const whole = await addStep(db, { accountId, protocolId: kit, input: { title: 'Conjunto', kind: 'PHOTO' } });
+    // Un paso Foto de producto trae la foto de un paso de foto de otro protocolo.
+    await expect(addStep(db, { accountId, protocolId: kit, input: { title: 'Biela', kind: 'PRODUCT' } })).rejects.toThrow('Elegí de qué protocolo');
+    await expect(addStep(db, { accountId, protocolId: kit, input: { title: 'Biela', kind: 'PRODUCT', sourceStepId: whole } })).rejects.toThrow('de otro protocolo');
+    await expect(addStep(db, { accountId, protocolId: kit, input: { title: 'Biela', kind: 'PRODUCT', sourceStepId: spin } })).rejects.toThrow('de un paso de foto');
+    const fromRod = await addStep(db, { accountId, protocolId: kit, input: { title: 'Biela, de frente', kind: 'PRODUCT', sourceStepId: rodFront } });
+    const fromBearing = await addStep(db, { accountId, protocolId: kit, input: { title: 'Cojinete, de frente', kind: 'PRODUCT', sourceStepId: bearingFront } });
+    const view = (await listProtocols(db, accountId)).find((p) => p.id === kit)!;
+    expect(view.steps.map((st) => [st.kind, st.source?.protocolName ?? null, st.source?.title ?? null])).toEqual([['PHOTO', null, null], ['PRODUCT', 'Bielas', 'Frente'], ['PRODUCT', 'Cojinetes', 'Frente']]);
+    expect(view.mediaOrder).toEqual([whole, fromRod, fromBearing]);
+
+    const product = async (name: string, productType: string) => (await db.product.create({ data: { accountId, name, productType } })).id;
+    const [rod, bearing, combo] = [await product('Biela B1', 'Biela'), await product('Cojinete C1', 'Cojinete'), await product('Biela con cojinetes', 'Combo de biela')];
+    await db.comboItem.createMany({ data: [{ comboId: combo, productId: rod, position: 0 }, { comboId: combo, productId: bearing, position: 1 }] });
+    const pubId = (await db.publication.create({ data: { productId: combo, storeId: store.id, title: 'Combo', channelStatus: 'UNPUBLISHED' } })).id;
+    // El operario no ve los pasos que se llenan solos.
+    expect((await shootPlan(db, accountId, combo))!.protocols.find((p) => p.id === kit)!.steps.map((st) => st.title)).toEqual(['Conjunto']);
+    const shot = async (productId: string, name: string, shootStepId: string) => {
+      const owner = await photoOwner(db, productId);
+      const parent = await withDriveToken(db, (token, email) => ensureFolder(db, token, email, photoFolder(owner.account, owner.product, 'originales')));
+      const file = google.addFile({ name, mimeType: 'image/jpeg', parents: [parent], data: Buffer.from(name) });
+      return (await addDriveOriginal(db, { productId, file: { id: file.id, name, size: 10 }, userId, asIs: true, shot: { shootStepId, variantKey: null, variantLabel: null } })).id;
+    };
+    const media = async () => ((await db.publication.findUniqueOrThrow({ where: { id: pubId } })).media as { editId: string }[] | null)?.map((m) => m.editId) ?? null;
+    const copyOf = async (from: string) => (await db.photoEdit.findFirstOrThrow({ where: { productId: combo, copiedFromId: from, archivedAt: null } })).id;
+
+    // La biela ya tiene su foto; el cojinete todavía no.
+    const rodPhoto = await shot(rod, 'biela-frente.jpg', rodFront);
+    // Se saca la foto del combo: queda lista y se llena la de la biela, en el lugar de su paso.
+    const wholePhoto = await shot(combo, 'conjunto.jpg', whole);
+    await placeShotPhotosQuietly(db, combo);
+    const rodCopy = await copyOf(rodPhoto);
+    expect(await media()).toEqual([wholePhoto, rodCopy]);
+    const waiting = (await comboPhotoPlan(db, combo))!;
+    expect([waiting.kept, waiting.add.length, waiting.remove.length]).toEqual([1, 0, 0]);
+    expect(waiting.missing).toEqual([{ stepTitle: 'Cojinete, de frente', sourceTitle: 'Frente', productName: 'Cojinete C1' }]);
+
+    // Cuando el cojinete tiene su foto, entra sola al combo.
+    const bearingPhoto = await shot(bearing, 'cojinete-frente.jpg', bearingFront);
+    await placeShotPhotosQuietly(db, bearing);
+    const bearingCopy = await copyOf(bearingPhoto);
+    expect(await media()).toEqual([wholePhoto, rodCopy, bearingCopy]);
+    expect((await comboPhotoPlan(db, combo))!.missing).toEqual([]);
+    // Otra vuelta no repite nada.
+    await placeShotPhotosQuietly(db, rod);
+    expect(await db.photoEdit.count({ where: { productId: combo, archivedAt: null } })).toBe(3);
+
+    // La foto de la biela se rehace: el combo queda con la nueva, en el mismo lugar.
+    const owner = await photoOwner(db, rod);
+    const rodFolder = await withDriveToken(db, (token, email) => ensureFolder(db, token, email, photoFolder(owner.account, owner.product, 'originales')));
+    const redone = google.addFile({ name: 'biela-frente-nueva.jpg', mimeType: 'image/jpeg', parents: [rodFolder], data: Buffer.from('nueva') });
+    await db.photoEdit.update({ where: { id: rodPhoto }, data: { originalUrl: `drive:${redone.id}`, originalName: 'biela-frente-nueva.jpg' } });
+    // Con el orden cambiado a mano: la nueva va donde estaba la vieja.
+    await db.publication.update({ where: { id: pubId }, data: { media: [{ kind: 'edit', editId: rodCopy }, { kind: 'edit', editId: wholePhoto }, { kind: 'edit', editId: bearingCopy }] } });
+    const [changed] = await refreshComboPhotos(db, rod);
+    expect([changed.added, changed.replaced, changed.removed]).toEqual([0, 1, 0]);
+    const newRodCopy = await copyOf(rodPhoto);
+    expect(newRodCopy).not.toBe(rodCopy);
+    expect(await media()).toEqual([newRodCopy, wholePhoto, bearingCopy]);
+    expect((await db.photoEdit.findUniqueOrThrow({ where: { id: rodCopy } })).archivedAt).not.toBeNull();
+
+    // El cojinete sale del combo: su foto ya no va.
+    await db.comboItem.deleteMany({ where: { comboId: combo, productId: bearing } });
+    const [gone] = await refreshComboPhotos(db, combo);
+    expect([gone.added, gone.replaced, gone.removed]).toEqual([0, 0, 1]);
+    expect(await media()).toEqual([newRodCopy, wholePhoto]);
+    // Queda en el registro de la publicación del combo.
+    const log = await db.channelSyncChange.findMany({ where: { publicationId: pubId }, orderBy: { id: 'asc' } });
+    expect(log.map((l) => l.message)).toEqual([
+      'Fotos de producto del combo: 1 de producto sumadas. De Biela B1.',
+      'Fotos de producto del combo: 1 de producto sumadas. De Cojinete C1.',
+      'Fotos de producto del combo: 1 cambiadas por la que se rehízo. De Biela B1.',
+      'Fotos de producto del combo: 1 sacadas porque ya no van.',
+    ]);
+    // Un producto que no es combo, o un combo sin esos pasos: nada.
+    expect(await comboPhotoPlan(db, rod)).toBeNull();
   });
 
   it('lee y manda a la papelera lo que está en el Drive', async () => {

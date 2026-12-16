@@ -8,13 +8,14 @@ import { z } from 'zod';
 
 // Un paso es de una foto, de un video, o sin registro: algo que se hace y se
 // marca Listo, como preparar o limpiar el lugar.
-export type ShootKind = 'PHOTO' | 'VIDEO' | 'CHECK';
-export type MediaKind = Exclude<ShootKind, 'CHECK'>;
+// O una foto de producto: no se saca, se trae sola del producto que forma el combo.
+export type ShootKind = 'PHOTO' | 'VIDEO' | 'CHECK' | 'PRODUCT';
+export type MediaKind = 'PHOTO' | 'VIDEO';
 
-export const SHOOT_KIND_LABEL: Record<ShootKind, string> = { PHOTO: 'Foto', VIDEO: 'Video', CHECK: 'Sin registro' };
+export const SHOOT_KIND_LABEL: Record<ShootKind, string> = { PHOTO: 'Foto', VIDEO: 'Video', CHECK: 'Sin registro', PRODUCT: 'Foto de producto' };
 
 /** Cómo se dice de qué es un paso: "Ese paso es de una foto". */
-export const SHOOT_KIND_TEXT: Record<ShootKind, string> = { PHOTO: 'de una foto', VIDEO: 'de un video', CHECK: 'sin registro' };
+export const SHOOT_KIND_TEXT: Record<ShootKind, string> = { PHOTO: 'de una foto', VIDEO: 'de un video', CHECK: 'sin registro', PRODUCT: 'de una foto de producto, que se trae sola' };
 
 export const protocolInput = z.object({
   name: z.string().trim().min(1, 'Poné un nombre.').max(120, 'El nombre es muy largo.'),
@@ -25,7 +26,9 @@ export const protocolInput = z.object({
 
 export const stepInput = z.object({
   title: z.string().trim().min(1, 'Poné un título.').max(120, 'El título es muy largo.'),
-  kind: z.enum(['PHOTO', 'VIDEO', 'CHECK']),
+  kind: z.enum(['PHOTO', 'VIDEO', 'CHECK', 'PRODUCT']),
+  // En un paso Foto de producto: el paso de foto de otro protocolo del que se trae la foto.
+  sourceStepId: z.string().trim().min(1).nullable().default(null),
   explanation: z.string().trim().max(4000, 'La explicación es muy larga.').default(''),
   // Para Claude, en el trabajador de imágenes: qué tener en cuenta al corregir las fotos de este paso.
   editorNotes: z.string().trim().max(2000, 'Las indicaciones para el editor son muy largas.').default(''),

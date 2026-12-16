@@ -43,7 +43,7 @@ async function guard<T extends object>(accountSlug: string, run: () => Promise<T
 
 const section = 'protocolos' as const;
 
-type StepInput = { title: string; kind: string; explanation: string; editorNotes: string; moments?: { texto: string; importancia: string }[]; driveDefault?: boolean };
+type StepInput = { title: string; kind: string; explanation: string; editorNotes: string; moments?: { texto: string; importancia: string }[]; driveDefault?: boolean; sourceStepId?: string | null };
 type ProtocolInput = { name: string; description: string; productType: string | null };
 
 /** Guarda cómo se editan los videos de la cuenta: la voz, la música, los subtítulos y lo que se hace solo. */

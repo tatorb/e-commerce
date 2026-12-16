@@ -166,6 +166,7 @@ export function ProtocolEditor({ accountSlug, protocols, types, extras = [], ini
             key={protocol.id}
             accountSlug={accountSlug}
             protocol={protocol}
+            sources={active.filter((o) => o.id !== protocol.id).map((o) => ({ id: o.id, name: o.name, steps: o.steps.filter((st) => st.kind === 'PHOTO').map((st) => ({ id: st.id, title: st.title })) }))}
             types={protocol.archived ? types : types.filter((t) => t === protocol.productType || !active.some((o) => o.productType === t))}
           />
         ) : null}
@@ -237,7 +238,7 @@ function NewProtocol({ accountSlug, first, types, onCreated }: { accountSlug: st
   );
 }
 
-function ProtocolCard({ accountSlug, protocol, types }: { accountSlug: string; protocol: ProtocolView; types: string[] }) {
+function ProtocolCard({ accountSlug, protocol, types, sources }: { accountSlug: string; protocol: ProtocolView; types: string[]; sources: Sources }) {
   const [editing, setEditing] = useState(false);
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState(protocol.name);
@@ -304,7 +305,7 @@ function ProtocolCard({ accountSlug, protocol, types }: { accountSlug: string; p
         <p className="px-4 py-4 text-sm text-muted-foreground">Todavía no tiene pasos.</p>
       ) : (
         <SortableList items={protocol.steps} disabled={protocol.archived || pending} className="divide-y" onMove={(id, to) => run(() => placeStepAction(accountSlug, id, to))}>
-          {(s, i, handle) => <StepRow accountSlug={accountSlug} step={s} n={i + 1} archived={protocol.archived} videoSteps={videoSteps} handle={handle} />}
+          {(s, i, handle) => <StepRow accountSlug={accountSlug} step={s} n={i + 1} archived={protocol.archived} videoSteps={videoSteps} handle={handle} sources={sources} />}
         </SortableList>
       )}
       {protocol.mediaOrder.length > 0 ? <MediaOrder accountSlug={accountSlug} protocol={protocol} /> : null}
@@ -313,7 +314,8 @@ function ProtocolCard({ accountSlug, protocol, types }: { accountSlug: string; p
           {adding ? (
             <StepForm
               idPrefix={`new-${protocol.id}`}
-              initial={{ title: '', kind: 'PHOTO', explanation: '', editorNotes: '', moments: [], driveDefault: false }}
+              sources={sources}
+              initial={{ title: '', kind: 'PHOTO', explanation: '', editorNotes: '', moments: [], driveDefault: false, sourceStepId: null }}
               saveLabel="Agregar paso"
               onCancel={() => setAdding(false)}
               onSave={async (values) => {
@@ -374,7 +376,10 @@ function MediaOrder({ accountSlug, protocol }: { accountSlug: string; protocol: 
   );
 }
 
-type StepValues = { title: string; kind: ShootKind; explanation: string; editorNotes: string; moments: VideoMoment[]; driveDefault: boolean };
+type StepValues = { title: string; kind: ShootKind; explanation: string; editorNotes: string; moments: VideoMoment[]; driveDefault: boolean; sourceStepId: string | null };
+
+/** Los otros protocolos con sus pasos de foto: de ahí trae la foto un paso Foto de producto. */
+type Sources = { id: string; name: string; steps: { id: string; title: string }[] }[];
 
 /** Los momentos de un paso de video, en orden: qué pasa en cada uno y qué tan importante es. */
 function MomentsField({ idPrefix, moments, onChange }: { idPrefix: string; moments: VideoMoment[]; onChange: (m: VideoMoment[]) => void }) {
@@ -445,14 +450,73 @@ function MomentsField({ idPrefix, moments, onChange }: { idPrefix: string; momen
   );
 }
 
+/** De dónde trae la foto un paso Foto de producto: el protocolo de los productos del combo y uno de sus pasos de foto. */
+function SourcePicker({ idPrefix, sources, value, onChange }: { idPrefix: string; sources: Sources; value: string | null; onChange: (stepId: string | null, title: string) => void }) {
+  const current = sources.find((p) => p.steps.some((s) => s.id === value));
+  const [protocolId, setProtocolId] = useState(current?.id ?? '');
+  const protocol = sources.find((p) => p.id === protocolId);
+  const select = 'h-9 w-full rounded-md border bg-background px-2 text-sm';
+  return (
+    <div className="space-y-2 rounded-md border bg-muted/40 p-3">
+      <p className="text-sm">
+        Este paso no se saca. Cuando el combo tiene sus fotos, trae sola la foto de ese paso de cada producto que lo forma, y la cambia si el producto la rehace.
+      </p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <Label htmlFor={`${idPrefix}-source-protocol`}>Del protocolo</Label>
+          <select
+            id={`${idPrefix}-source-protocol`}
+            className={select}
+            value={protocolId}
+            onChange={(e) => {
+              setProtocolId(e.target.value);
+              onChange(null, '');
+            }}
+          >
+            <option value="">Elegí el protocolo</option>
+            {sources.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor={`${idPrefix}-source-step`}>La foto del paso</Label>
+          <select
+            id={`${idPrefix}-source-step`}
+            className={select}
+            value={value ?? ''}
+            disabled={!protocol}
+            onChange={(e) => {
+              const step = protocol?.steps.find((s) => s.id === e.target.value);
+              onChange(step?.id ?? null, step && protocol ? `${protocol.name}: ${step.title}` : '');
+            }}
+          >
+            <option value="">{protocol && protocol.steps.length === 0 ? 'Ese protocolo no tiene pasos de foto' : 'Elegí el paso'}</option>
+            {protocol?.steps.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.title}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+      {sources.length === 0 ? <p className="text-xs text-muted-foreground">Todavía no hay otro protocolo del que traer fotos.</p> : null}
+    </div>
+  );
+}
+
 function StepForm({
   idPrefix,
+  sources,
   initial,
   saveLabel,
   onSave,
   onCancel,
 }: {
   idPrefix: string;
+  sources: Sources;
   initial: StepValues;
   saveLabel: string;
   onSave: (v: StepValues) => Promise<boolean>;
@@ -464,18 +528,18 @@ function StepForm({
     <div className="space-y-3">
       <div className="grid gap-3 sm:grid-cols-[1fr_auto]">
         <div className="space-y-1.5">
-          <Label htmlFor={`${idPrefix}-title`}>{values.kind === 'CHECK' ? 'Qué hacer' : 'Qué sacar'}</Label>
+          <Label htmlFor={`${idPrefix}-title`}>{values.kind === 'CHECK' ? 'Qué hacer' : values.kind === 'PRODUCT' ? 'Cómo se llama el paso' : 'Qué sacar'}</Label>
           <Input
             id={`${idPrefix}-title`}
             value={values.title}
             onChange={(e) => setValues((v) => ({ ...v, title: e.target.value }))}
-            placeholder={values.kind === 'CHECK' ? 'Por ejemplo: Limpiar el lugar' : 'Por ejemplo: Frente, sobre fondo blanco'}
+            placeholder={values.kind === 'CHECK' ? 'Por ejemplo: Limpiar el lugar' : values.kind === 'PRODUCT' ? 'Por ejemplo: Biela, de frente' : 'Por ejemplo: Frente, sobre fondo blanco'}
           />
         </div>
         <div className="space-y-1.5">
           <span className="text-sm font-medium">Es</span>
-          <div role="radiogroup" aria-label="Foto, video o sin registro" className="flex overflow-hidden rounded-md border">
-            {(['PHOTO', 'VIDEO', 'CHECK'] as const).map((k) => (
+          <div role="radiogroup" aria-label="Foto, video, sin registro o foto de producto" className="flex flex-wrap overflow-hidden rounded-md border">
+            {(['PHOTO', 'VIDEO', 'CHECK', 'PRODUCT'] as const).map((k) => (
               // Un botón común: no depende de cómo cada navegador trata una opción escondida adentro de su etiqueta.
               <button
                 key={k}
@@ -492,7 +556,7 @@ function StepForm({
           </div>
         </div>
       </div>
-      <div className="space-y-1.5">
+      <div className={values.kind === 'PRODUCT' ? 'hidden' : 'space-y-1.5'}>
         <Label htmlFor={`${idPrefix}-explanation`}>Explicación para el operario</Label>
         <Textarea
           id={`${idPrefix}-explanation`}
@@ -506,6 +570,7 @@ function StepForm({
           }
         />
       </div>
+      {values.kind === 'PRODUCT' ? <SourcePicker idPrefix={idPrefix} sources={sources} value={values.sourceStepId} onChange={(sourceStepId, title) => setValues((v) => ({ ...v, sourceStepId, title: v.title.trim() ? v.title : title }))} /> : null}
       {values.kind === 'PHOTO' ? (
         <div className="space-y-1.5">
           <Label htmlFor={`${idPrefix}-editor-notes`}>Indicaciones para el editor</Label>
@@ -546,10 +611,10 @@ function StepForm({
       <div className="flex gap-2">
         <Button
           pending={pending}
-          disabled={pending || !values.title.trim()}
+          disabled={pending || !values.title.trim() || (values.kind === 'PRODUCT' && !values.sourceStepId)}
           onClick={async () => {
             setPending(true);
-            await onSave({ ...values, moments: values.kind === 'VIDEO' ? values.moments.filter((m) => m.texto.trim()) : [], driveDefault: values.kind === 'VIDEO' && values.driveDefault });
+            await onSave({ ...values, moments: values.kind === 'VIDEO' ? values.moments.filter((m) => m.texto.trim()) : [], driveDefault: values.kind === 'VIDEO' && values.driveDefault, sourceStepId: values.kind === 'PRODUCT' ? values.sourceStepId : null });
             setPending(false);
           }}
         >
@@ -563,7 +628,7 @@ function StepForm({
   );
 }
 
-function StepRow({ accountSlug, step, n, archived, videoSteps, handle }: { accountSlug: string; step: StepView; n: number; archived: boolean; videoSteps: number; handle: Handle }) {
+function StepRow({ accountSlug, step, n, archived, videoSteps, handle, sources }: { accountSlug: string; step: StepView; n: number; archived: boolean; videoSteps: number; handle: Handle; sources: Sources }) {
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
@@ -594,7 +659,8 @@ function StepRow({ accountSlug, step, n, archived, videoSteps, handle }: { accou
       <div className="px-4 py-4">
         <StepForm
           idPrefix={`step-${step.id}`}
-          initial={{ title: step.title, kind: step.kind, explanation: step.explanation, editorNotes: step.editorNotes, moments: step.moments, driveDefault: step.driveDefault }}
+          sources={sources}
+          initial={{ title: step.title, kind: step.kind, explanation: step.explanation, editorNotes: step.editorNotes, moments: step.moments, driveDefault: step.driveDefault, sourceStepId: step.source?.stepId ?? null }}
           saveLabel="Guardar"
           onCancel={() => setEditing(false)}
           onSave={async (values) => {
@@ -656,6 +722,13 @@ function StepRow({ accountSlug, step, n, archived, videoSteps, handle }: { accou
           </Badge>
         </div>
         <p className="font-medium">{step.title}</p>
+        {step.kind === 'PRODUCT' ? (
+          <p className={`text-sm ${step.source ? 'text-muted-foreground' : 'text-destructive'}`}>
+            {step.source
+              ? `No se saca: trae la foto «${step.source.title}» del protocolo ${step.source.protocolName}, de cada producto que forma el combo.`
+              : 'El paso del que traía la foto ya no está. Editalo y elegí otro.'}
+          </p>
+        ) : null}
         {step.kind === 'VIDEO' && videoSteps > 1 ? (
           <p className="text-xs text-muted-foreground">{step.driveDefault ? 'Se usa para los videos copiados al Drive.' : 'No se usa para los videos copiados al Drive.'}</p>
         ) : null}

@@ -769,7 +769,7 @@ export function ShootSession({
         {step.explanation ? <p className="whitespace-pre-line text-sm">{step.explanation}</p> : null}
         {step.kind === 'CHECK' ? (
           checkArea(step)
-        ) : (
+        ) : step.kind === 'PRODUCT' ? null : (
           <>
             {!capture ? <ShotViewer title="Lo que ya registraste en este paso" items={media} withMeasure={withMeasure} /> : null}
             {captureArea([step.kind], media.length > 0)}
