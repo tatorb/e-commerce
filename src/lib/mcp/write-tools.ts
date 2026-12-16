@@ -1452,6 +1452,21 @@ const COPYABLE = {
 } as const;
 type Copyable = keyof typeof COPYABLE;
 
+// Hay clientes que mandan texto donde va una lista o un sí o no. Una lista escrita ("[...]") se lee como lista;
+// si no, es un solo valor: los títulos de los pasos llevan comas.
+const textAsList = (v: unknown) => {
+  if (typeof v !== 'string') return v;
+  if (v.trim().startsWith('[')) {
+    try {
+      return JSON.parse(v);
+    } catch {
+      // No era una lista escrita: sigue como un solo valor.
+    }
+  }
+  return [v];
+};
+const textAsBoolean = (v: unknown) => (v === 'true' ? true : v === 'false' ? false : v);
+
 const copyResearchTool = defineTool({
   name: 'copy_publication_data',
   section: ['pipeline', 'publicaciones'],
@@ -1468,12 +1483,12 @@ const copyResearchTool = defineTool({
       .min(1)
       .optional()
       .describe('Qué copiar. Entre productos distintos, solo "fotos".'),
-    permitir_otro_producto: z.boolean().optional().describe('true para copiar o pasar fotos desde una publicación de otro producto. Sin esto, solo se copia entre publicaciones del mismo producto.'),
+    permitir_otro_producto: z.preprocess(textAsBoolean, z.boolean().optional()).describe('true para copiar o pasar fotos desde una publicación de otro producto. Sin esto, solo se copia entre publicaciones del mismo producto.'),
     pasos: z
-      .array(z.string().min(1)).max(60).optional()
+      .preprocess(textAsList, z.array(z.string().min(1)).max(60).optional())
       .describe('Con permitir_otro_producto y "fotos": los pasos del protocolo que se copian, por su título, "todos" para todos, y "sin paso" para las fotos que no salieron de un paso.'),
     mover_fotos: z
-      .array(z.string().min(1)).max(60).optional()
+      .preprocess(textAsList, z.array(z.string().min(1)).max(60).optional())
       .describe('Con permitir_otro_producto: fotos que quedaron por error en el producto de origen y pasan al de destino, como en get_publication_media (corregida:<id>).'),
   }),
   readOnly: false,
