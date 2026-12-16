@@ -166,21 +166,21 @@ export async function archiveProtocol(db: Db, args: { accountId: string; protoco
   await db.shootProtocol.update({ where: { id: args.protocolId }, data: { archivedAt: args.archived ? new Date() : null } });
 }
 
-/** Lo corre un lugar para arriba (-1) o para abajo (1) y deja el orden prolijo. */
-async function reorder(ids: string[], id: string, by: number, save: (id: string, position: number) => Promise<unknown>) {
+/** Lo corre un lugar para arriba (-1) o para abajo (1), o lo deja en el lugar `to` (desde 0), y deja el orden prolijo. */
+async function reorder(ids: string[], id: string, move: { by?: number; to?: number }, save: (id: string, position: number) => Promise<unknown>) {
   const from = ids.indexOf(id);
-  const to = from + Math.sign(by);
-  if (from < 0 || to < 0 || to >= ids.length) return;
-  const next = [...ids];
-  [next[from], next[to]] = [next[to], next[from]];
+  const to = move.to !== undefined ? Math.max(0, Math.min(ids.length - 1, Math.trunc(move.to))) : from + Math.sign(move.by ?? 0);
+  if (from < 0 || to < 0 || to >= ids.length || to === from || Number.isNaN(to)) return;
+  const next = ids.filter((x) => x !== id);
+  next.splice(to, 0, id);
   for (const [i, item] of next.entries()) await save(item, i);
 }
 
-export async function moveProtocol(db: Db, args: { accountId: string; protocolId: string; by: number }): Promise<void> {
+export async function moveProtocol(db: Db, args: { accountId: string; protocolId: string; by?: number; to?: number }): Promise<void> {
   await protocolIn(db, args.accountId, args.protocolId);
   const ids = (await listProtocols(db, args.accountId)).map((p) => p.id);
   await db.$transaction(async (tx) => {
-    await reorder(ids, args.protocolId, args.by, (id, position) => tx.shootProtocol.update({ where: { id }, data: { position } }));
+    await reorder(ids, args.protocolId, args, (id, position) => tx.shootProtocol.update({ where: { id }, data: { position } }));
   });
 }
 
@@ -214,18 +214,18 @@ export async function removeStep(db: Db, args: { accountId: string; stepId: stri
   await db.shootStep.update({ where: { id: args.stepId }, data: { archivedAt: new Date() } });
 }
 
-export async function moveStep(db: Db, args: { accountId: string; stepId: string; by: number }): Promise<void> {
+export async function moveStep(db: Db, args: { accountId: string; stepId: string; by?: number; to?: number }): Promise<void> {
   const step = await stepIn(db, args.accountId, args.stepId);
   const ids = (
     await db.shootStep.findMany({ where: { protocolId: step.protocolId, archivedAt: null }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }], select: { id: true } })
   ).map((s) => s.id);
   await db.$transaction(async (tx) => {
-    await reorder(ids, args.stepId, args.by, (id, position) => tx.shootStep.update({ where: { id }, data: { position } }));
+    await reorder(ids, args.stepId, args, (id, position) => tx.shootStep.update({ where: { id }, data: { position } }));
   });
 }
 
 /** Corre un paso de foto un lugar en el orden de Organización de multimedia. No cambia el orden en que se sacan. */
-export async function moveStepInMedia(db: Db, args: { accountId: string; stepId: string; by: number }): Promise<void> {
+export async function moveStepInMedia(db: Db, args: { accountId: string; stepId: string; by?: number; to?: number }): Promise<void> {
   const step = await stepIn(db, args.accountId, args.stepId);
   if (step.kind !== 'PHOTO') throw new ShootError('Solo los pasos de foto tienen lugar en multimedia.');
   const steps = await db.shootStep.findMany({
@@ -234,7 +234,7 @@ export async function moveStepInMedia(db: Db, args: { accountId: string; stepId:
   });
   const ids = mediaOrderOf(steps).map((s) => s.id);
   await db.$transaction(async (tx) => {
-    await reorder(ids, args.stepId, args.by, (id, mediaPosition) => tx.shootStep.update({ where: { id }, data: { mediaPosition } }));
+    await reorder(ids, args.stepId, args, (id, mediaPosition) => tx.shootStep.update({ where: { id }, data: { mediaPosition } }));
   });
 }
 

@@ -151,6 +151,15 @@ describe.skipIf(!url)('Registro de productos', () => {
     await updateStep(db, { accountId, stepId: a, input: { title: 'Frente, de cerca', kind: 'PHOTO', explanation: '' } });
     let [p] = await listProtocols(db, accountId);
     expect(p.steps.map((s) => s.title)).toEqual(['Frente, de cerca', 'Giro', 'Perfil']);
+    // Arrastrando: el paso queda en el lugar donde se soltó, y un lugar de más es el último.
+    await moveStep(db, { accountId, stepId: a, to: 2 });
+    expect((await listProtocols(db, accountId))[0].steps.map((s) => s.id)).toEqual([c, b, a]);
+    await moveStep(db, { accountId, stepId: b, to: 9 });
+    expect((await listProtocols(db, accountId))[0].steps.map((s) => s.id)).toEqual([c, a, b]);
+    await moveStep(db, { accountId, stepId: a, to: 0 });
+    await moveStep(db, { accountId, stepId: b, to: 2 });
+    await moveStep(db, { accountId, stepId: c, to: 1 });
+    expect((await listProtocols(db, accountId))[0].steps.map((s) => s.id)).toEqual([a, c, b]);
     await removeStep(db, { accountId, stepId: b });
     [p] = await listProtocols(db, accountId);
     expect(p.steps.map((s) => s.id)).toEqual([a, c]);
@@ -255,6 +264,9 @@ describe.skipIf(!url)('Registro de productos', () => {
     [p] = await listProtocols(db, accountId);
     expect(p.mediaOrder).toEqual([front, box]);
     expect(p.steps.map((s) => s.id)).toEqual([box, spin, front]);
+    await moveStepInMedia(db, { accountId, stepId: front, to: 1 });
+    expect((await listProtocols(db, accountId))[0].mediaOrder).toEqual([box, front]);
+    await moveStepInMedia(db, { accountId, stepId: front, to: 0 });
     await expect(moveStepInMedia(db, { accountId, stepId: spin, by: 1 })).rejects.toThrow('Solo los pasos de foto');
     await expect(moveStepInMedia(db, { accountId: otherAccountId, stepId: front, by: 1 })).rejects.toThrow('no es de esta cuenta');
 

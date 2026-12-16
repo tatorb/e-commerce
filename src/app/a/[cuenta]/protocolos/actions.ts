@@ -162,3 +162,32 @@ export async function removeIllustrationAction(accountSlug: string, stepId: stri
     }),
   );
 }
+
+// Arrastrando: el protocolo o el paso queda en el lugar donde se soltó (desde 0).
+
+export async function placeProtocolAction(accountSlug: string, protocolId: string, to: number): Promise<Result> {
+  return act(accountSlug, { section }, ({ account }) =>
+    guard(accountSlug, async () => {
+      await moveProtocol(prisma, { accountId: account.id, protocolId: String(protocolId), to: Number(to) });
+      return {};
+    }),
+  );
+}
+
+export async function placeStepAction(accountSlug: string, stepId: string, to: number): Promise<Result> {
+  return act(accountSlug, { section }, ({ account }) =>
+    guard(accountSlug, async () => {
+      await moveStep(prisma, { accountId: account.id, stepId: String(stepId), to: Number(to) });
+      return {};
+    }),
+  );
+}
+
+export async function placeStepInMediaAction(accountSlug: string, stepId: string, to: number): Promise<Result> {
+  return act(accountSlug, { section }, ({ account }) =>
+    guard(accountSlug, async () => {
+      await moveStepInMedia(prisma, { accountId: account.id, stepId: String(stepId), to: Number(to) });
+      return {};
+    }),
+  );
+}

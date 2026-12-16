@@ -2,9 +2,10 @@
 
 import { cn } from '@/lib/utils/cn';
 import { BAND } from '@/components/ui/band';
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
-import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ImagePlus, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronDown, ImagePlus, Pencil, Plus, Trash2 } from 'lucide-react';
+import { SortableList, type Handle } from '@/components/ui/sortable';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -21,9 +22,9 @@ import {
   addStepAction,
   archiveProtocolAction,
   createProtocolAction,
-  moveProtocolAction,
-  moveStepAction,
-  moveStepInMediaAction,
+  placeProtocolAction,
+  placeStepAction,
+  placeStepInMediaAction,
   removeIllustrationAction,
   removeStepAction,
   setIllustrationAction,
@@ -76,25 +77,105 @@ function Status({ message }: { message: Message }) {
   );
 }
 
-export function ProtocolEditor({ accountSlug, protocols, types }: { accountSlug: string; protocols: ProtocolView[]; types: string[] }) {
+/** Otra cosa de la sección que se elige desde la barra, debajo de los protocolos. */
+export type ProtocolExtra = { id: string; label: string; node: ReactNode };
+
+const NEW = 'nuevo';
+
+export function ProtocolEditor({ accountSlug, protocols, types, extras = [], initial }: { accountSlug: string; protocols: ProtocolView[]; types: string[]; extras?: ProtocolExtra[]; initial?: string | null }) {
   const active = protocols.filter((p) => !p.archived);
   const archived = protocols.filter((p) => p.archived);
+  const [picked, setPicked] = useState<string | null>(initial ?? null);
+  const [menu, setMenu] = useState(false);
+  const { pending, message, run } = useRun();
+  const known = (id: string | null) => id !== null && (id === NEW || protocols.some((p) => p.id === id) || extras.some((e) => e.id === id));
+  const selected = known(picked) ? picked! : (active[0]?.id ?? NEW);
+  function pick(id: string) {
+    setPicked(id);
+    setMenu(false);
+    // Queda en la dirección, para volver a la misma al recargar.
+    window.history.replaceState(null, '', `?ver=${encodeURIComponent(id)}`);
+  }
+  const protocol = protocols.find((p) => p.id === selected);
+  const extra = extras.find((e) => e.id === selected);
+  const label = selected === NEW ? 'Nuevo protocolo' : (protocol?.name ?? extra?.label ?? '');
+  const entry = (on: boolean) => cn('flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm', on ? 'bg-foreground text-background' : 'hover:bg-muted');
+
   return (
-    <div className="space-y-6">
-      <NewProtocol accountSlug={accountSlug} first={active.length === 0} types={types.filter((t) => !active.some((p) => p.productType === t))} />
-      {active.map((p, i) => (
-        <ProtocolCard key={p.id} accountSlug={accountSlug} protocol={p} index={i} total={active.length} types={types.filter((t) => t === p.productType || !active.some((o) => o.productType === t))} />
-      ))}
-      {archived.length > 0 ? (
-        <details className="overflow-hidden rounded-2xl border bg-card shadow-card">
-          <summary className={cn('flex cursor-pointer items-center px-4 py-3 text-sm font-medium', BAND)}>Archivados ({archived.length})</summary>
-          <div className="space-y-4 border-t p-4">
-            {archived.map((p, i) => (
-              <ProtocolCard key={p.id} accountSlug={accountSlug} protocol={p} index={i} total={archived.length} types={types} />
-            ))}
+    <div className="grid items-start gap-6 lg:grid-cols-[17rem_minmax(0,1fr)]">
+      <nav aria-label="Protocolos" className="overflow-hidden rounded-2xl border bg-card shadow-card lg:sticky lg:top-20 lg:max-h-[calc(100vh-6rem)] lg:overflow-y-auto">
+        {/* En el celular, la barra se abre y se cierra: muestra cuál se está viendo. */}
+        <button type="button" className={cn('flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-sm font-medium lg:hidden', BAND)} aria-expanded={menu} onClick={() => setMenu((v) => !v)}>
+          <span className="min-w-0 truncate">{label}</span>
+          <ChevronDown className={cn('h-4 w-4 shrink-0 transition-transform', menu && 'rotate-180')} />
+        </button>
+        <div className={cn('space-y-3 p-2', menu ? 'block' : 'hidden lg:block')}>
+          <div className="space-y-1">
+            <p className="px-2 pt-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">Protocolos ({active.length})</p>
+            {active.length === 0 ? <p className="px-2 py-1 text-sm text-muted-foreground">Todavía no hay ninguno.</p> : null}
+            <SortableList
+              items={active}
+              disabled={pending}
+              className="space-y-0.5"
+              rowClassName="flex items-center rounded-md"
+              onMove={(id, to) => run(() => placeProtocolAction(accountSlug, id, to))}
+            >
+              {(p, _i, handle) => (
+                <>
+                  {handle({ label: `Arrastrar ${p.name}` })}
+                  <button type="button" className={entry(selected === p.id)} aria-current={selected === p.id ? 'true' : undefined} onClick={() => pick(p.id)}>
+                    <span className="min-w-0 flex-1 truncate">{p.name}</span>
+                    <span className={cn('text-xs tabular-nums', selected === p.id ? 'opacity-70' : 'text-muted-foreground')}>{p.steps.length}</span>
+                  </button>
+                </>
+              )}
+            </SortableList>
+            <button type="button" className={cn(entry(selected === NEW), 'ml-6 w-[calc(100%-1.5rem)]')} onClick={() => pick(NEW)}>
+              <Plus className="h-4 w-4 shrink-0" />
+              Nuevo protocolo
+            </button>
+            <Status message={message} />
           </div>
-        </details>
-      ) : null}
+          {archived.length > 0 ? (
+            <div className="space-y-1 border-t pt-2">
+              <p className="px-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Archivados ({archived.length})</p>
+              {archived.map((p) => (
+                <button key={p.id} type="button" className={cn(entry(selected === p.id), 'ml-6 w-[calc(100%-1.5rem)]')} onClick={() => pick(p.id)}>
+                  <span className="min-w-0 flex-1 truncate">{p.name}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {extras.length > 0 ? (
+            <div className="space-y-1 border-t pt-2">
+              <p className="px-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">De toda la cuenta</p>
+              {extras.map((e) => (
+                <button key={e.id} type="button" className={cn(entry(selected === e.id), 'ml-6 w-[calc(100%-1.5rem)]')} onClick={() => pick(e.id)}>
+                  <span className="min-w-0 flex-1 truncate">{e.label}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      </nav>
+      <div className="min-w-0 space-y-6">
+        {selected === NEW ? (
+          <NewProtocol accountSlug={accountSlug} first={active.length === 0} types={types.filter((t) => !active.some((p) => p.productType === t))} onCreated={pick} />
+        ) : protocol ? (
+          <ProtocolCard
+            key={protocol.id}
+            accountSlug={accountSlug}
+            protocol={protocol}
+            types={protocol.archived ? types : types.filter((t) => t === protocol.productType || !active.some((o) => o.productType === t))}
+          />
+        ) : null}
+        {/* Lo demás queda montado, para no perder lo que se estaba escribiendo al cambiar de protocolo. */}
+        {extras.map((e) => (
+          <div key={e.id} className={selected === e.id ? undefined : 'hidden'}>
+            {e.node}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -119,34 +200,22 @@ function TypeSelect({ id, value, types, onChange }: { id: string; value: string;
   );
 }
 
-function NewProtocol({ accountSlug, first, types }: { accountSlug: string; first: boolean; types: string[] }) {
-  const [open, setOpen] = useState(first);
+function NewProtocol({ accountSlug, first, types, onCreated }: { accountSlug: string; first: boolean; types: string[]; onCreated: (id: string) => void }) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [productType, setProductType] = useState('');
   const { pending, message, run } = useRun();
-  if (!open) {
-    return (
-      <div className="flex flex-wrap items-center gap-3">
-        <Button onClick={() => setOpen(true)}>
-          <Plus />
-          Nuevo protocolo
-        </Button>
-        <Status message={message} />
-      </div>
-    );
-  }
   async function save() {
     const r = await run(() => createProtocolAction(accountSlug, { name, description, productType: productType || null }), 'Listo. Ahora agregale los pasos abajo.');
     if (r) {
       setName('');
       setDescription('');
       setProductType('');
-      setOpen(false);
+      onCreated(r.id);
     }
   }
   return (
-    <SectionCard title="Nuevo protocolo" description="Por ejemplo, uno para aros, otro para juntas, otro para kits.">
+    <SectionCard title="Nuevo protocolo" description={first ? 'Todavía no hay ninguno. Por ejemplo, uno para aros, otro para juntas, otro para kits.' : 'Por ejemplo, uno para aros, otro para juntas, otro para kits.'}>
       <div className="space-y-3 px-4 py-4">
         <div className="space-y-1.5">
           <Label htmlFor="np-name">Nombre</Label>
@@ -161,11 +230,6 @@ function NewProtocol({ accountSlug, first, types }: { accountSlug: string; first
           <Button onClick={save} pending={pending} disabled={pending || !name.trim() || !productType}>
             Crear protocolo
           </Button>
-          {!first ? (
-            <Button variant="ghost" onClick={() => setOpen(false)} disabled={pending} access="view">
-              Cancelar
-            </Button>
-          ) : null}
           <Status message={message} />
         </div>
       </div>
@@ -173,7 +237,7 @@ function NewProtocol({ accountSlug, first, types }: { accountSlug: string; first
   );
 }
 
-function ProtocolCard({ accountSlug, protocol, index, total, types }: { accountSlug: string; protocol: ProtocolView; index: number; total: number; types: string[] }) {
+function ProtocolCard({ accountSlug, protocol, types }: { accountSlug: string; protocol: ProtocolView; types: string[] }) {
   const [editing, setEditing] = useState(false);
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState(protocol.name);
@@ -190,12 +254,6 @@ function ProtocolCard({ accountSlug, protocol, index, total, types }: { accountS
     <div className="flex flex-wrap items-center gap-1">
       {!protocol.archived ? (
         <>
-          <Button variant="ghost" size="icon" title="Subir" onClick={() => run(() => moveProtocolAction(accountSlug, protocol.id, -1))} disabled={pending || index === 0}>
-            <ArrowUp />
-          </Button>
-          <Button variant="ghost" size="icon" title="Bajar" onClick={() => run(() => moveProtocolAction(accountSlug, protocol.id, 1))} disabled={pending || index === total - 1}>
-            <ArrowDown />
-          </Button>
           <Button variant="outline" size="sm" onClick={() => setEditing((v) => !v)} disabled={pending}>
             <Pencil />
             Nombre y tipo
@@ -245,11 +303,9 @@ function ProtocolCard({ accountSlug, protocol, index, total, types }: { accountS
       {protocol.steps.length === 0 ? (
         <p className="px-4 py-4 text-sm text-muted-foreground">Todavía no tiene pasos.</p>
       ) : (
-        <ol className="divide-y">
-          {protocol.steps.map((s, i) => (
-            <StepRow key={s.id} accountSlug={accountSlug} step={s} n={i + 1} total={protocol.steps.length} archived={protocol.archived} videoSteps={videoSteps} />
-          ))}
-        </ol>
+        <SortableList items={protocol.steps} disabled={protocol.archived || pending} className="divide-y" onMove={(id, to) => run(() => placeStepAction(accountSlug, id, to))}>
+          {(s, i, handle) => <StepRow accountSlug={accountSlug} step={s} n={i + 1} archived={protocol.archived} videoSteps={videoSteps} handle={handle} />}
+        </SortableList>
       )}
       {protocol.mediaOrder.length > 0 ? <MediaOrder accountSlug={accountSlug} protocol={protocol} /> : null}
       {!protocol.archived ? (
@@ -292,44 +348,27 @@ function MediaOrder({ accountSlug, protocol }: { accountSlug: string; protocol: 
       <div className="space-y-0.5">
         <p className="text-sm font-medium">Orden en Organización de multimedia</p>
         <p className="text-xs text-muted-foreground">
-          Cómo quedan ordenadas las fotos de cada paso en la publicación. La primera es la portada. Puede ser distinto del orden en que se sacan.
+          Cómo quedan ordenadas las fotos de cada paso en la publicación. La primera es la portada. Puede ser distinto del orden en que se sacan. Se ordena arrastrando.
         </p>
       </div>
-      <ol className="space-y-1">
-        {steps.map((s, i) => (
-          <li key={s.id} className="flex items-center gap-2 rounded-md border px-2 py-1 text-sm">
+      <SortableList
+        items={steps}
+        disabled={protocol.archived || pending}
+        className="space-y-1"
+        rowClassName="flex items-center gap-1 rounded-md border bg-card px-1 py-1 text-sm"
+        onMove={(id, to) => run(() => placeStepInMediaAction(accountSlug, id, to))}
+      >
+        {(s, i, handle) => (
+          <>
+            {handle({ label: `Arrastrar ${s.title}` })}
             <span className="w-6 text-center text-xs tabular-nums text-muted-foreground">{i + 1}</span>
-            <span className="min-w-0 flex-1 truncate">
+            <span className="min-w-0 flex-1 truncate py-1 pr-2">
               {s.title}
               {i === 0 ? <span className="text-xs text-muted-foreground"> · portada</span> : null}
             </span>
-            {!protocol.archived ? (
-              <>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  title="Antes"
-                  aria-label={`${s.title} antes`}
-                  disabled={pending || i === 0}
-                  onClick={() => run(() => moveStepInMediaAction(accountSlug, s.id, -1))}
-                >
-                  <ArrowUp />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  title="Después"
-                  aria-label={`${s.title} después`}
-                  disabled={pending || i === steps.length - 1}
-                  onClick={() => run(() => moveStepInMediaAction(accountSlug, s.id, 1))}
-                >
-                  <ArrowDown />
-                </Button>
-              </>
-            ) : null}
-          </li>
-        ))}
-      </ol>
+          </>
+        )}
+      </SortableList>
       <Status message={message} />
     </div>
   );
@@ -340,12 +379,6 @@ type StepValues = { title: string; kind: ShootKind; explanation: string; editorN
 /** Los momentos de un paso de video, en orden: qué pasa en cada uno y qué tan importante es. */
 function MomentsField({ idPrefix, moments, onChange }: { idPrefix: string; moments: VideoMoment[]; onChange: (m: VideoMoment[]) => void }) {
   const set = (i: number, patch: Partial<VideoMoment>) => onChange(moments.map((m, j) => (j === i ? { ...m, ...patch } : m)));
-  const move = (i: number, by: number) => {
-    const next = [...moments];
-    const [m] = next.splice(i, 1);
-    next.splice(i + by, 0, m);
-    onChange(next);
-  };
   return (
     <div className="space-y-2">
       <div>
@@ -356,9 +389,21 @@ function MomentsField({ idPrefix, moments, onChange }: { idPrefix: string; momen
         </p>
       </div>
       {moments.length > 0 ? (
-        <ol className="space-y-2">
-          {moments.map((m, i) => (
-            <li key={i} className="grid gap-2 rounded-md border p-2 sm:grid-cols-[1.5rem_1fr_auto_auto] sm:items-center">
+        <SortableList
+          items={moments.map((m, i) => ({ id: `m-${i}`, m }))}
+          controlled
+          className="space-y-2"
+          rowClassName="grid gap-2 rounded-md border bg-card p-2 sm:grid-cols-[auto_1.5rem_1fr_auto_auto] sm:items-center"
+          onMove={(id, to) => {
+            const from = Number(id.slice(2));
+            const next = moments.filter((_, j) => j !== from);
+            next.splice(to, 0, moments[from]);
+            onChange(next);
+          }}
+        >
+          {({ m }, i, handle) => (
+            <>
+              {handle({ label: `Arrastrar el momento ${i + 1}` })}
               <span className="text-sm text-muted-foreground">{i + 1}.</span>
               <Input
                 aria-label={`Momento ${i + 1}`}
@@ -380,20 +425,12 @@ function MomentsField({ idPrefix, moments, onChange }: { idPrefix: string; momen
                   </option>
                 ))}
               </select>
-              <div className="flex gap-1">
-                <Button type="button" variant="ghost" size="icon" title="Subir" disabled={i === 0} onClick={() => move(i, -1)}>
-                  <ArrowUp />
-                </Button>
-                <Button type="button" variant="ghost" size="icon" title="Bajar" disabled={i === moments.length - 1} onClick={() => move(i, 1)}>
-                  <ArrowDown />
-                </Button>
-                <Button type="button" variant="ghost" size="icon" title="Sacar" onClick={() => onChange(moments.filter((_, j) => j !== i))}>
-                  <Trash2 />
-                </Button>
-              </div>
-            </li>
-          ))}
-        </ol>
+              <Button type="button" variant="ghost" size="icon" title="Sacar" onClick={() => onChange(moments.filter((_, j) => j !== i))}>
+                <Trash2 />
+              </Button>
+            </>
+          )}
+        </SortableList>
       ) : null}
       <div className="flex flex-wrap items-center gap-3">
         <Button type="button" variant="outline" size="sm" disabled={moments.length >= MOMENTS_MAX} onClick={() => onChange([...moments, { texto: '', importancia: 'NORMAL' }])}>
@@ -526,7 +563,7 @@ function StepForm({
   );
 }
 
-function StepRow({ accountSlug, step, n, total, archived, videoSteps }: { accountSlug: string; step: StepView; n: number; total: number; archived: boolean; videoSteps: number }) {
+function StepRow({ accountSlug, step, n, archived, videoSteps, handle }: { accountSlug: string; step: StepView; n: number; archived: boolean; videoSteps: number; handle: Handle }) {
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
@@ -554,7 +591,7 @@ function StepRow({ accountSlug, step, n, total, archived, videoSteps }: { accoun
 
   if (editing) {
     return (
-      <li className="px-4 py-4">
+      <div className="px-4 py-4">
         <StepForm
           idPrefix={`step-${step.id}`}
           initial={{ title: step.title, kind: step.kind, explanation: step.explanation, editorNotes: step.editorNotes, moments: step.moments, driveDefault: step.driveDefault }}
@@ -566,12 +603,14 @@ function StepRow({ accountSlug, step, n, total, archived, videoSteps }: { accoun
             return Boolean(r);
           }}
         />
-      </li>
+      </div>
     );
   }
 
   return (
-    <li className="grid gap-3 px-4 py-4 sm:grid-cols-[9rem_1fr_auto]">
+    <div className="flex gap-1 py-4 pl-1 pr-4">
+      {handle({ label: `Arrastrar el paso ${n}, ${step.title}` })}
+      <div className="grid min-w-0 flex-1 gap-3 sm:grid-cols-[9rem_1fr_auto]">
       <div className="space-y-1.5">
         {step.illustration ? (
           <a href={step.illustration.href} target="_blank" rel="noopener" className="block overflow-hidden rounded-md border bg-muted">
@@ -641,14 +680,6 @@ function StepRow({ accountSlug, step, n, total, archived, videoSteps }: { accoun
       </div>
       {!archived ? (
         <div className="flex flex-wrap items-start gap-1 sm:flex-col sm:items-end">
-          <div className="flex gap-1">
-            <Button variant="ghost" size="icon" title="Subir" disabled={busy || n === 1} onClick={() => run(() => moveStepAction(accountSlug, step.id, -1))}>
-              <ArrowUp />
-            </Button>
-            <Button variant="ghost" size="icon" title="Bajar" disabled={busy || n === total} onClick={() => run(() => moveStepAction(accountSlug, step.id, 1))}>
-              <ArrowDown />
-            </Button>
-          </div>
           <Button variant="outline" size="sm" disabled={busy} onClick={() => setEditing(true)}>
             <Pencil />
             Editar
@@ -670,6 +701,7 @@ function StepRow({ accountSlug, step, n, total, archived, videoSteps }: { accoun
           )}
         </div>
       ) : null}
-    </li>
+      </div>
+    </div>
   );
 }

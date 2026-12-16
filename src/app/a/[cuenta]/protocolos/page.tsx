@@ -18,8 +18,9 @@ export async function generateMetadata({ params }: { params: Promise<{ cuenta: s
   return { title: account ? `Protocolos de fotos · ${account.name}` : 'Protocolos de fotos' };
 }
 
-export default async function ProtocolsPage({ params }: { params: Promise<{ cuenta: string }> }) {
+export default async function ProtocolsPage({ params, searchParams }: { params: Promise<{ cuenta: string }>; searchParams: Promise<{ ver?: string | string[] }> }) {
   const { cuenta } = await params;
+  const { ver } = await searchParams;
   const { user, account } = await requireAccount(cuenta, 'protocolos');
   const [protocols, video, options] = await Promise.all([listProtocols(prisma, account.id, { archived: true }), loadAccountVideo(prisma, account.id), loadProductOptions(prisma, account.id)]);
 
@@ -42,8 +43,13 @@ export default async function ProtocolsPage({ params }: { params: Promise<{ cuen
         </div>
       </PageHeader>
       <PageBody>
-        <ProtocolEditor accountSlug={account.slug} protocols={protocols} types={options.types} />
-        <AccountVideoCard accountSlug={account.slug} settings={video} />
+        <ProtocolEditor
+          accountSlug={account.slug}
+          protocols={protocols}
+          types={options.types}
+          initial={typeof ver === 'string' ? ver : null}
+          extras={[{ id: 'videos', label: 'Cómo se editan los videos', node: <AccountVideoCard accountSlug={account.slug} settings={video} /> }]}
+        />
       </PageBody>
     </>
   );
