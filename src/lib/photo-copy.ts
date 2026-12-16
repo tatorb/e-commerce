@@ -68,7 +68,7 @@ export async function copyPhotosToProduct(
           asIs: true,
           shot: { shootStepId: marks.get(e.id) ?? null, variantKey: null, variantLabel: null },
         });
-        await db.photoEdit.update({ where: { id: edit.id }, data: { copiedFromId: e.id, width: e.size?.width ?? null, height: e.size?.height ?? null } });
+        await db.photoEdit.update({ where: { id: edit.id }, data: { copiedFromId: e.id, copiedFromFile: e.file.url, width: e.size?.width ?? null, height: e.size?.height ?? null } });
         copied.push({ from: e.id, to: edit.id, step: e.step?.title ?? null });
       }
     });

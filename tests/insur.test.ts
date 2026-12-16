@@ -10,6 +10,7 @@ import {
   fichaText,
   insurStock,
   matchArticle,
+  catalogKeys,
   measureHundredths,
   normPart,
   precodeMatches,
@@ -148,6 +149,18 @@ describe('el cruce con Insur, sin la base', () => {
     expect(matchArticle({ code: '10070-4 050', measureName: '050' }, cojinetes)).toEqual({ kind: 'auto', productId: 'c', key: key(4) });
     // La app no tiene la 0,30: dudoso, con su motivo.
     expect(matchArticle({ code: '10070-4 030', measureName: '030' }, cojinetes)).toMatchObject({ kind: 'doubtful', reason: 'El producto de la app no tiene la medida "030".' });
+  });
+
+  it('el número de pieza de la app con un sufijo corto encuentra el código de Insur sin él, y queda dudoso para confirmar', () => {
+    const boxed = [{ id: 'caja', partNumber: 'SP-583-2', variants: [{ sku: 'SP-583-2-00', measure: 'STD' }] }, { id: 'corto', partNumber: 'K-12', variants: [] }];
+    const boxedSlots = appSlots(boxed.map((p) => ({ id: p.id, partNumber: p.partNumber, slots: stockSlots(p.variants) })));
+    // La extensión manda también los artículos que coinciden sin el sufijo. Uno muy corto no se usa.
+    expect(catalogKeys(boxedSlots)).toEqual(['K12', 'SP583', 'SP5832', 'SP583200']);
+    const found = matchArticle({ code: 'SP-583 STD', measureName: 'STD' }, slotIndex(boxedSlots));
+    expect(found).toMatchObject({ kind: 'doubtful', candidates: [{ productId: 'caja' }] });
+    expect(found.kind === 'doubtful' && found.reason).toContain('con un sufijo');
+    expect(matchArticle({ code: 'SP-583', measureName: '-' }, slotIndex(boxedSlots))).toMatchObject({ kind: 'doubtful' });
+    expect(matchArticle({ code: 'K', measureName: '-' }, slotIndex(boxedSlots))).toEqual({ kind: 'none' });
   });
 
   it('sin producto en la app', () => {
@@ -540,6 +553,33 @@ describe.skipIf(!url)('el sistema de Insur en la base', () => {
     await expect(setInsurLink(db, { accountId, link: 'SP-169 040', choice: slot, userId })).rejects.toThrow('Esa medida ya está cruzada con el artículo SP-169 005 de Insur.');
   });
 
+  it('un artículo que todavía no llegó a la app se cruza por su código: queda pedido y la corrida siguiente lo confirma', async () => {
+    await approveInsur(db, { accountId, userId, now });
+    const p = await product('Subconjunto raro', 'KR-1', [{ sku: 'KR-1-00', measure: 'STD' }], [0]);
+    const slot = { productId: p.id, key: p.keys[0] };
+    // No se ignora lo que no está, y un número suelto no es un código.
+    await expect(setInsurLink(db, { accountId, link: 'ZZ-77 STD', choice: { ignore: true }, userId })).rejects.toThrow('no hay nada que ignorar');
+    await expect(setInsurLink(db, { accountId, link: '99', choice: slot, userId })).rejects.toThrow('pasá su código de Insur');
+    // La vista previa no deja nada.
+    expect(await setInsurLink(db, { accountId, link: 'ZZ-77 STD', choice: slot, userId, preview: true })).toMatchObject({ status: 'REQUESTED', product: 'Subconjunto raro', insurId: null });
+    expect(await db.insurLinkRequest.count()).toBe(0);
+    await setInsurLink(db, { accountId, link: 'ZZ-77 STD', choice: slot, userId });
+    await setInsurLink(db, { accountId, link: 'zz-77 std', choice: slot, userId });
+    expect(await db.insurLinkRequest.count()).toBe(1);
+    // La extensión pasa a mandar ese artículo.
+    expect((await insurCatalog(db, accountId)).claves).toContain('ZZ77STD');
+    // Llega en la corrida: queda confirmado, con su stock y su costo, y el pedido se cierra.
+    const r = await run([{ id: 30, codigo: 'ZZ-77 STD', medida: 'STD', cba: 5, sf: 3, costo: 50 }], { at: later(60) });
+    expect(r).toMatchObject({ received: 1, linked: 1 });
+    expect(await links()).toEqual({ 'ZZ-77 STD': 'CONFIRMED' });
+    expect(await stockOf(p.id)).toMatchObject({ STD: 8 });
+    expect((await costsOf(p.id))[p.keys[0]]).toBe(50);
+    expect(await db.insurLinkRequest.count()).toBe(0);
+    // Las corridas siguientes lo siguen corrigiendo.
+    await run([{ id: 30, codigo: 'ZZ-77 STD', medida: 'STD', cba: 2, sf: 0, costo: 50 }], { at: later(120) });
+    expect(await stockOf(p.id)).toMatchObject({ STD: 2 });
+  });
+
   it('lo que tiene cruce y no aparece no se toca y queda en la lista; si cambia el código, pasa a dudoso', async () => {
     const p = await sp169();
     await approveInsur(db, { accountId, userId, now });
@@ -710,7 +750,7 @@ describe.skipIf(!url)('el sistema de Insur en la base', () => {
     expect((await links())['SP-169 005']).toBe('DOUBTFUL');
     expect(await call('set_insur_link', { articulo: '10', accion: 'confirmar', producto: p.id, medida: '0,60' })).toMatchObject({ guardado: true, queda: 'confirmado' });
     expect((await links())['SP-169 005']).toBe('CONFIRMED');
-    await expect(call('set_insur_link', { articulo: 'NO-ESTA', accion: 'ignorar' })).rejects.toThrow('No hay un artículo de Insur "NO-ESTA" entre los cruces.');
+    await expect(call('set_insur_link', { articulo: 'NO-ESTA', accion: 'ignorar' })).rejects.toThrow('No hay un artículo de Insur "NO-ESTA" entre los cruces');
     await expect(call('set_insur_link', { articulo: '10', accion: 'confirmar' })).rejects.toThrow('Para confirmar hace falta el producto.');
     // En la publicación, los datos de Insur del producto, solo de referencia.
     const pub = await db.publication.create({ data: { productId: p.id, storeId, externalId: 'MLA900', title: 'Subconjunto' } });

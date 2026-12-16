@@ -179,6 +179,9 @@ const viewUrl = (runId: string) => `/api/imagenes/ver?tipo=vista&paso=${encodeUR
 export type FinishedEdit = {
   id: string;
   asIs: boolean;
+  // Copiada de otro producto: de cuál, y si allá es una corregida o una que se usa tal cual. Acá entra como
+  // archivo terminado, sin volver a pasar por la corrección.
+  copied: { product: string | null; corrected: boolean } | null;
   file: { url: string; type: string; name: string; size: number | null };
   // El tamaño del original, si la Mac lo midió. La edición no lo agranda.
   size: PhotoSize | null;
@@ -208,6 +211,8 @@ export async function finishedEdits(db: Db, productId: string): Promise<Finished
       height: true,
       previewUrl: true,
       asIs: true,
+      copiedFromId: true,
+      copiedFromFile: true,
       variantKey: true,
       variantLabel: true,
       shootStep: { select: { title: true, mediaPosition: true, protocol: { select: { position: true, name: true } } } },
@@ -219,8 +224,16 @@ export async function finishedEdits(db: Db, productId: string): Promise<Finished
       },
     },
   });
+  const sourceIds = [...new Set(edits.flatMap((e) => (e.copiedFromId ? [e.copiedFromId] : [])))];
+  const sources = new Map(
+    (sourceIds.length > 0 ? await db.photoEdit.findMany({ where: { id: { in: sourceIds } }, select: { id: true, asIs: true, originalUrl: true, product: { select: { name: true } } } }) : []).map((s) => [s.id, s]),
+  );
   return edits.flatMap((e): FinishedEdit[] => {
+    const source = e.copiedFromId ? sources.get(e.copiedFromId) : undefined;
+    // Es una corregida si el archivo que se copió no era el original de la otra.
+    const copied = e.copiedFromId ? { product: source?.product.name ?? null, corrected: source ? (e.copiedFromFile ? e.copiedFromFile !== source.originalUrl : !source.asIs) : true } : null;
     const shot = {
+      copied,
       step: e.shootStep
         ? { title: e.shootStep.title, protocolName: e.shootStep.protocol.name, place: { protocol: e.shootStep.protocol.position, step: e.shootStep.mediaPosition } }
         : null,
@@ -272,7 +285,8 @@ function shotOf(e: Pick<FinishedEdit, 'step' | 'measure' | 'measureLabel'>, meas
 }
 
 /** Cómo se nombra una foto del paso Fotos en la lista. */
-const editLabel = (e: { asIs: boolean }, n: number) => (e.asIs ? `Original ${n}, sin editar` : `Corregida ${n}`);
+const editLabel = (e: { asIs: boolean; copied?: FinishedEdit['copied'] }, n: number) =>
+  e.copied ? `${e.copied.corrected ? `Corregida ${n}` : `Original ${n}, sin editar`}${e.copied.product ? `, de ${e.copied.product}` : ', de otro producto'}` : e.asIs ? `Original ${n}, sin editar` : `Corregida ${n}`;
 
 /** Las fotos del canal de las otras medidas de la familia de una publicación: código de la foto → código de la publicación. */
 async function familyChannelPhotos(db: Db, publicationId: string): Promise<Map<string, string>> {

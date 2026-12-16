@@ -137,7 +137,8 @@ export async function insurCatalog(db: Db, accountId: string) {
     ficha_cada_dias: settings.fichaEveryDays,
     articulos_por_pedido: PER_REQUEST,
     // Los números de pieza y SKU de la app, normalizados: la extensión manda solo los artículos que coinciden.
-    claves: catalogKeys(slots),
+    // Y los códigos de los cruces pedidos a mano, para que la extensión mande esos artículos.
+    claves: [...new Set([...catalogKeys(slots), ...(await db.insurLinkRequest.findMany({ where: { accountId }, select: { codeKey: true } })).map((r) => r.codeKey)])].sort(),
     marcas: [...new Set([...products.values()].map((p) => (p.brand ?? '').trim().toUpperCase()).filter(Boolean))].sort(),
     productos: [...products.values()].map((p) => ({
       id: p.id,
@@ -460,10 +461,21 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
       l,
     ]),
   );
+  // Los cruces pedidos a mano por el código del artículo: se confirman cuando el artículo llega.
+  const requests = new Map((await db.insurLinkRequest.findMany({ where: { accountId: args.accountId } })).map((r) => [r.codeKey, r]));
+  const fulfilled: string[] = [];
   const hasSlot = (productId: string | null, key: string | null) => productId !== null && key !== null && (products.get(productId)?.slots.some((s) => s.key === key) ?? false);
 
   const decide = (a: InsurArticle): Decision | null => {
     const old = existing.get(a.id) ?? null;
+    const asked = requests.get(normPart(a.code));
+    if (asked && hasSlot(asked.productId, asked.key)) {
+      const holder = taken.get(slotKey(asked.productId, asked.key));
+      if (!holder || holder.insurId === a.id) {
+        fulfilled.push(asked.id);
+        return { status: 'CONFIRMED', productId: asked.productId, key: asked.key, reason: null, candidates: [] };
+      }
+    }
     if (old?.status === 'IGNORED') return { status: 'IGNORED', productId: old.productId, key: old.key, reason: old.reason, candidates: [] };
     const precode = a.ficha?.precode ?? old?.data?.precode ?? null;
     const hasFicha = a.ficha !== null || Boolean(old?.data);
@@ -535,6 +547,7 @@ export async function receiveArticles(db: Db, args: { accountId: string; runId: 
   }
 
   await pool(writes, WRITERS);
+  if (fulfilled.length > 0) await db.insurLinkRequest.deleteMany({ where: { id: { in: fulfilled } } });
 
   // ── El stock y el costo de los cruzados.
   const productIds = [...byProduct.keys()];
@@ -931,7 +944,30 @@ export async function setInsurLink(db: Db, args: { accountId: string; link: stri
     take: 3,
   });
   const link = found.find((l) => l.id === ref) ?? (found.length === 1 ? found[0] : null);
-  if (!link) throw new InsurError(found.length > 1 ? `Hay más de un artículo de Insur con "${ref}": pasá el id.` : `No hay un artículo de Insur "${ref}" entre los cruces.`);
+  if (!link && found.length > 1) throw new InsurError(`Hay más de un artículo de Insur con "${ref}": pasá el id.`);
+  if (!link) {
+    // El artículo todavía no llegó a la app: el cruce queda pedido por su código y la corrida siguiente lo busca.
+    if (args.choice.ignore) throw new InsurError(`No hay un artículo de Insur "${ref}" entre los cruces: no hay nada que ignorar.`);
+    const codeKey = normPart(ref);
+    if (codeKey.length < 3 || /^\d+$/.test(ref)) throw new InsurError(`No hay un artículo de Insur "${ref}" entre los cruces. Para pedir el cruce de uno que todavía no llegó, pasá su código de Insur, por ejemplo "SP-583 STD".`);
+    const { productId, key } = args.choice;
+    const product = await db.product.findFirst({ where: { id: productId, accountId: args.accountId }, select: { name: true, kind: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } });
+    if (!product) throw new InsurError('El producto no está en la cuenta.');
+    if (product.kind === 'COMBO') throw new InsurError('Es un combo: su stock y su costo salen de sus piezas.');
+    const slots = stockSlots(product.variants);
+    const slot = slots.find((s) => s.key === key);
+    if (!slot) throw new InsurError(`Esa medida no está en la ficha del producto. Medidas: ${slots.map((s) => s.label || 'sin medida').join(', ')}.`);
+    const other = await db.insurArticleLink.findFirst({ where: { accountId: args.accountId, productId, key, status: { in: ['AUTO', 'CONFIRMED'] } }, select: { code: true } });
+    if (other) throw new InsurError(`Esa medida ya está cruzada con el artículo ${other.code} de Insur. Primero ignorá o cambiá ese.`);
+    if (!args.preview) {
+      await db.insurLinkRequest.upsert({
+        where: { accountId_codeKey: { accountId: args.accountId, codeKey } },
+        create: { accountId: args.accountId, code: ref, codeKey, productId, key, requestedById: args.userId },
+        update: { code: ref, productId, key, requestedById: args.userId },
+      });
+    }
+    return { code: ref, insurId: null, status: 'REQUESTED' as const, product: product.name, measure: slots.length > 1 ? slot.label : null, before: null };
+  }
   if (args.choice.ignore) {
     if (!args.preview) {
       await db.insurArticleLink.update({ where: { id: link.id }, data: { status: 'IGNORED', key: null, productId: null, reason: null, decidedById: args.userId, decidedAt: args.now ?? new Date() } });

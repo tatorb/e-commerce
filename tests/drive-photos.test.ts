@@ -13,6 +13,8 @@ import { createWorkerKey, verifyWorkerRequest } from '@/lib/image-worker';
 import { readStored, removeStored } from '@/lib/stored-files';
 import { copyPhotosToProduct, movePhotosToProduct } from '@/lib/photo-copy';
 import { comboPhotoPlan } from '@/lib/combo-photos';
+import { loadMediaSources } from '@/lib/media';
+import { LAST_PHOTO_STEP } from '@/domain/photo-steps';
 import { addStep, listProtocols, placeShotPhotosQuietly, refreshComboPhotos, shootPlan } from '@/lib/shoot';
 import { startFakeGoogle, type FakeGoogle } from './fake-google';
 
@@ -243,6 +245,35 @@ describe.skipIf(!url)('fotos y archivos en el Drive', () => {
     expect([again.copied.length, again.already]).toEqual([0, 3]);
     expect(await db.photoEdit.count({ where: { productId: comboId } })).toBe(5);
     await expect(copyPhotosToProduct(db, { accountId, fromPublicationId: boxPub, toPublicationId: comboPub, steps: ['Combo completo'], userId })).rejects.toThrow('no tiene fotos listas');
+  });
+
+  it('de una foto corregida se copia la corregida, no su original, y en el otro producto se llama corregida', async () => {
+    const channel = await db.channel.upsert({ where: { kind: 'MERCADOLIBRE' }, update: {}, create: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
+    const store = await db.store.create({ data: { accountId, channelId: channel.id, name: 'Tienda' } });
+    const protocol = await db.shootProtocol.create({ data: { accountId, name: 'Subconjuntos' } });
+    const stepId = (await db.shootStep.create({ data: { protocolId: protocol.id, title: 'Aros', position: 0, mediaPosition: 0 } })).id;
+    const comboId = (await db.product.create({ data: { accountId, name: 'Combo de 4', productType: 'Pistón' } })).id;
+    const pub = async (id: string) => (await db.publication.create({ data: { productId: id, storeId: store.id, title: 'Publicación', channelStatus: 'UNPUBLISHED' } })).id;
+    const [boxPub, comboPub] = [await pub(productId), await pub(comboId)];
+    // Una foto corregida: su original sin editar y su JPG final aprobado.
+    const original = google.addFile({ name: 'aros.heic', mimeType: 'image/heic', parents: [await folder('originales')], data: Buffer.from('ORIGINAL SIN EDITAR') });
+    const final = google.addFile({ name: 'aros.jpg', mimeType: 'image/jpeg', parents: [await folder('corregidas')], data: Buffer.from('CORREGIDA') });
+    const edit = await db.photoEdit.create({ data: { productId, source: 'UPLOAD', originalUrl: `drive:${original.id}`, originalName: 'aros.heic', originalType: 'image/heic', originalSize: 19, shot: true, shootStepId: stepId, placedAt: new Date() } });
+    await db.photoStepRun.create({ data: { editId: edit.id, step: LAST_PHOTO_STEP, status: 'APPROVED', settings: {}, jpgUrl: `drive:${final.id}` } });
+    // Y una que el producto usa tal cual.
+    const plain = google.addFile({ name: 'caja.jpg', mimeType: 'image/jpeg', parents: [await folder('originales')], data: Buffer.from('TAL CUAL') });
+    const asIs = await addDriveOriginal(db, { productId, file: { id: plain.id, name: 'caja.jpg', size: 8 }, userId, asIs: true, shot: { shootStepId: null, variantKey: null, variantLabel: null } });
+
+    await copyPhotosToProduct(db, { accountId, fromPublicationId: boxPub, toPublicationId: comboPub, steps: ['todos', 'sin paso'], userId });
+    const copies = await db.photoEdit.findMany({ where: { productId: comboId }, orderBy: { position: 'asc' } });
+    const dataOf = (ref: string) => google.files.get(ref.replace('drive:', ''))!.data.toString();
+    expect(copies.map((c) => [c.copiedFromId, dataOf(c.originalUrl)])).toEqual([[edit.id, 'CORREGIDA'], [asIs.id, 'TAL CUAL']]);
+    // En el combo se llaman como lo que son, con el producto del que salieron.
+    const labels = (await loadMediaSources(db, accountId, comboPub)).available.corrected.map((m) => m.label);
+    expect(labels).toEqual(['Corregida 1, de Kit de pistones', 'Original 2, sin editar, de Kit de pistones']);
+    // Una copia de antes de guardar de qué archivo salió se nombra igual, por cómo es la foto de origen.
+    await db.photoEdit.updateMany({ where: { productId: comboId }, data: { copiedFromFile: null } });
+    expect((await loadMediaSources(db, accountId, comboPub)).available.corrected.map((m) => m.label)).toEqual(labels);
   });
 
   it('las fotos de producto de un combo se llenan solas según su protocolo, siguen al producto y esperan a las que faltan', async () => {

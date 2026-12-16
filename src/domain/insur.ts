@@ -87,6 +87,8 @@ export type AppSlot = {
   // El número de pieza del producto y el SKU de la medida, ya normalizados. Vacío si falta.
   part: string;
   sku: string;
+  // El número de pieza sin un sufijo corto de presentación ("SP-583-2" es "SP583"). Vacío si no tiene.
+  stem: string;
   // La medida en centésimas. Null si el producto no tiene medidas o no se pudo traducir.
   measure: number | null;
   // Si el producto se vende en varias medidas.
@@ -111,29 +113,42 @@ export function appSlots(products: AppProduct[]): AppSlot[] {
       // está escrito el SKU ("10070/4-10"), el final del SKU.
       const isSku = written !== '' && normPart(written) === normPart(s.sku);
       const measure = written && !isSku ? measureHundredths(written) : skuHundredths(s.sku, p.partNumber, skus);
-      return { productId: p.id, key: s.key, part: normPart(p.partNumber), sku: normPart(s.sku), measure, measured };
+      return { productId: p.id, key: s.key, part: normPart(p.partNumber), sku: normPart(s.sku), stem: partStem(p.partNumber), measure, measured };
     });
   });
 }
 
-export type SlotIndex = { byPart: Map<string, AppSlot[]>; bySku: Map<string, AppSlot[]> };
+export type SlotIndex = { byPart: Map<string, AppSlot[]>; bySku: Map<string, AppSlot[]>; byStem: Map<string, AppSlot[]> };
+
+/**
+ * El número de pieza sin el sufijo corto con que la app distingue una presentación: "SP-583-2" (la caja de 2)
+ * es "SP583", el código que usa Insur. Vacío si no tiene sufijo o lo que queda es muy corto para comparar.
+ */
+export function partStem(partNumber: string | null | undefined): string {
+  const raw = (partNumber ?? '').trim();
+  const cut = raw.replace(/[-\s./]\d{1,2}$/, '');
+  const stem = cut === raw ? '' : normPart(cut);
+  return stem.length >= 4 ? stem : '';
+}
 
 export function slotIndex(slots: AppSlot[]): SlotIndex {
   const byPart = new Map<string, AppSlot[]>();
   const bySku = new Map<string, AppSlot[]>();
+  const byStem = new Map<string, AppSlot[]>();
   const add = (map: Map<string, AppSlot[]>, key: string, slot: AppSlot) => {
     if (key) map.set(key, [...(map.get(key) ?? []), slot]);
   };
   for (const s of slots) {
     add(byPart, s.part, s);
     add(bySku, s.sku, s);
+    add(byStem, s.stem, s);
   }
-  return { byPart, bySku };
+  return { byPart, bySku, byStem };
 }
 
 /** Las claves con que la extensión sabe qué artículos de Insur mandar: números de pieza y SKU normalizados. */
 export function catalogKeys(slots: AppSlot[]): string[] {
-  return [...new Set(slots.flatMap((s) => [s.part, s.sku]).filter(Boolean))].sort();
+  return [...new Set(slots.flatMap((s) => [s.part, s.sku, s.stem]).filter(Boolean))].sort();
 }
 
 export type SlotRef = { productId: string; key: string };
@@ -148,6 +163,12 @@ export type Match =
 const refs = (slots: AppSlot[]): SlotRef[] => slots.map((s) => ({ productId: s.productId, key: s.key }));
 const products = (slots: AppSlot[]) => new Set(slots.map((s) => s.productId)).size;
 
+/** El código de Insur es el número de pieza de la app sin su sufijo: puede ser, pero lo confirma una persona. */
+function bySuffix(found: AppSlot[]): Match {
+  if (found.length === 0) return { kind: 'none' };
+  return { kind: 'doubtful', reason: 'El número de pieza de la app es el código de Insur con un sufijo: hay que confirmar que es el mismo artículo y a qué medida va.', candidates: refs(found) };
+}
+
 /** A qué medida de la app va un artículo de Insur, por su código y su medida. No adivina. */
 export function matchArticle(article: { code: string; measureName: string | null | undefined }, index: SlotIndex): Match {
   const { part, measure } = splitInsurCode(article.code, article.measureName);
@@ -157,13 +178,13 @@ export function matchArticle(article: { code: string; measureName: string | null
     const bySku = index.bySku.get(whole) ?? [];
     if (bySku.length === 1) return { kind: 'auto', ...refs(bySku)[0] };
     const found = bySku.length > 1 ? bySku : (index.byPart.get(whole) ?? []);
-    if (found.length === 0) return { kind: 'none' };
+    if (found.length === 0) return bySuffix(index.byStem.get(whole) ?? []);
     if (found.length === 1) return { kind: 'auto', ...refs(found)[0] };
     if (products(found) > 1) return { kind: 'doubtful', reason: 'Hay más de un producto en la app con ese número de pieza.', candidates: refs(found) };
     return { kind: 'doubtful', reason: 'El artículo de Insur no dice la medida y el producto de la app tiene varias.', candidates: refs(found) };
   }
   const found = index.byPart.get(normPart(part)) ?? [];
-  if (found.length === 0) return { kind: 'none' };
+  if (found.length === 0) return bySuffix(index.byStem.get(normPart(part)) ?? []);
   if (products(found) > 1) return { kind: 'doubtful', reason: 'Hay más de un producto en la app con ese número de pieza.', candidates: refs(found) };
   const value = measureHundredths(measure);
   if (value === null) return { kind: 'doubtful', reason: `La medida "${measure}" de Insur no se puede traducir sin dudas.`, candidates: refs(found) };

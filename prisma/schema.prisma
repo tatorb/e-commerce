@@ -255,6 +255,7 @@ model Account {
   promotionLogs       PromotionLog[]
   promotionRuns       PromotionRun[]
   insurLinks          InsurArticleLink[]
+  insurLinkRequests InsurLinkRequest[]
   insurRuns           InsurSyncRun[]
 
   @@map("accounts")
@@ -414,6 +415,7 @@ model Product {
   stockMoves  StockMovement[]
   costs       ProductCost[]
   insurLinks  InsurArticleLink[]
+  insurLinkRequests InsurLinkRequest[]
   // Las etiquetas de promociones y su almanaque (src/domain/promo).
   promotion      ProductPromotion?
   promotionSlots PromotionSlot[]
@@ -3042,6 +3044,25 @@ enum InsurLinkStatus {
 }
 
 // El cruce de un artículo de Insur con una medida de un producto de la app.
+// Un cruce pedido por el código del artículo de Insur, antes de que el artículo
+// llegue a la app: la corrida siguiente lo busca por ese código y lo confirma.
+model InsurLinkRequest {
+  id            String   @id @default(cuid())
+  accountId     String
+  account       Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  // El código como se pidió, y normalizado para comparar.
+  code          String
+  codeKey       String
+  productId     String
+  product       Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  key           String
+  requestedById String?
+  createdAt     DateTime @default(now())
+
+  @@unique([accountId, codeKey])
+  @@map("insur_link_requests")
+}
+
 model InsurArticleLink {
   id           String           @id @default(cuid())
   accountId    String

@@ -66,7 +66,7 @@ function measureNames(keys: string[], sources: MediaSources): string[] | 'todas'
 function mediaOut(
   ctx: McpContext,
   sources: MediaSources,
-  lines: { id: string; originalName: string; asIs: boolean }[],
+  lines: { id: string; originalName: string; asIs: boolean; copiedFromId?: string | null }[],
   product: { name: string; partNumber: string | null } | null = null,
 ) {
   const chosen = new Set(sources.current.map((m) => m.key));
@@ -151,7 +151,9 @@ function mediaOut(
     linea_del_paso_imagenes: lines.map((l) => ({
       foto: l.id,
       nombre: l.originalName,
-      tal_cual: l.asIs,
+      // Una copiada de otro producto entra como archivo terminado: no es un original sin editar.
+      tal_cual: l.asIs && !l.copiedFromId,
+      ...(l.copiedFromId ? { copiada_de_otro_producto: true } : {}),
       lista_para_usar: ready.has(`corregida:${l.id}`),
     })),
     videos: sources.videos.map((v) => ({
@@ -195,7 +197,7 @@ async function loadOut(ctx: McpContext, accountId: string, publicationId: string
   const lines = await ctx.db.photoEdit.findMany({
     where: { productId: sources.publication.productId, archivedAt: null },
     orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-    select: { id: true, originalName: true, asIs: true },
+    select: { id: true, originalName: true, asIs: true, copiedFromId: true },
   });
   const product = await ctx.db.product.findUnique({ where: { id: sources.publication.productId }, select: { name: true, partNumber: true } });
   return mediaOut(ctx, sources, lines, product);

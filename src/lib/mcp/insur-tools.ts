@@ -80,6 +80,7 @@ const getInsurSyncTool = defineTool({
     const lists = args.listas?.length ? args.listas : LISTS;
     const max = args.maximo ?? 100;
     const screen = await loadInsurScreen(ctx.db, account.id);
+    const requests = await ctx.db.insurLinkRequest.findMany({ where: { accountId: account.id }, orderBy: { createdAt: "asc" }, select: { code: true, createdAt: true, product: { select: { name: true, partNumber: true } } } });
     const waiting = await pendingInsurCosts(ctx.db, account.id);
     return {
       cuenta: account.slug,
@@ -87,6 +88,7 @@ const getInsurSyncTool = defineTool({
       ...(screen.settings.approvedAt === null ? { aviso: 'La cuenta está en modo prueba: las corridas no cambian nada hasta que una persona toca Aplicar en la pantalla Sistema de Insur.' } : {}),
       fecha_de_corte: screen.settings.cutoffAt.toISOString(),
       ventas_del_canal_que_se_restan_hoy: { ventas: screen.sales.sales, unidades: screen.sales.units },
+      ...(requests.length > 0 ? { cruces_pedidos: { que_son: 'Cruces pedidos a mano por el código del artículo de Insur, que esperan la corrida siguiente de la extensión.', lista: requests.map((r) => ({ codigo_insur: r.code, producto: r.product.name, numero_de_pieza: r.product.partNumber, pedido: r.createdAt.toISOString() })) } } : {}),
       cruces: { automaticos: screen.links.auto, confirmados: screen.links.confirmed, por_confirmar_con_la_ficha: screen.links.pending, dudosos: screen.links.doubtful, ignorados: screen.links.ignored },
       costos_por_aprobar: {
         que_son: 'Costos de Insur que no se cargaron solos porque difieren más de 30 % del que ya tiene la app. Se cargan con approve_insur_costs, por código o todos, cuando la persona lo confirma. Sin montos.',
@@ -123,7 +125,7 @@ const setInsurLinkTool = defineTool({
   section: 'productos',
   title: 'Confirmar o ignorar un cruce con Insur',
   description:
-    'Dice a qué medida de un producto de la app va un artículo del sistema de Insur que quedó dudoso (get_insur_sync, dudosos), o lo ignora para que no vuelva a aparecer. Confirmado, las corridas siguientes de la extensión corrigen el stock y el costo de esa medida con los de Insur, sin revisión: usala solo con lo que te dice la persona, y antes mostrale qué vas a cruzar con vista_previa y esperá que confirme. Una medida lleva un solo artículo de Insur. No cambia stock ni costo en el momento: lo hace la corrida siguiente.',
+    'Dice a qué medida de un producto de la app va un artículo del sistema de Insur que quedó dudoso (get_insur_sync, dudosos), o lo ignora para que no vuelva a aparecer. Confirmado, las corridas siguientes de la extensión corrigen el stock y el costo de esa medida con los de Insur, sin revisión: usala solo con lo que te dice la persona, y antes mostrale qué vas a cruzar con vista_previa y esperá que confirme. Una medida lleva un solo artículo de Insur. No cambia stock ni costo en el momento: lo hace la corrida siguiente. También cruza un artículo que todavía no llegó a la app, que no está en dudosos ni en sin_producto_en_la_app o está solo en esa lista: en articulo va su código de Insur tal cual, por ejemplo "SP-583 STD", con el producto y la medida. El cruce queda pedido (queda: pedido), la extensión pide ese artículo en su corrida siguiente, lo deja confirmado y toma su stock y su costo. get_insur_sync muestra los pedidos que siguen esperando en cruces_pedidos.',
   input: z.object({
     cuenta: accountArg,
     articulo: z.string().min(1).max(200).describe('El artículo de Insur: su código (por ejemplo "SP-169 040") o su número de artículo.'),
@@ -144,9 +146,12 @@ const setInsurLinkTool = defineTool({
         ...(args.vista_previa ? { vista_previa: true } : { guardado: true }),
         articulo: r.insurId,
         codigo_insur: r.code,
-        queda: r.status === 'IGNORED' ? 'ignorado' : 'confirmado',
+        queda: r.status === 'IGNORED' ? 'ignorado' : r.status === 'REQUESTED' ? 'pedido' : 'confirmado',
         ...(r.product ? { producto: r.product, ...(r.measure ? { medida: r.measure } : {}) } : {}),
         ...(r.status === 'CONFIRMED' ? { aviso: 'El stock y el costo de esa medida se corrigen con los de Insur en la corrida siguiente de la extensión.' } : {}),
+        ...(r.status === 'REQUESTED'
+          ? { aviso: 'Ese artículo todavía no llegó a la app. El cruce quedó pedido por su código: la corrida siguiente de la extensión lo busca, lo deja confirmado y toma su stock y su costo. Si en Insur no hay un artículo con ese código exacto, el pedido sigue esperando: get_insur_sync lo muestra en cruces_pedidos.' }
+          : {}),
       };
     } catch (e) {
       if (e instanceof InsurError) throw new McpToolError(e.message);
