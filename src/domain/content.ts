@@ -1,4 +1,4 @@
-import { syncComboFicha } from './combo-inherit';
+import { solePiece, specOverrides, syncComboFicha } from './combo-inherit';
 import { settleProductCompetitors } from '@/lib/competitors';
 import type { Prisma } from '@/generated/prisma/client';
 import { OptionError, resolveProductOptions } from '@/lib/product-options';
@@ -328,10 +328,18 @@ export async function writeContentField(
     return;
   }
   switch (field) {
-    case 'specs':
-      await tx.product.update({ where: { id: productId }, data: { specs: value as NameValue[] } });
+    case 'specs': {
+      // En un combo de una sola pieza, la ficha técnica parte de la de su pieza: se guarda lo que el combo cambia.
+      const pieceId = await solePiece(tx, productId);
+      if (pieceId) {
+        const piece = await tx.product.findUnique({ where: { id: pieceId }, select: { specs: true } });
+        await tx.product.update({ where: { id: productId }, data: { specOverrides: specOverrides(piece?.specs, value) as Prisma.InputJsonValue } });
+      } else {
+        await tx.product.update({ where: { id: productId }, data: { specs: value as NameValue[] } });
+      }
       await syncComboFicha(tx, productId);
       return;
+    }
     case 'compatibilities': {
       const list = value as Compat[];
       // La cilindrada y el combustible no viajan en el contenido: se conservan

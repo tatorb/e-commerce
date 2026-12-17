@@ -372,6 +372,8 @@ model Product {
   pricingOverrides Json             @default("{}")
   // Ficha técnica: lista de { name, value }.
   specs            Json             @default("[]")
+  // En un combo de una sola pieza: lo que cambia de la ficha técnica que hereda de su pieza, [{ name, value }] con value null si no lo lleva.
+  specOverrides    Json             @default("[]")
   notes            String?
   source           RecordSource     @default(MANUAL)
   // Importación que lo creó, para poder deshacerla.

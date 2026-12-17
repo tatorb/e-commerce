@@ -620,6 +620,35 @@ describe.skipIf(!url)('herramientas de escritura', () => {
     expect(board.isError).toBeFalsy();
   });
 
+  it('save_technical_sheet en un combo de una sola pieza: guarda su ficha propia sin tocar la de la pieza, y lo de la pieza le sigue llegando', async () => {
+    const store = await db.store.findFirstOrThrow();
+    const piece = await db.product.create({
+      data: { accountId, name: 'Caja de 2 pistones', specs: [{ name: 'Diámetro', value: '91,48 mm' }, { name: 'Presentación', value: 'Par: 2 pistones' }, { name: 'Unidades a comprar', value: '4.203: 2 unidades' }] },
+    });
+    await db.publication.create({ data: { productId: piece.id, storeId: store.id, externalId: 'MLA5550001', title: 'Caja de 2' } });
+    const combo = await db.product.create({ data: { accountId, name: 'Combo de 4', kind: 'COMBO', specs: piece.specs as never, comboItems: { create: [{ productId: piece.id, quantity: 2 }] } } });
+    await db.publication.create({ data: { productId: combo.id, storeId: store.id, externalId: 'MLA5550002', title: 'Combo de 4' } });
+    const specsOf = async (id: string) => (await db.product.findUniqueOrThrow({ where: { id } })).specs;
+
+    const r = await call('save_technical_sheet', { publicacion: 'MLA5550002', accion: 'completar', datos: [{ nombre: 'Presentación', valor: '4 pistones, en 2 cajas' }, { nombre: 'Unidades a comprar', valor: null }] });
+    expect(r.isError).toBe(false);
+    expect(r.data.listo).toBe(true);
+    expect(r.data.es_un_combo_de_una_pieza).toBeTruthy();
+    expect(r.data.ficha_tecnica).toEqual([{ nombre: 'Diámetro', valor: '91,48 mm' }, { nombre: 'Presentación', valor: '4 pistones, en 2 cajas' }]);
+    expect(await specsOf(combo.id)).toEqual([{ name: 'Diámetro', value: '91,48 mm' }, { name: 'Presentación', value: '4 pistones, en 2 cajas' }]);
+    // La pieza sigue con la suya.
+    expect(await specsOf(piece.id)).toEqual(piece.specs);
+    // Lo que se corrige en la pieza le llega al combo, que conserva lo propio.
+    await call('save_technical_sheet', { publicacion: 'MLA5550001', accion: 'completar', datos: [{ nombre: 'Diámetro', valor: '91,50 mm' }, { nombre: 'Material', valor: 'Aluminio' }, { nombre: 'Presentación', valor: 'Par' }] });
+    expect(await specsOf(combo.id)).toEqual([{ name: 'Diámetro', value: '91,50 mm' }, { name: 'Presentación', value: '4 pistones, en 2 cajas' }, { name: 'Material', value: 'Aluminio' }]);
+    expect((await call('get_publication', { publicacion: 'MLA5550002' })).data.ficha.ficha_tecnica).toEqual([{ name: 'Diámetro', value: '91,50 mm' }, { name: 'Presentación', value: '4 pistones, en 2 cajas' }, { name: 'Material', value: 'Aluminio' }]);
+    // Reemplazar en el combo: queda con esa lista, y lo que no lleva de la pieza no vuelve.
+    await call('save_technical_sheet', { publicacion: 'MLA5550002', accion: 'reemplazar', datos: [{ nombre: 'Presentación', valor: '4 pistones' }] });
+    expect(await specsOf(combo.id)).toEqual([{ name: 'Presentación', value: '4 pistones' }]);
+    await call('save_technical_sheet', { publicacion: 'MLA5550001', accion: 'completar', datos: [{ nombre: 'Diámetro', valor: '91,52 mm' }] });
+    expect(await specsOf(combo.id)).toEqual([{ name: 'Presentación', value: '4 pistones' }]);
+  });
+
   it('save_technical_sheet: completa por nombre, borra con vacío y dice qué campos del tipo de producto faltan', async () => {
     const first = await call('save_technical_sheet', {
       publicacion: 'MLA1110001',

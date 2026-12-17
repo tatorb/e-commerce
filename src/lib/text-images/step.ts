@@ -153,6 +153,8 @@ async function photoOptions(db: Db, productId: string) {
       originalUrl: true,
       originalType: true,
       previewUrl: true,
+      copiedFromId: true,
+      copiedFromFile: true,
       runs: {
         where: { step: LAST_PHOTO_STEP, status: 'APPROVED', jpgUrl: { not: null } },
         orderBy: { createdAt: 'desc' },
@@ -161,6 +163,15 @@ async function photoOptions(db: Db, productId: string) {
       },
     },
   });
+  // Las copiadas de otro producto entran como archivo terminado: se nombran por lo que son allá, como en Organización de multimedia.
+  const sourceIds = [...new Set(edits.flatMap((e) => (e.copiedFromId ? [e.copiedFromId] : [])))];
+  const sources = new Map((sourceIds.length > 0 ? await db.photoEdit.findMany({ where: { id: { in: sourceIds } }, select: { id: true, asIs: true, originalUrl: true, product: { select: { name: true } } } }) : []).map((s) => [s.id, s]));
+  const copiedLabel = (e: (typeof edits)[number], n: number): string | null => {
+    if (!e.copiedFromId) return null;
+    const source = sources.get(e.copiedFromId);
+    const corrected = source ? (e.copiedFromFile ? e.copiedFromFile !== source.originalUrl : !source.asIs) : true;
+    return `${corrected ? `Corregida ${n}` : `Original ${n}, sin editar`}${source ? `, de ${source.product.name}` : ', de otro producto'}`;
+  };
   return edits.flatMap((e, i) => {
     const n = i + 1;
     if (e.asIs) {
@@ -168,7 +179,7 @@ async function photoOptions(db: Db, productId: string) {
       return [
         {
           editId: e.id,
-          label: `Original ${n}, sin editar`,
+          label: copiedLabel(e, n) ?? `Original ${n}, sin editar`,
           href: photoFileHref(showable || !e.previewUrl ? 'original' : 'antes', { foto: e.id }),
           transparent: false,
           file: { url: e.originalUrl, type: showable ? e.originalType : 'image/jpeg', viaPreview: !showable && Boolean(e.previewUrl), preview: e.previewUrl },

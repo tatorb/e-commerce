@@ -1,4 +1,5 @@
 import { setPiecesPerUnit } from '@/lib/pieces';
+import { solePiece } from '@/domain/combo-inherit';
 import { OWN_STEPS } from '@/domain/photo-copy';
 import { copyPhotosToProduct, movePhotosToProduct, PhotoCopyError } from '@/lib/photo-copy';
 import { PhotoError } from '@/lib/photos';
@@ -1153,6 +1154,7 @@ const saveTechnicalSheetTool = defineTool({
   async run(ctx, args) {
     const { account, id, productId } = await productTarget(ctx, args);
     if (args.accion === 'completar' && args.datos.length === 0) throw new McpToolError('Mandá al menos un dato.');
+    let wanted: { name: string; value: string }[] = [];
     await ctx.db.$transaction(async (tx) => {
       const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { specs: true } });
       const specs = mergeSpecs(
@@ -1161,8 +1163,18 @@ const saveTechnicalSheetTool = defineTool({
         args.accion === 'reemplazar' ? 'replace' : 'merge',
       );
       await writeContentField(tx, { productId, publicationId: null }, 'specs', specs);
+      wanted = specs;
     });
-    return { listo: true, ...(await sheetResult(ctx, account, productId, id)) };
+    const result = await sheetResult(ctx, account, productId, id);
+    // Si lo guardado no es lo pedido, no se da por hecho.
+    const key = (list: { nombre?: string; name?: string; valor?: string; value?: string }[]) => list.map((x) => `${x.nombre ?? x.name}=${x.valor ?? x.value}`).sort().join('|');
+    if (key(result.ficha_tecnica) !== key(wanted)) throw new McpToolError('La ficha técnica no quedó como se pidió: no se guardó el cambio. Avisá, es un error de la app.');
+    const piece = await solePiece(ctx.db as never, productId);
+    return {
+      listo: true,
+      ...(piece ? { es_un_combo_de_una_pieza: 'Su ficha técnica parte de la de su pieza: lo que cambiaste vale solo para el combo, y lo que se corrija en la pieza le sigue llegando.' } : {}),
+      ...result,
+    };
   },
 });
 
