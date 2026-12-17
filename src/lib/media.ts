@@ -116,6 +116,14 @@ export function soleMeasureOf(measures: Measure[], copy: { variations: unknown; 
   return found.length === 1 ? found[0] : null;
 }
 
+/**
+ * La medida de una publicación, por su clave: la elegida en la publicación o, si no hay, la que dice su SKU en el
+ * canal. Así una publicación importada que nadie tocó igual sabe de qué medida es. Null si no se sabe.
+ */
+export function measureKeyOf(variants: VariantLike[], copy: { variations: unknown; details: unknown } | null, chosen?: string | null): string | null {
+  return soleMeasureOf(measuresOf(variants), copy, chosen)?.key ?? null;
+}
+
 /** Las fotos de una publicación que vende una sola medida: las de esa medida, en su orden, sin marcas. */
 export function soleMeasurePhotos<T extends PhotoRef>(refs: T[], measures: Measure[], sole: Measure): T[] {
   return variantPhotos(

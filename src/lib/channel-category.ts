@@ -1,4 +1,5 @@
 import { variantKey } from '@/domain/media';
+import { measureKeyOf } from '@/lib/media';
 import { loadSavedCategories } from '@/lib/catalog-categories';
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import { getChannelAdapter, type ChannelAdapter } from '@/channels';
@@ -49,7 +50,7 @@ export async function productChannelCategories(db: Db, args: { productId: string
       channelCopy: { ...LIVE, categoryId: { not: null } },
     },
     orderBy: { externalId: 'asc' },
-    select: { externalId: true, variantKey: true, product: { select: { variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } }, store: { select: { channel: { select: { kind: true, name: true } } } }, channelCopy: { select: { categoryId: true, details: true } } },
+    select: { externalId: true, variantKey: true, product: { select: { variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } }, store: { select: { channel: { select: { kind: true, name: true } } } }, channelCopy: { select: { categoryId: true, details: true, variations: true } } },
   });
   const groups = new Map<string, ChannelCategoryGroup>();
   for (const r of rows) {
@@ -57,7 +58,7 @@ export async function productChannelCategories(db: Db, args: { productId: string
     const adapter = getChannelAdapter(r.store.channel.kind, r.store.channel.name);
     const g = groups.get(id) ?? { categoryId: id, name: categoryLabel(adapter, id, r.channelCopy!.details), externalIds: [], measures: {} };
     g.externalIds.push(r.externalId!);
-    g.measures![r.externalId!] = measureLabelOf(r.product.variants, r.variantKey);
+    g.measures![r.externalId!] = measureLabelOf(r.product.variants, measureKeyOf(r.product.variants, r.channelCopy, r.variantKey));
     groups.set(id, g);
   }
   return [...groups.values()].map(withoutEmptyMeasures).sort((a, b) => b.externalIds.length - a.externalIds.length);
@@ -143,7 +144,7 @@ export async function listCategoryClashes(db: Db, accountId: string): Promise<Ca
       product: { select: { name: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } },
       store: { select: { name: true, channel: { select: { kind: true, name: true } } } },
       variantKey: true,
-      channelCopy: { select: { categoryId: true, details: true } },
+      channelCopy: { select: { categoryId: true, details: true, variations: true } },
     },
     orderBy: { externalId: 'asc' },
   });
@@ -160,7 +161,7 @@ export async function listCategoryClashes(db: Db, accountId: string): Promise<Ca
         categoryId: id,
         name: categoryLabel(adapter, id, list.find((r) => r.channelCopy!.categoryId === id)!.channelCopy!.details),
         externalIds: list.filter((r) => r.channelCopy!.categoryId === id).map((r) => r.externalId!),
-        measures: Object.fromEntries(list.filter((r) => r.channelCopy!.categoryId === id).map((r) => [r.externalId!, measureLabelOf(r.product.variants, r.variantKey)])),
+        measures: Object.fromEntries(list.filter((r) => r.channelCopy!.categoryId === id).map((r) => [r.externalId!, measureLabelOf(r.product.variants, measureKeyOf(r.product.variants, r.channelCopy, r.variantKey))])),
       }))
       .map(withoutEmptyMeasures)
       .sort((a, b) => b.externalIds.length - a.externalIds.length);

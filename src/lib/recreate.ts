@@ -1,4 +1,5 @@
 import { measureText, variantKey } from '@/domain/media';
+import { measureKeyOf } from '@/lib/media';
 import { loadCompatibilitiesOnCreate, type CompatibilitiesOnCreate } from '@/lib/compatibility-on-create';
 import { productChannelCategories } from '@/lib/channel-category';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
@@ -107,11 +108,15 @@ async function load(db: Db, accountId: string, publicationId: string) {
       installments: true,
       price: true,
       createdAt: true,
-      channelCopy: { select: { installments: true, price: true, status: true, statusReason: true, missingSince: true, categoryId: true } },
+      channelCopy: { select: { installments: true, price: true, status: true, statusReason: true, missingSince: true, categoryId: true, variations: true, details: true } },
     },
     orderBy: { createdAt: 'asc' },
   });
-  return { pub, all };
+  // La medida de cada una: la elegida o, si no hay, la que dice su SKU en el canal. Una importada que nadie tocó
+  // no tiene medida elegida, pero su SKU la dice.
+  const withMeasure = all.map((p) => ({ ...p, variantKey: measureKeyOf(pub.product.variants, p.channelCopy, p.variantKey) }));
+  const mine = withMeasure.find((p) => p.id === pub.id);
+  return { pub: { ...pub, variantKey: mine?.variantKey ?? pub.variantKey }, all: withMeasure };
 }
 
 /** Qué se va a hacer, sin cambiar nada: las opciones vivas, la categoría destino y qué se crea. */

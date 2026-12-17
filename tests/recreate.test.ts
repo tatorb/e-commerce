@@ -309,6 +309,33 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     expect(fresh2.externalId).toBe(r.created[0].externalId);
   });
 
+  it('sin medida elegida en la app, la toma del SKU que tiene cada publicación en el canal: el plan y el choque de categorías la conocen', async () => {
+    const { productChannelCategories } = await import('@/lib/channel-category');
+    const variants = [{ sku: 'SP-450-00', measure: 'STD' }, { sku: 'SP-450-60', measure: '0,60' }];
+    const product = await db.product.create({ data: { accountId, name: 'Subconjunto SP-450', productType: 'Otros', variants: { create: variants.map((v, position) => ({ ...v, position })) } } });
+    // Importadas del canal: nadie les eligió la medida, pero su SKU la dice.
+    const make = async (code: string, sku: string, plan: number, categoryId: string, mainOptionId: string | null = null) => {
+      const p = await db.publication.create({ data: { productId: product.id, storeId, externalId: code, title: 'Subconjunto', installments: plan, price: 1000 + plan, channelStatus: 'ACTIVE', mainOptionId } });
+      await db.channelCopy.create({ data: { publicationId: p.id, readAt: new Date(), status: 'ACTIVE', installments: plan, price: 1000 + plan, categoryId, details: { skus: [sku] } } });
+      return p.id;
+    };
+    const stdMain = await make('MLA800', 'SP-450-00', 0, 'MLA458790');
+    await make('MLA803', 'SP-450-00', 3, 'MLA458790', stdMain);
+    const sixMain = await make('MLA810', 'SP-450-60', 0, 'MLA458878');
+    await make('MLA813', 'SP-450-60', 3, 'MLA458878', sixMain);
+
+    const groups = await productChannelCategories(db, { productId: product.id, storeId });
+    expect(Object.assign({}, ...groups.map((g) => g.measures))).toEqual({ MLA800: 'STD', MLA803: 'STD', MLA810: '0,60', MLA813: '0,60' });
+
+    const plan = await planRecreate(db, { accountId, publicationId: stdMain, measure: 'STD', categoryId: 'MLA458878', allPlans: true });
+    expect(plan.measure?.label).toBe('STD');
+    expect(plan.old.map((o) => o.externalId).sort()).toEqual(['MLA800', 'MLA803']);
+    expect(plan.untouched).toEqual([{ measure: '0,60', codes: ['MLA810', 'MLA813'] }]);
+    // Sin decir la medida, va la de la publicación pedida.
+    await expect(planRecreate(db, { accountId, publicationId: sixMain, categoryId: 'MLA458878', allPlans: true })).rejects.toThrow('Las opciones de 0,60 ya están en esa categoría');
+    expect(steps).toEqual([]);
+  });
+
   it('una medida suelta se crea de nuevo en la familia de la otra medida y las viejas no se finalizan sin confirmación', async () => {
     const { variantKey } = await import('@/domain/media');
     const variants = [{ sku: 'SP-600-00', measure: 'STD' }, { sku: 'SP-600-50', measure: '0,50' }];
