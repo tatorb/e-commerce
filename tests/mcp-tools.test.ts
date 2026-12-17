@@ -55,6 +55,7 @@ describe('lista de herramientas', () => {
       'list_clips_to_upload',
       'check_photo_measures',
       'list_buyer_questions',
+      'search_channel_competitors',
       'audit_compatibilities',
       'list_publications_without_vehicles',
       'list_notes',
