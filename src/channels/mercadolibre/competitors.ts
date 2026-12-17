@@ -116,6 +116,13 @@ export async function listingQuestions(accessToken: string, code: string, limit 
 
 export class BlockedError extends Error {}
 
+/** Qué página respondió, en pocas palabras, para saber si es un bloqueo o una página que la app no reconoce. */
+function pageSign(html: string): string {
+  const title = /<title[^>]*>([\s\S]{0,120}?)<\/title>/i.exec(html)?.[1]?.replace(/\s+/g, ' ').trim() ?? 'sin título';
+  const why = ANTI_ROBOT.exec(html)?.[0] ?? null;
+  return `Respondió una página de ${html.length.toLocaleString('es-AR')} caracteres, titulada «${title}»${why ? `, con la marca «${why}»` : ''}, con ${(html.match(/MLA-?\d{8,}/g) ?? []).length} códigos de publicación.`;
+}
+
 const itemLink = (code: string) => `${itemPageUrl()}/MLA-${code.replace(/^MLA-?/i, '')}`;
 
 const unescape = (s: string) =>
@@ -142,7 +149,7 @@ export async function searchPublicListing(text: string): Promise<{ results: List
     throw e;
   }
   const { results, blocked } = parseListingPage(html);
-  if (blocked || (results.length === 0 && ANTI_ROBOT.test(html))) throw new BlockedError('Mercado Libre mostró su página anti robots en vez de los resultados.');
+  if (blocked || (results.length === 0 && ANTI_ROBOT.test(html))) throw new BlockedError(`Mercado Libre mostró su página anti robots en vez de los resultados. ${pageSign(html)}`);
   const organic = results.filter((r) => r.sponsored !== true);
   return {
     ads: results.length - organic.length,
@@ -238,7 +245,7 @@ export async function itemFromPage(code: string): Promise<{ listing: FoundListin
     throw e;
   }
   const parsed = parseItemPage(html, code);
-  if (parsed.found.length === 0 && ANTI_ROBOT.test(html)) throw new BlockedError('Mercado Libre mostró su página anti robots en vez de la publicación.');
+  if (parsed.found.length === 0 && ANTI_ROBOT.test(html)) throw new BlockedError(`Mercado Libre mostró su página anti robots en vez de la publicación. ${pageSign(html)}`);
   return parsed;
 }
 
