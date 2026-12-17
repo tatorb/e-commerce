@@ -1,7 +1,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { PrismaPg } from '@prisma/adapter-pg';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PrismaClient } from '@/generated/prisma/client';
 import { buildAnswerRequest, type AnswerInput, type AnswerOutput, type AnswerResult } from '@/ai/answers';
 import { ProposalError } from '@/ai/request';
@@ -13,6 +13,10 @@ import { encrypt } from '@/lib/crypto';
 
 // Responder las preguntas desde la app, con Claude y Mercado Libre
 // simulados. Los datos son de prueba.
+
+vi.hoisted(() => {
+  process.env.DATABASE_URL = process.env.TEST_DATABASE_URL ?? 'postgresql://sin-base@localhost/sin-base';
+});
 
 describe('antes de mandar una respuesta', () => {
   it('pide completar lo marcado, respeta el largo y no deja datos de contacto', () => {
@@ -292,6 +296,71 @@ describe.skipIf(!url)('responder en la base', () => {
     await draftAnswer(db, { accountId, questionId: other.id }, claude({ answer: '¡Hola! Sí, es original. Saludos.' }));
     await sendAnswer(db, { accountId, questionId: other.id, text: '¡Hola! Sí, es Sachs original. Saludos.', userId });
     expect((await question('4')).draft).toMatchObject({ outcome: 'SENT_EDITED', sentText: '¡Hola! Sí, es Sachs original. Saludos.' });
+  });
+
+  it('desde Claude: lista las preguntas por vista y responde una, primero mostrando; si ya fue respondida, avisa y no manda', async () => {
+    const { handleRpc } = await import('@/lib/mcp/server');
+    const ctx = { db, userId, access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const r = (await handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, ctx as never)) as { result: { content: { text: string }[]; isError?: boolean } };
+      const text = r.result.content[0].text;
+      return { text, isError: r.result.isError === true, data: r.result.isError ? null : JSON.parse(text) };
+    };
+    // Una pregunta más, de otra publicación que está pausada, y una que Claude dejó para una persona.
+    const product = await db.product.findFirstOrThrow();
+    await db.productVariant.create({ data: { productId: product.id, sku: 'PD-1-00', measure: 'STD', position: 0 } });
+    await db.publication.create({ data: { productId: product.id, storeId, externalId: 'MLA2', title: 'Kit pausado', channelStatus: 'PAUSED' } });
+    questions.push({ ...q(4, 5, '¿Tienen stock?'), item_id: 'MLA2' }, q(5, 3, '¿Me hacen descuento por dos?'));
+    await readQuestions(db, storeId, { budgetMs: 30_000 });
+    const buyer = { nickname: 'COMPRADOR_GOL', city: 'Córdoba', state: 'Córdoba', readAt: new Date() };
+    await db.channelBuyer.upsert({ where: { storeId_buyerId: { storeId, buyerId: '903' } }, create: { storeId, buyerId: '903', ...buyer }, update: buyer });
+    const target = await question('3');
+    await draftAnswer(db, { accountId, questionId: target.id }, claude());
+    await draftAnswer(db, { accountId, questionId: (await question('5')).id }, claude({ answer: 'Hola. [COMPLETAR: descuento]', needsPerson: true, sure: false, reason: 'Pide un descuento: lo decide una persona.' }));
+
+    const open = (await call('list_buyer_questions')).data;
+    expect(open.cuantas_hay).toEqual({ sin_responder: 2, en_pausa: 1, respondidas: 2 });
+    expect(open.preguntas.map((x: { texto: string }) => x.texto)).toEqual(['¿Sirve para Gol 1.6?', '¿Me hacen descuento por dos?']);
+    expect(open.preguntas[0]).toMatchObject({
+      pregunta: target.id,
+      comprador: { usuario: 'COMPRADOR_GOL', de_donde: 'Córdoba, Córdoba' },
+      publicacion: { codigo: 'MLA1', titulo: 'Kit Embrague Gol 1.6' },
+      medida: 'STD',
+      propuesta_de_claude: '¡Hola! Sí, le sirve al Gol 1.6. Saludos, TIENDA.',
+    });
+    expect(typeof open.preguntas[0].fecha).toBe('string');
+    expect(open.preguntas[0]).not.toHaveProperty('para_una_persona');
+    expect(open.preguntas[1]).toMatchObject({ para_una_persona: true, motivo: 'Pide un descuento: lo decide una persona.' });
+    expect((await call('list_buyer_questions', { vista: 'en_pausa' })).data.preguntas.map((x: { texto: string; publicacion: { codigo: string } }) => [x.texto, x.publicacion.codigo])).toEqual([['¿Tienen stock?', 'MLA2']]);
+    const done = (await call('list_buyer_questions', { vista: 'respondidas' })).data;
+    expect(done.preguntas.map((x: { respuesta: string }) => x.respuesta)).toEqual(['Sale $45000.', 'Sí, trae rulemán. Saludos.']);
+    expect((await call('list_buyer_questions', { texto: 'descuento' })).data.preguntas).toHaveLength(1);
+
+    // Primero muestra: no manda nada.
+    const shown = (await call('answer_buyer_question', { pregunta: target.id })).data;
+    expect(shown).toMatchObject({ solo_mostrar: true, respuesta: '¡Hola! Sí, le sirve al Gol 1.6. Saludos, TIENDA.', es_la_propuesta_de_claude: true });
+    expect(answers).toEqual([]);
+    // Lo que no se puede mandar, lo dice antes.
+    const bad = (await call('answer_buyer_question', { pregunta: (await question('5')).id })).data;
+    expect(bad.no_se_puede_mandar.join(' ')).toContain('[COMPLETAR]');
+    expect((await call('answer_buyer_question', { pregunta: (await question('5')).id, solo_mostrar: false })).text).toContain('[COMPLETAR]');
+    expect(answers).toEqual([]);
+    // Con la confirmación, manda.
+    const sent = (await call('answer_buyer_question', { pregunta: target.id, respuesta: '¡Hola! Sí, le va al Gol 1.6. Saludos.', solo_mostrar: false })).data;
+    expect(sent).toMatchObject({ enviada: true, respuesta: '¡Hola! Sí, le va al Gol 1.6. Saludos.' });
+    expect(answers).toEqual([{ question_id: 3, text: '¡Hola! Sí, le va al Gol 1.6. Saludos.' }]);
+    expect(await question('3')).toMatchObject({ status: 'ANSWERED', answeredFrom: 'APP', answeredById: userId, draft: { outcome: 'SENT_EDITED' } });
+    expect(await db.channelSyncChange.count({ where: { kind: 'ANSWERED', publicationId } })).toBe(1);
+    // Ya respondida: avisa y no manda, también mostrando.
+    for (const solo_mostrar of [true, false]) {
+      expect((await call('answer_buyer_question', { pregunta: target.id, respuesta: 'Otra.', solo_mostrar })).data).toMatchObject({ enviada: false, ya_respondida: true, respuesta_que_tiene: '¡Hola! Sí, le va al Gol 1.6. Saludos.' });
+    }
+    // Respondida en el canal mientras tanto: se entera al mandar, y no manda.
+    const fifth = await question('5');
+    Object.assign(questions.find((x) => x.id === 5)!, { status: 'ANSWERED', answer: { text: 'No hacemos descuentos.', status: 'ACTIVE', date_created: new Date().toISOString() } });
+    expect((await call('answer_buyer_question', { pregunta: fifth.id, respuesta: 'Hola, no. Saludos.', solo_mostrar: false })).data).toMatchObject({ enviada: false, ya_respondida: true, respuesta_que_tiene: 'No hacemos descuentos.' });
+    expect(answers).toHaveLength(1);
+    expect((await call('answer_buyer_question', { pregunta: 'no-existe' })).text).toContain('No hay una pregunta con ese id');
   });
 
   it('si ya la respondieron en Mercado Libre, no manda nada y muestra esa respuesta', async () => {
