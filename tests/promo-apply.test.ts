@@ -378,6 +378,13 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(options.find((o) => o.publicationId === twelve)!.noOffer).toContain('paga el precio publicado');
     // Recién prendido, todavía no se da por frenado: el canal tarda en mostrarlo.
     expect((await loadProductGrid(db, accountId, productId, now))!.columns.find((c) => c.kind === 'OWN_DISCOUNT' && c.cells.some((x) => x.state === 'ON'))!.cells[0].label).toBe('Adentro');
+    // Si la app ya la inscribió en esa campaña y la campaña empezó, el comprador paga el precio de la campaña: no es
+    // una forma de cobro sin promoción, y la base figura adentro, debajo del evento.
+    const event = await db.promotionSlot.create({ data: { accountId, productId, layer: 'EVENT', kind: 'CAMPAIGN', group: 'DEAL:P-1', name: 'NAVIDAD', start: day(-1), finish: day(9), targetMarginPct: 15 } });
+    await db.promotionSlotItem.create({ data: { slotId: event.id, publicationId: flat, state: 'ON', price: 100, appliedAt: now } });
+    expect((await column()).cells.map((c) => c.label)).toEqual(['Adentro', 'Adentro']);
+    expect((await base()).measures.flatMap((m) => m.options).find((o) => o.publicationId === flat)!.noOffer).toBeUndefined();
+    await db.promotionSlot.delete({ where: { id: event.id } });
     // Con el descuento a la vista, no hay aviso.
     await db.channelCopy.updateMany({ data: { discount: 10 } });
     expect((await base()).measures.flatMap((m) => m.options).every((o) => o.noOffer === undefined)).toBe(true);

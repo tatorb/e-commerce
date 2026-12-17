@@ -167,8 +167,13 @@ export async function loadProductGrid(db: Db, accountId: string, productId: stri
   const slots = await db.promotionSlot.findMany({ where: { productId, finish: { gt: now } }, orderBy: [{ start: 'asc' }, { createdAt: 'asc' }], include: { items: true } });
   // El canal no muestra descuento propio en esa forma de cobro y una campaña que lo frena la está invitando: aunque la
   // app lo haya prendido, el comprador paga el precio publicado.
+  // Adentro de una campaña del canal: lo dice el canal, o la app la inscribió y ya empezó. Ahí el comprador paga el
+  // precio de la campaña, y que el descuento propio no se vea es lo esperado.
+  const inCampaign = (o: PromoOption) =>
+    promo.campaigns.some((c) => c.publicationId === o.publicationId && c.status === 'active') ||
+    slots.some((sl) => sl.kind === 'CAMPAIGN' && !sl.cancelled && sl.start.getTime() <= now.getTime() && sl.items.some((it) => it.publicationId === o.publicationId && it.state === 'ON'));
   const pausedBy = (o: PromoOption): string | null => {
-    if (o.discountNow !== null && o.discountNow > 0) return null;
+    if ((o.discountNow !== null && o.discountNow > 0) || inCampaign(o)) return null;
     const names = [...new Set(promo.campaigns.filter((c) => c.publicationId === o.publicationId && c.pausesOwnDiscount && c.status === 'invited' && (c.finish === null || c.finish > now)).map((c) => c.name))];
     return names.length > 0 ? names.join(' y ') : null;
   };
@@ -176,8 +181,7 @@ export async function loadProductGrid(db: Db, accountId: string, productId: stri
   for (const m of measures) {
     for (const g of m.options) {
       const o = live.find((x) => x.publicationId === g.publicationId)!;
-      const inCampaign = promo.campaigns.some((c) => c.publicationId === o.publicationId && c.status === 'active');
-      if ((o.discountNow !== null && o.discountNow > 0) || inCampaign || !o.externalId) continue;
+      if ((o.discountNow !== null && o.discountNow > 0) || inCampaign(o) || !o.externalId) continue;
       const by = pausedBy(o);
       g.noOffer = by ? `No tiene descuento propio en ${promo.channelName} y no está adentro de ninguna campaña: mientras invita a ${by}, ${promo.channelName} frena el descuento propio. El comprador paga el precio publicado.` : `No tiene descuento propio en ${promo.channelName} y no está adentro de ninguna campaña. El comprador paga el precio publicado.`;
     }
