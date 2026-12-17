@@ -132,6 +132,7 @@ function columnOut(grid: ProductGrid, c: GridColumn, account: AccountRef, detail
               ...(o?.measure ? { medida: o.measure } : {}),
               forma_de_cobro: o?.planLabel,
               estado: cell.label,
+              ...(cell.blockedBy ? { lo_frena_la_campana: cell.blockedBy } : {}),
               ...(cell.price !== null ? { precio_para_el_comprador: cell.price } : {}),
               ...(cell.discountPct !== null ? { descuento_pct: cell.discountPct } : {}),
               ...(cell.price !== null && o?.listPrice ? { descuento_sobre_el_publicado_pct: Math.round((1 - cell.price / o.listPrice) * 10_000) / 100 } : {}),
@@ -296,6 +297,7 @@ const getPromotions = defineTool({
             rentabilidad_hoy_pct: round(o.marginNow),
             ...(o.cost === null ? { aviso: 'Sin costo cargado: no se puede sacar la rentabilidad.' } : {}),
             ...(o.excluded ? { prohibida: o.excludedWhy ?? true } : {}),
+            ...(o.noOffer ? { sin_promocion_vigente: o.noOffer } : {}),
           })),
         })),
         franjas: grid.columns.map((c) => columnOut(grid, c, account, !args.solo_franjas)),
@@ -868,11 +870,11 @@ const applyChanges = defineTool({
   name: 'apply_promotion_changes',
   section: ['promociones', 'subir'],
   title: 'Prender y apagar ofertas',
-  description: `Prende y apaga ofertas en el canal, por forma de cobro, cada una con su código. Sin confirmar no hace nada: devuelve la vista previa, con cada cambio, el precio para el comprador y la rentabilidad que deja. accion confirmar_descuentos_grandes: las ofertas con más de 20 % de descuento en productos sin tope de descuento, que la app no manda sola; sin confirmar las lista con su precio y su descuento (con publicaciones, solo las de esos productos), y con confirmar y los casilleros que la persona aceptó quedan por entrar. accion reintentar_cambio_de_descuento: los descuentos propios vigentes que quedaron en «no se pudo» al cambiar un descuento por otro (el canal no acepta el nuevo hasta unos segundos después de sacar el viejo), o porque eran de 5 % justo y el canal pide más de 5 %; sin confirmar dice cuántos son y de qué productos, con confirmar los vuelve a decidir y la app los manda sola, sin pasar casilleros. accion lo_que_toca: lo que el almanaque marca para hoy (las bases que empiezan o terminan, las campañas a las que ya toca entrar); con productos se limita a esos. prender: los casilleros elegidos que están por entrar, aunque todavía no sea su fecha. sacar: saca los casilleros elegidos de su oferta (si están en el canal, los saca de ahí) y quedan como sacados a mano: el almanaque no los vuelve a meter. volver_a_decidir: deshace lo sacado a mano o lo que no se pudo, y se decide de nuevo con las reglas. Los casilleros son los casillero de get_promotions. Antes de prender, la app vuelve a sacar la rentabilidad con el costo del momento: si ya no deja el piso, no entra y lo dice. Una oferta del día o una relámpago que ya empezó no se puede sacar: solo pausando la publicación. Lo que el canal rechaza queda como no se pudo, con el motivo, y no se vuelve a mandar en ninguna corrida ni con lo_que_toca: solo se reintentan solas las fallas pasajeras del canal (errores 500, demasiados pedidos, cortes de conexión). Un rechazo se vuelve a evaluar cuando cambia el precio o se rearma el almanaque del producto (generate_promotion_plan), o a mano con volver_a_decidir; antes de anotar en una campaña relee del canal su ventana de precios: si el precio de las reglas no entra en ella, o el canal no informa la ventana, no se manda y queda afuera con el motivo; y si aun así el canal pide más descuento, queda afuera sin reintentos. Trabaja varios productos a la vez; si no entran todos en una llamada, con lo_que_toca la app sigue sola hasta terminar. Manda solo lo de esta llamada: lo que haya en Por subir no se toca. ${CONFIRM}`,
+  description: `Prende y apaga ofertas en el canal, por forma de cobro, cada una con su código. Sin confirmar no hace nada: devuelve la vista previa, con cada cambio, el precio para el comprador y la rentabilidad que deja. accion confirmar_descuentos_grandes: las ofertas con más de 20 % de descuento en productos sin tope de descuento, que la app no manda sola; sin confirmar las lista con su precio y su descuento (con publicaciones, solo las de esos productos), y con confirmar y los casilleros que la persona aceptó quedan por entrar. accion reintentar_cambio_de_descuento: los descuentos propios vigentes que quedaron en «no se pudo» al cambiar un descuento por otro (el canal no acepta el nuevo hasta unos segundos después de sacar el viejo), o porque eran de 5 % justo y el canal pide más de 5 %; sin confirmar dice cuántos son y de qué productos, con confirmar los vuelve a decidir y la app los manda sola, sin pasar casilleros. accion lo_que_toca: lo que el almanaque marca para hoy (las bases que empiezan o terminan, las campañas a las que ya toca entrar); con productos se limita a esos. prender: los casilleros elegidos que están por entrar, aunque todavía no sea su fecha. sacar: saca los casilleros elegidos de su oferta (si están en el canal, los saca de ahí) y quedan como sacados a mano: el almanaque no los vuelve a meter. volver_a_decidir: deshace lo sacado a mano o lo que no se pudo, y se decide de nuevo con las reglas. Los casilleros son los casillero de get_promotions. Antes de prender, la app vuelve a sacar la rentabilidad con el costo del momento: si ya no deja el piso, no entra y lo dice. Una oferta del día o una relámpago que ya empezó no se puede sacar: solo pausando la publicación. Lo que el canal rechaza queda como no se pudo, con el motivo, y no se vuelve a mandar en ninguna corrida ni con lo_que_toca: solo se reintentan solas las fallas pasajeras del canal (errores 500, demasiados pedidos, cortes de conexión). Un rechazo se vuelve a evaluar cuando cambia el precio o se rearma el almanaque del producto (generate_promotion_plan), o a mano con volver_a_decidir; antes de anotar en una campaña relee del canal su ventana de precios: si el precio de las reglas no entra en ella, o el canal no informa la ventana, no se manda y queda afuera con el motivo; y si aun así el canal pide más descuento, queda afuera sin reintentos. Trabaja varios productos a la vez; si no entran todos en una llamada, con lo_que_toca la app sigue sola hasta terminar. Manda solo lo de esta llamada: lo que haya en Por subir no se toca. ${CONFIRM} accion sacar_y_reevaluar: saca casilleros de una campaña del canal sin que quede como decisión a mano; cuando el canal vuelve a invitar a esa publicación y el precio de las reglas entra en lo que acepta la campaña, la corrida automática la vuelve a inscribir sola, sin pedir volver_a_decidir. Sirve para salir de una campaña y volver a entrar con el precio de las reglas de ahora, que adentro el canal no deja subir. No vale para el descuento propio ni para una franja puesta a mano.`,
   input: z.object({
     cuenta: accountArg,
-    accion: z.enum(['lo_que_toca', 'prender', 'sacar', 'volver_a_decidir', 'reintentar_cambio_de_descuento', 'confirmar_descuentos_grandes']),
-    casilleros: z.array(z.string().min(1)).min(1).max(200).optional().describe('Para prender, sacar y volver_a_decidir: los casillero de get_promotions.'),
+    accion: z.enum(['lo_que_toca', 'prender', 'sacar', 'sacar_y_reevaluar', 'volver_a_decidir', 'reintentar_cambio_de_descuento', 'confirmar_descuentos_grandes']),
+    casilleros: z.array(z.string().min(1)).min(1).max(200).optional().describe('Para prender, sacar, sacar_y_reevaluar y volver_a_decidir: los casillero de get_promotions.'),
     publicaciones: z.array(z.string().min(1)).min(1).max(100).optional().describe('Para lo_que_toca: una publicación de cada producto, para limitar a esos.'),
     motivo: z.string().max(200).optional().describe('Para sacar: por qué, queda en la grilla y en la bitácora.'),
     confirmar: z.boolean().optional().describe('true = hacerlo. Sin decirlo, solo muestra la vista previa.'),
@@ -911,13 +913,19 @@ const applyChanges = defineTool({
         if (!args.confirmar) return { vista_previa: true, casilleros: args.casilleros!.length, que: 'Se deshace lo sacado a mano o lo que no se pudo y se decide de nuevo con las reglas.' };
         return { vueltos_a_decidir: await putBack(ctx.db, { accountId: account.id, itemIds: args.casilleros! }) };
       }
-      if (args.accion === 'sacar') {
+      if (args.accion === 'sacar' || args.accion === 'sacar_y_reevaluar') {
+        const reevaluate = args.accion === 'sacar_y_reevaluar';
         if (!args.confirmar) {
           const items = await ctx.db.promotionSlotItem.findMany({ where: { id: { in: args.casilleros! }, slot: { accountId: account.id } }, include: { slot: { select: { name: true } }, publication: { select: { externalId: true } } } });
           return { vista_previa: true, se_sacan: items.map((i) => ({ casillero: i.id, publicacion: i.publication.externalId, oferta: i.slot.name, hoy: i.state === 'ON' || i.state === 'SCHEDULED' ? 'está en el canal: se saca de ahí' : 'todavía no entró: no va a entrar' })) };
         }
-        const out = await takeOut(ctx.db, { accountId: account.id, itemIds: args.casilleros!, why: args.motivo, userId: ctx.userId });
-        return { sacados: out.filter((o) => o.ok).length, no_se_pudo: out.filter((o) => !o.ok).length, detalle: out.map(actionOut) };
+        const out = await takeOut(ctx.db, { accountId: account.id, itemIds: args.casilleros!, why: args.motivo, userId: ctx.userId, reevaluate });
+        return {
+          sacados: out.filter((o) => o.ok).length,
+          no_se_pudo: out.filter((o) => !o.ok).length,
+          detalle: out.map(actionOut),
+          ...(reevaluate ? { como_sigue: 'No quedó como decisión a mano. Cuando el canal vuelva a invitar a esas publicaciones y el precio de las reglas entre en lo que acepta la campaña, la corrida automática las vuelve a inscribir sola. Mientras tanto figuran «Afuera: sacada, se vuelve a evaluar».' } : {}),
+        };
       }
       const scope = { accountId: account.id, productIds, itemIds: args.accion === 'prender' ? args.casilleros : undefined, force: args.accion === 'prender' };
       if (!args.confirmar) {

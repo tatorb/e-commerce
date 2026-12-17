@@ -309,6 +309,80 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(Number((await db.promotionSlotItem.findFirstOrThrow({ where: { slotId: next.id, publicationId: flat } })).marginPct)).toBeGreaterThanOrEqual(12);
   });
 
+  it('sacar y volver a evaluar: no queda a mano, y vuelve a entrar sola cuando el canal la invita y el precio de las reglas entra', async () => {
+    const { generatePlan, evaluateProduct } = await import('@/lib/promo/plan');
+    const { applyDue, takeOut } = await import('@/lib/promo/apply');
+    const { loadProductPromo } = await import('@/lib/promo/product');
+    const { loadPromoSettings } = await import('@/lib/promo/settings');
+    await db.productPromotion.update({ where: { productId }, data: { lifecycle: 'MATURE' } });
+    await invite(flat, 0);
+    await invite(twelve, 12);
+    await generatePlan(db, { accountId, productId, now });
+    const when = day(8);
+    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: when });
+    const item = await db.promotionSlotItem.findFirstOrThrow({ where: { publicationId: flat, slot: { group: 'DEAL:P-1' } } });
+    expect(item.state).toBe('SCHEDULED');
+    const look = async (at: Date) => evaluateProduct(db, { promo: (await loadProductPromo(db, accountId, productId))!, settings: await loadPromoSettings(db, accountId), now: at });
+    const cell = () => db.promotionSlotItem.findUniqueOrThrow({ where: { id: item.id } });
+    sent.length = 0;
+    const out = await takeOut(db, { accountId, itemIds: [item.id], why: 'Entra de nuevo con el precio de ahora', userId: null, now: when, reevaluate: true });
+    expect(out.map((o) => [o.externalId, o.ok, o.state])).toEqual([['MLA1', true, 'OUT']]);
+    expect(sent).toEqual([{ what: 'leave', publicationId: flat, value: expect.anything() }]);
+    expect(await cell()).toMatchObject({ state: 'OUT', reason: 'REEVALUATE' });
+    expect((await cell()).reasonText).toContain('Vuelve a entrar sola');
+    // El canal todavía la muestra adentro, o ya no la invita: sigue afuera, esperando.
+    await db.channelPromotionItem.updateMany({ where: { publicationId: flat }, data: { status: 'active' } });
+    await look(when);
+    expect(await cell()).toMatchObject({ state: 'OUT', reason: 'REEVALUATE' });
+    await db.channelPromotionItem.deleteMany({ where: { publicationId: flat } });
+    await look(when);
+    await generatePlan(db, { accountId, productId, now: when });
+    expect(await cell()).toMatchObject({ state: 'OUT', reason: 'REEVALUATE' });
+    // La vuelve a invitar, pero pidiendo un precio que deja menos que el piso: sigue esperando, con el motivo.
+    await invite(flat, 0, { maxPrice: priceForMargin(eco(0, listOf(0)), 1) });
+    await look(when);
+    expect(await cell()).toMatchObject({ state: 'OUT', reason: 'REEVALUATE' });
+    expect((await cell()).reasonText).toContain('Todavía no vuelve a entrar');
+    // Con un rango donde entra el precio de las reglas, queda por entrar y la corrida la manda sola.
+    await db.channelPromotionItem.updateMany({ where: { publicationId: flat }, data: { maxPrice: priceForMargin(eco(0, listOf(0)), 16) } });
+    await look(when);
+    expect(await cell()).toMatchObject({ state: 'PLANNED', reason: null, appliedAt: null, attempts: 0 });
+    sent.length = 0;
+    const again = await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now: when });
+    expect(again.done.map((d) => [d.externalId, d.ok])).toEqual([['MLA1', true]]);
+    expect(sent).toEqual([{ what: 'join', publicationId: flat, value: priceForMargin(eco(0, listOf(0)), 15) }]);
+  });
+
+  it('un descuento propio que figura prendido pero una campaña que invita lo frena se muestra afuera, y avisa que no hay promoción vigente', async () => {
+    const { generatePlan } = await import('@/lib/promo/plan');
+    const { applyDue } = await import('@/lib/promo/apply');
+    const { loadProductGrid } = await import('@/lib/promo/view');
+    await generatePlan(db, { accountId, productId, now });
+    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    const later = new Date(now.getTime() + 3 * 3_600_000);
+    const base = async () => (await loadProductGrid(db, accountId, productId, later))!;
+    const column = async () => (await base()).columns.find((c) => c.kind === 'OWN_DISCOUNT' && c.cells.some((x) => x.state === 'ON'))!;
+    // El canal muestra el descuento: adentro, como siempre.
+    await db.channelCopy.updateMany({ data: { discount: 10 } });
+    expect((await column()).cells.map((c) => c.label)).toEqual(['Adentro', 'Adentro']);
+    expect((await column()).counts).toMatchObject({ in: 2, out: 0 });
+    // El canal no lo muestra y una campaña que lo frena invita a la de sin cuotas.
+    await db.channelCopy.updateMany({ data: { discount: 0 } });
+    await invite(flat, 0, { name: 'NAVIDAD', pausesOwnDiscount: true, start: day(-1), finish: day(9) });
+    const col = await column();
+    expect(col.cells.map((c) => c.label)).toEqual(['Afuera: lo frena la campaña NAVIDAD', 'Adentro']);
+    expect(col.cells[0].text).toContain('El comprador paga el precio publicado');
+    expect(col.counts).toMatchObject({ in: 1, out: 1 });
+    const options = (await base()).measures.flatMap((m) => m.options);
+    expect(options.find((o) => o.publicationId === flat)!.noOffer).toContain('mientras invita a NAVIDAD');
+    expect(options.find((o) => o.publicationId === twelve)!.noOffer).toContain('paga el precio publicado');
+    // Recién prendido, todavía no se da por frenado: el canal tarda en mostrarlo.
+    expect((await loadProductGrid(db, accountId, productId, now))!.columns.find((c) => c.kind === 'OWN_DISCOUNT' && c.cells.some((x) => x.state === 'ON'))!.cells[0].label).toBe('Adentro');
+    // Con el descuento a la vista, no hay aviso.
+    await db.channelCopy.updateMany({ data: { discount: 10 } });
+    expect((await base()).measures.flatMap((m) => m.options).every((o) => o.noOffer === undefined)).toBe(true);
+  });
+
   it('una relámpago reserva las unidades que pide el canal', async () => {
     const { generatePlan } = await import('@/lib/promo/plan');
     const { applyDue } = await import('@/lib/promo/apply');

@@ -261,6 +261,22 @@ export async function evaluateSlot(db: Db, args: { slot: SlotRow; promo: Product
     const rejected = prev && ((prev.state === 'OUT' && prev.reason === 'REJECTED') || prev.state === 'FAILED');
     if (rejected && !args.reset) continue;
     const d = decideItem({ slot: { kind: slot.kind as SlotKind, group: slot.group, targetMarginPct: Number(slot.targetMarginPct), layer: slot.layer as Layer, strict: slot.strict }, option: o, promo, settings });
+    // Sacada de la campaña para volver a evaluarla: espera a que el canal la invite de nuevo y a que el precio de las
+    // reglas entre en lo que acepta. Ahí queda por entrar, y la manda la corrida. Mientras tanto, sigue afuera.
+    if (prev && prev.state === 'OUT' && prev.reason === 'REEVALUATE') {
+      const again = slot.group ? promo.campaigns.find((c) => c.group === slot.group && c.publicationId === o.publicationId) : undefined;
+      if (!again || again.status !== 'invited') continue;
+      if (d.state !== 'PLANNED') {
+        const waiting = `Sacada para volver a evaluarla. Todavía no vuelve a entrar: ${d.reasonText ?? 'el precio de las reglas no entra en lo que acepta la campaña.'}`;
+        if (prev.reasonText !== waiting) await db.promotionSlotItem.update({ where: { id: prev.id }, data: { reasonText: waiting } });
+        continue;
+      }
+      await db.promotionSlotItem.update({
+        where: { id: prev.id },
+        data: { state: 'PLANNED', capped: d.capped, reason: null, reasonText: d.reasonText, price: d.price, discountPct: d.discountPct, marginPct: d.marginPct, ref: d.ref, stock: d.stock, confirmNeeded: Boolean(d.big) && !(prev.confirmedPrice != null && d.price !== null && d.price >= Number(prev.confirmedPrice)), repriceTo: null, appliedAt: null, endedAt: null, attempts: 0, lastError: null, nextTryAt: null, inviteMinPrice: again.minPrice, inviteMaxPrice: again.maxPrice },
+      });
+      continue;
+    }
     // Un descuento propio que ya está prendido se vuelve a mirar con el precio, el costo y los parámetros de ahora.
     // Si quedó bajo el piso o pasando el tope, entra de nuevo con lo que dan las reglas; si las reglas ya no lo
     // llevan, queda marcado para sacarlo del canal en la próxima corrida.

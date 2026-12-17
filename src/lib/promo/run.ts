@@ -153,6 +153,22 @@ export async function promotionsPass(db: Db, args: { budgetMs: number; trigger?:
           const promo = await loadProductPromo(db, a.accountId, r.productId);
           if (promo) await evaluateProduct(db, { promo, settings, now }).catch((e) => console.error('Promociones: no se pudo mirar una reserva.', e instanceof Error ? e.message : e));
         }
+        // Las sacadas para volver a evaluar: con las invitaciones recién leídas, vuelven a entrar si el canal las invita y
+        // el precio de las reglas entra. Lo que quede por entrar lo manda la vuelta siguiente.
+        const waiting = await db.promotionSlotItem.findMany({
+          where: { state: 'OUT', reason: 'REEVALUATE', slot: { accountId: a.accountId, cancelled: false, finish: { gt: now } } },
+          distinct: ['slotId'],
+          select: { slot: { select: { productId: true } } },
+          take: 500,
+        });
+        for (const productId of new Set(waiting.map((w) => w.slot.productId))) {
+          if (left() <= 0) break;
+          const promo = await loadProductPromo(db, a.accountId, productId);
+          if (!promo) continue;
+          await evaluateProduct(db, { promo, settings, now }).catch((e) => console.error('Promociones: no se pudo volver a evaluar una sacada.', e instanceof Error ? e.message : e));
+          const back = await db.promotionSlotItem.count({ where: { state: 'PLANNED', appliedAt: null, slot: { productId, kind: 'CAMPAIGN', cancelled: false, finish: { gt: now } } } });
+          if (back > 0 && !settings.paused) more = true;
+        }
         // 4. Medir las que cumplieron su plazo.
         if (left() > 0) {
           const m = await measureDue(db, { accountId: a.accountId, budgetMs: left(), now });

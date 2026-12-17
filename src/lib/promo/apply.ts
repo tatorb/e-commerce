@@ -483,12 +483,18 @@ export async function applyDue(
  * las saca de ahí; si estaban por entrar, no entran. Quedan como sacadas a
  * mano y el almanaque no las vuelve a meter.
  */
-export async function takeOut(db: Db, args: { accountId: string; itemIds: string[]; why?: string | null; userId: string | null; now?: Date }): Promise<AppliedAction[]> {
+export async function takeOut(db: Db, args: { accountId: string; itemIds: string[]; why?: string | null; userId: string | null; now?: Date; reevaluate?: boolean }): Promise<AppliedAction[]> {
   const now = args.now ?? new Date();
   const items = await loadItems(db, { accountId: args.accountId, itemIds: args.itemIds });
   const out: AppliedAction[] = [];
-  const text = args.why?.trim() ? `Sacada a mano: ${args.why.trim().slice(0, 200)}` : 'Sacada a mano.';
+  const why = args.why?.trim().slice(0, 200);
+  // reevaluate: no queda como decisión de una persona. Vuelve a entrar sola cuando el canal la invita y el precio de las reglas entra.
+  const text = args.reevaluate ? `Sacada para volver a evaluarla${why ? `: ${why}` : ''}. Vuelve a entrar sola cuando el canal la invite y el precio de las reglas entre en lo que acepta.` : why ? `Sacada a mano: ${why}` : 'Sacada a mano.';
   for (const item of items) {
+    if (args.reevaluate && (item.slot.group === null || item.slot.kind !== 'CAMPAIGN' || item.slot.source === 'MANUAL')) {
+      out.push({ ...actionOf(item, 'OFF', now), ok: false, message: item.slot.source === 'MANUAL' ? 'Es de una franja puesta a mano: ahí decide la persona. Para que vuelva, volver_a_decidir.' : 'Sacar y volver a evaluar es para las campañas del canal.', state: item.state as ItemState });
+      continue;
+    }
     const act = actionOf(item, 'OFF', now);
     const inChannel = item.state === 'ON' || item.state === 'SCHEDULED';
     const error = inChannel ? await send(db, act, item, { accountId: args.accountId, userId: args.userId, now }) : null;
@@ -497,7 +503,7 @@ export async function takeOut(db: Db, args: { accountId: string; itemIds: string
       out.push({ ...act, ok: false, message: error, state: item.state as ItemState });
       continue;
     }
-    await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: 'OUT', reason: 'MANUAL', reasonText: text, endedAt: inChannel ? now : null, nextTryAt: null } });
+    await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: 'OUT', reason: args.reevaluate ? 'REEVALUATE' : 'MANUAL', reasonText: text, endedAt: inChannel ? now : null, nextTryAt: null, repriceTo: null } });
     await log(db, { accountId: args.accountId, publicationId: item.publicationId, slotItemId: item.id, kind: 'OFF', text: `${inChannel ? 'Se sacó' : 'No va a entrar'}: ${act.name}. ${text}`, auto: false, userId: args.userId });
     out.push({ ...act, ok: true, message: null, state: 'OUT' });
   }
@@ -524,7 +530,7 @@ export async function failedDiscountSwaps(db: Db, args: { accountId: string; now
 export async function putBack(db: Db, args: { accountId: string; itemIds: string[]; now?: Date }): Promise<number> {
   const now = args.now ?? new Date();
   const items = await loadItems(db, { accountId: args.accountId, itemIds: args.itemIds });
-  const back = items.filter((i) => i.state === 'FAILED' || (i.state === 'OUT' && (i.reason === 'MANUAL' || i.reason === 'REJECTED')));
+  const back = items.filter((i) => i.state === 'FAILED' || (i.state === 'OUT' && (i.reason === 'MANUAL' || i.reason === 'REJECTED' || i.reason === 'REEVALUATE')));
   if (back.length === 0) return 0;
   // En una franja armada a mano no deciden las reglas: vuelve a quedar por entrar con el precio que cargó la persona.
   const byHand = (i: ItemRow) => i.slot.source === 'MANUAL' && !i.slot.cancelled && i.slot.finish > now && (i.price !== null || i.slot.group === null);

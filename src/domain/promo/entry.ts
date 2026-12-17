@@ -20,7 +20,7 @@ export type OptionEconomics = {
   listPrice: number | null;
 };
 
-export const OUT_REASONS = ['NOT_INVITED', 'BELOW_FLOOR', 'FORBIDDEN', 'UNDER_REVIEW', 'LOW_STOCK', 'NO_COST', 'CHANNEL_ONLY', 'REJECTED', 'MANUAL', 'NOT_PUBLISHED', 'TOO_SMALL', 'OVER_CAP', 'FULL_PRICE', 'BELOW_BASE'] as const;
+export const OUT_REASONS = ['NOT_INVITED', 'BELOW_FLOOR', 'FORBIDDEN', 'UNDER_REVIEW', 'LOW_STOCK', 'NO_COST', 'CHANNEL_ONLY', 'REJECTED', 'MANUAL', 'NOT_PUBLISHED', 'TOO_SMALL', 'OVER_CAP', 'FULL_PRICE', 'BELOW_BASE', 'REEVALUATE'] as const;
 export type OutReason = (typeof OUT_REASONS)[number];
 export const OUT_REASON_LABEL: Record<OutReason, string> = {
   NOT_INVITED: 'No invitada',
@@ -37,6 +37,8 @@ export const OUT_REASON_LABEL: Record<OutReason, string> = {
   OVER_CAP: 'Supera el tope de descuento',
   FULL_PRICE: 'Precio lleno',
   BELOW_BASE: 'Deja menos que la base',
+  // Sacada de la campaña sin que quede como decisión de una persona: vuelve a entrar sola cuando el canal la invita y el precio de las reglas entra.
+  REEVALUATE: 'Sacada, se vuelve a evaluar',
 };
 
 export type Decision =

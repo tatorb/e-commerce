@@ -6,7 +6,7 @@ import { objectiveOf, type Mode, type Objective, type PromoTags, type TagGroup }
 import type { Calc } from '@/domain/promo/quote';
 import { calcOf } from './enroll';
 import { decideItem, ITEM_STATE_LABEL, type ItemState } from './plan';
-import { loadProductPromo, type ProductPromo } from './product';
+import { loadProductPromo, type ProductPromo, type PromoOption } from './product';
 import { settingsFor } from './params';
 import { loadPromoSettings, type PromoSettings } from './settings';
 
@@ -17,6 +17,9 @@ import { loadPromoSettings, type PromoSettings } from './settings';
 // en el momento con la rentabilidad saludable. Solo lee.
 
 type Db = PrismaClient;
+
+// Recién prendido, el canal puede tardar en mostrarlo: en ese rato no se da por frenado.
+const SETTLE_MS = 90 * 60_000;
 
 export type GridCell = {
   publicationId: string;
@@ -33,6 +36,8 @@ export type GridCell = {
   itemId: string | null;
   // Un descuento grande que espera la confirmación de una persona.
   confirm?: boolean;
+  // Un descuento propio que figura prendido pero el canal no lo aplica: lo frena esa campaña mientras invita.
+  blockedBy?: string;
 };
 
 export type GridColumn = {
@@ -70,6 +75,8 @@ export type GridOption = {
   cost: number | null;
   excluded: boolean;
   excludedWhy: string | null;
+  // Hoy no tiene ninguna promoción vigente en el canal: el comprador paga el precio de lista. Por qué, si se sabe.
+  noOffer?: string;
 };
 
 // title: el título de su publicación principal, para distinguir dos publicaciones distintas de la misma medida.
@@ -128,8 +135,8 @@ function listMargin(o: { eco: OptionEconomics }): number | null {
 }
 
 function counts(cells: GridCell[]): GridColumn['counts'] {
-  const live = (c: GridCell) => c.state === 'PLANNED' || c.state === 'SCHEDULED' || c.state === 'ON';
-  return { in: cells.filter(live).length, capped: cells.filter((c) => live(c) && c.capped).length, out: cells.filter((c) => c.state === 'OUT').length, failed: cells.filter((c) => c.state === 'FAILED').length };
+  const live = (c: GridCell) => !c.blockedBy && (c.state === 'PLANNED' || c.state === 'SCHEDULED' || c.state === 'ON');
+  return { in: cells.filter(live).length, capped: cells.filter((c) => live(c) && c.capped).length, out: cells.filter((c) => c.state === 'OUT' || c.blockedBy).length, failed: cells.filter((c) => c.state === 'FAILED').length };
 }
 
 /** La grilla de un producto. Null si no es de la cuenta. */
@@ -158,6 +165,23 @@ export async function loadProductGrid(db: Db, accountId: string, productId: stri
     });
   }
   const slots = await db.promotionSlot.findMany({ where: { productId, finish: { gt: now } }, orderBy: [{ start: 'asc' }, { createdAt: 'asc' }], include: { items: true } });
+  // El canal no muestra descuento propio en esa forma de cobro y una campaña que lo frena la está invitando: aunque la
+  // app lo haya prendido, el comprador paga el precio publicado.
+  const pausedBy = (o: PromoOption): string | null => {
+    if (o.discountNow !== null && o.discountNow > 0) return null;
+    const names = [...new Set(promo.campaigns.filter((c) => c.publicationId === o.publicationId && c.pausesOwnDiscount && c.status === 'invited' && (c.finish === null || c.finish > now)).map((c) => c.name))];
+    return names.length > 0 ? names.join(' y ') : null;
+  };
+  // Las que hoy no tienen ninguna promoción vigente en el canal.
+  for (const m of measures) {
+    for (const g of m.options) {
+      const o = live.find((x) => x.publicationId === g.publicationId)!;
+      const inCampaign = promo.campaigns.some((c) => c.publicationId === o.publicationId && c.status === 'active');
+      if ((o.discountNow !== null && o.discountNow > 0) || inCampaign || !o.externalId) continue;
+      const by = pausedBy(o);
+      g.noOffer = by ? `No tiene descuento propio en ${promo.channelName} y no está adentro de ninguna campaña: mientras invita a ${by}, ${promo.channelName} frena el descuento propio. El comprador paga el precio publicado.` : `No tiene descuento propio en ${promo.channelName} y no está adentro de ninguna campaña. El comprador paga el precio publicado.`;
+    }
+  }
   const kindOf = new Map(promo.campaigns.map((c) => [c.group, c.kind]));
   const columns: GridColumn[] = slots.map((s) => {
     const cells = live.flatMap((o): GridCell[] => {
@@ -165,6 +189,8 @@ export async function loadProductGrid(db: Db, accountId: string, productId: stri
       if (!i) return [];
       const state = i.state as ItemState;
       const reason = i.reason as OutReason | null;
+      const blockedBy = s.kind === 'OWN_DISCOUNT' && state === 'ON' && !(i.appliedAt && now.getTime() - i.appliedAt.getTime() < SETTLE_MS) ? pausedBy(o) : null;
+      if (blockedBy) return [{ publicationId: o.publicationId, state, label: `Afuera: lo frena la campaña ${blockedBy}`, blockedBy, capped: i.capped, reason, text: `Figura prendido, pero ${promo.channelName} no lo aplica: mientras invita a ${blockedBy}, frena el descuento propio. El comprador paga el precio publicado.`, price: num(i.price), discountPct: num(i.discountPct), marginPct: num(i.marginPct), lastError: i.lastError, itemId: i.id }];
       return [{ publicationId: o.publicationId, state, label: cellLabel(state, i.capped, reason), capped: i.capped, reason, text: i.reasonText, price: num(i.price), discountPct: num(i.discountPct), marginPct: num(i.marginPct), lastError: i.lastError, itemId: i.id, confirm: i.confirmNeeded && state === 'PLANNED' }];
     });
     return {

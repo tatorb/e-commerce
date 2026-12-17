@@ -41,7 +41,8 @@ const STATUS: Record<PillStatus, { label: string; dot: string }> = {
 };
 const STATUS_ORDER: PillStatus[] = ['in', 'soon', 'failed', 'out'];
 
-export function pillStatus(cell: Pick<GridCell, 'state'>): PillStatus {
+export function pillStatus(cell: Pick<GridCell, 'state' | 'blockedBy'>): PillStatus {
+  if (cell.blockedBy) return 'out';
   if (cell.state === 'ON' || cell.state === 'SCHEDULED') return 'in';
   if (cell.state === 'PLANNED') return 'soon';
   if (cell.state === 'FAILED') return 'failed';
