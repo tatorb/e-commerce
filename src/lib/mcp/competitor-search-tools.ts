@@ -54,6 +54,7 @@ const searchInput = z.object({
   marca: z.string().max(100).optional().describe('Solo resultados de esa marca, por ejemplo "Sabó". Se compara con la marca que dice la publicación del competidor.'),
   numero_de_pieza: z.string().max(100).optional().describe('Solo resultados con ese número de pieza.'),
   categoria: z.string().max(40).optional().describe('El código de una categoría del canal, por ejemplo MLA47093.'),
+  publicaciones_del_canal: z.preprocess(asList, z.array(z.string().min(1)).max(20).optional()).describe('En vez de buscar: los códigos o los links de publicaciones de la competencia que ya se conocen (MLA123456789). No lee la página de resultados: trae el detalle y las preguntas de esas.'),
 });
 
 const tool = defineTool({
@@ -61,7 +62,7 @@ const tool = defineTool({
   section: ['pipeline', 'productos'],
   title: 'Buscar la competencia de varios productos en el canal',
   description:
-    'Busca la competencia de hasta 25 productos en Mercado Libre desde el servidor de la app, sin navegar con un navegador. Los resultados salen de la página pública de resultados, salteando las publicidades que esa página marca (la búsqueda de la API ya no se puede usar con la llave de una cuenta). El detalle de cada resultado se lee por la API de publicaciones, de a 20, y si no deja, de la página pública de la publicación; las preguntas, por la API y si no deja, de la página pública de preguntas. de_donde dice cómo se leyó cada resultado: api o pagina. Cada búsqueda lleva una publicación del producto y, si se quiere, texto, marca y numero_de_pieza. Sin texto se arma con el tipo, la marca y el número de pieza de la ficha; con numero_de_pieza, se suma al texto. marca y numero_de_pieza dejan solo los resultados que coinciden con lo que dice la publicación del competidor; los que no lo dicen quedan afuera y se cuentan en descartados. categoria no se puede aplicar en la página pública. De cada resultado, en corto: titulo, link, de_donde, vendedor, precio, precio_antes_del_descuento, cuotas_sin_interes, envio_gratis, vendidos, marca, numero_de_pieza, codigo_oem, origen y tornillos_de_tapa_incluidos; detalle_no_leido si solo se tiene lo de la página de resultados. coincide_marca y coincide_numero_de_pieza dicen si son los de la ficha (null si el competidor no lo dice). Nunca trae las publicaciones de la tienda propia. con_preguntas suma las últimas 10 preguntas de cada resultado. Entre dos páginas públicas espera de 2 a 3 segundos, así que leyendo por páginas entran pocas búsquedas por vuelta: lo que no entra vuelve en quedan. Si Mercado Libre muestra su página anti robots, es el error de esa búsqueda, no «sin resultados», y las que faltan vuelven en quedan sin pedirle más. No guarda nada: lo que se elige se carga con save_competitors o save_information_batch. La respuesta no pasa de unos 30.000 caracteres: si se pasa, corta las preguntas y lo avisa.',
+    'Busca la competencia de hasta 25 productos en Mercado Libre desde el servidor de la app, sin navegar con un navegador. Los resultados salen de la página pública de resultados, salteando las publicidades que esa página marca (la búsqueda de la API ya no se puede usar con la llave de una cuenta). El detalle de cada resultado se lee por la API de publicaciones, de a 20, y si no deja, de la página pública de la publicación; las preguntas, por la API y si no deja, de la página pública de preguntas. de_donde dice cómo se leyó cada resultado: api o pagina. Cada búsqueda lleva una publicación del producto y, si se quiere, texto, marca y numero_de_pieza. Con publicaciones_del_canal (códigos o links de publicaciones de la competencia que ya se conocen) no lee la página de resultados: trae el detalle y las preguntas de esas, que es lo que sirve cuando Mercado Libre le muestra la página anti robots al servidor. Sin texto se arma con el tipo, la marca y el número de pieza de la ficha; con numero_de_pieza, se suma al texto. marca y numero_de_pieza dejan solo los resultados que coinciden con lo que dice la publicación del competidor; los que no lo dicen quedan afuera y se cuentan en descartados. categoria no se puede aplicar en la página pública. De cada resultado, en corto: titulo, link, de_donde, vendedor, precio, precio_antes_del_descuento, cuotas_sin_interes, envio_gratis, vendidos, marca, numero_de_pieza, codigo_oem, origen y tornillos_de_tapa_incluidos; detalle_no_leido si solo se tiene lo de la página de resultados. coincide_marca y coincide_numero_de_pieza dicen si son los de la ficha (null si el competidor no lo dice). Nunca trae las publicaciones de la tienda propia. con_preguntas suma las últimas 10 preguntas de cada resultado. Entre dos páginas públicas espera de 2 a 3 segundos, así que leyendo por páginas entran pocas búsquedas por vuelta: lo que no entra vuelve en quedan. Si Mercado Libre muestra su página anti robots, es el error de esa búsqueda, no «sin resultados», y las que faltan vuelven en quedan sin pedirle más. No guarda nada: lo que se elige se carga con save_competitors o save_information_batch. La respuesta no pasa de unos 30.000 caracteres: si se pasa, corta las preguntas y lo avisa.',
   input: z.object({
     cuenta: accountArg,
     busquedas: z.preprocess(asList, z.array(searchInput).min(1).max(MAX_SEARCHES)),
@@ -116,7 +117,12 @@ const tool = defineTool({
       const brand = b.marca?.trim() || null;
       const typed = b.texto?.trim();
       const text = [typed || [pub.product.productType, brand ?? pub.product.brand, part ? null : pub.product.partNumber].filter(Boolean).join(' '), part && !plain(typed).includes(plain(part)) ? part : null].filter(Boolean).join(' ').trim();
-      if (!text) {
+      const given = [...new Set((b.publicaciones_del_canal ?? []).flatMap((x) => { const m = /MLA-?(\d{6,})/i.exec(x); return m ? [`MLA${m[1]}`] : []; }))];
+      if (b.publicaciones_del_canal && given.length === 0) {
+        rows.push({ ...base, error: 'En publicaciones_del_canal no hay ningún código de publicación (MLA y sus números).' });
+        continue;
+      }
+      if (!text && given.length === 0) {
         rows.push({ ...base, error: 'No hay qué buscar: la ficha no tiene tipo, marca ni número de pieza. Mandá texto.' });
         continue;
       }
@@ -124,7 +130,7 @@ const tool = defineTool({
       const own = new Set([pub.store.externalSellerId, pub.store.connection?.externalUserId, pub.store.name].filter((x): x is string => Boolean(x)).map((x) => x.toUpperCase()));
       const mine = (l: FoundListing) => (l.sellerId !== null && own.has(l.sellerId)) || (l.seller !== null && own.has(l.seller.toUpperCase()));
       try {
-        const listed = await pacedPage(() => searchPublicListing(text));
+        const listed = given.length > 0 ? { ads: 0, results: given.map((code) => ({ code, title: null, link: `https://articulo.mercadolibre.com.ar/MLA-${code.slice(3)}`, price: null, sponsored: false })) } : await pacedPage(() => searchPublicListing(text));
         const run = async (token: string | null) => {
           // El detalle por la API, de a 20: de todos los que pueden hacer falta.
           const head = listed.results.slice(0, Math.max(args.por_busqueda * 2, 20));
@@ -211,10 +217,10 @@ const tool = defineTool({
         const out = connected ? await withAccessToken(ctx.db, pub.storeId, (token) => run(token)) : await run(null);
         rows.push({
           ...base,
-          se_busco: text,
+          ...(given.length > 0 ? { publicaciones_pedidas: given.length } : { se_busco: text }),
           ...(b.categoria ? { aviso_de_categoria: 'La categoría no se puede aplicar leyendo la página pública de resultados: se buscó por el texto.' } : {}),
           ...(brand || part ? { filtros: { ...(brand ? { marca: brand } : {}), ...(part ? { numero_de_pieza: part } : {}) }, descartados_por_no_coincidir: out.dropped } : {}),
-          encontrados_en_la_pagina: listed.results.length,
+          ...(given.length > 0 ? {} : { encontrados_en_la_pagina: listed.results.length }),
           ...(listed.ads > 0 ? { publicidades_que_se_saltearon: listed.ads } : {}),
           ...(out.ownFound > 0 ? { de_la_tienda_propia_que_se_sacaron: out.ownFound } : {}),
           ...(out.unread > 0 ? { sin_detalle: out.unread, aviso: `De ${out.unread} ${out.unread === 1 ? 'publicación' : 'publicaciones'} no se pudo leer el detalle${out.detailProblem ? `: ${out.detailProblem}` : blocked ? `: ${blocked}` : late() ? ': no entraron en el tiempo de esta vuelta.' : '.'} Van con lo que muestra la página de resultados.` } : {}),

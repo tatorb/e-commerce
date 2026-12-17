@@ -245,6 +245,18 @@ describe.skipIf(!url)('search_channel_competitors', () => {
     expect(seen.filter((s) => s.includes('_NoIndex_True'))).toHaveLength(1);
   });
 
+  it('con publicaciones del canal ya conocidas no lee la página de resultados: trae su detalle y sus preguntas', async () => {
+    robots = true;
+    const r = await call({ busquedas: [{ publicacion: 'MLA1', publicaciones_del_canal: ['https://articulo.mercadolibre.com.ar/MLA-10000011-junta', 'MLA10000012'] }], con_preguntas: true });
+    const [only] = r.data.busquedas;
+    expect(only.publicaciones_pedidas).toBe(2);
+    expect(only).not.toHaveProperty('error');
+    expect(seen.some((s) => s.includes('_NoIndex_True'))).toBe(false);
+    expect(only.resultados.map((x: { marca: string; de_donde: string }) => [x.marca, x.de_donde])).toEqual([['Sabo', 'api'], ['Ciccarelli', 'api']]);
+    expect(only.resultados[0].preguntas_de_donde).toBe('api');
+    expect((await call({ busquedas: [{ publicacion: 'MLA1', publicaciones_del_canal: ['nada'] }] })).data.busquedas[0].error).toContain('ningún código');
+  });
+
   it('si la respuesta se pasa del largo, corta las preguntas y lo avisa', async () => {
     longQuestions = true;
     const long = await call({ busquedas: [{ publicacion: 'MLA1' }], con_preguntas: true });
