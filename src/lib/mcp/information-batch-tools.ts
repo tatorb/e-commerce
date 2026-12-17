@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { logActivity } from '@/lib/activity';
 import { listScoredPublications } from '@/lib/queries/scoring';
+import { appErrorMessage } from './known-errors';
 import { NOTE_TOOLS } from './note-tools';
 import { McpToolError, accountArg, defineTool, findPublications, resolveAccount, type McpContext, type McpTool } from './tool';
 import { WARRANTY_TOOLS } from './warranty-tools';
@@ -127,9 +128,9 @@ function sections(p: ProductInput, validating: boolean): { section: string; tool
 
 /** El mensaje de un error para mostrar: los de la app tal cual; uno inesperado, sin detalles internos. */
 function messageOf(e: unknown): string {
-  if (e instanceof McpToolError) return e.message;
+  const known = appErrorMessage(e);
+  if (known !== null) return known;
   if (e instanceof z.ZodError) return e.issues.map((i) => (i.path.length > 0 ? `${i.path.join('.')}: ${i.message}` : i.message)).join('; ');
-  if (e instanceof Error && /Error$/.test(e.constructor.name) && !/^(Prisma|Type|Reference|Range|Syntax)/.test(e.constructor.name) && e.constructor !== Error) return e.message;
   console.error('[mcp] save_information_batch', e);
   return 'Falló por un error de la app. Probá de nuevo; si sigue, avisá.';
 }

@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PrismaClient } from '@/generated/prisma/client';
-import { parseListing, parseListingQuestions } from '@/channels/mercadolibre/competitors';
+import { parseItemPage, parseListing, parseListingQuestions, parseQuestionsPage } from '@/channels/mercadolibre/competitors';
 import { encrypt } from '@/lib/crypto';
 
 // Buscar la competencia por la API, con Mercado Libre simulado. Datos inventados.
@@ -38,87 +38,111 @@ describe('lo que se lee de una publicación del canal', () => {
       { text: '¿Stock?', askedAt: null, answer: null, answeredAt: null },
     ]);
   });
+
+  it('de la página pública de una publicación: los datos estructurados, las características, el vendedor y lo vendido', () => {
+    const html = `<html><head><script type="application/ld+json">{"@type":"Product","name":"Junta Sab\u00f3","brand":{"name":"Sab\u00f3"},"mpn":"74040","offers":{"price":900}}</script></head>
+      <body><span>Nuevo | +100 vendidos</span><p>6 cuotas de $ 150 sin interés</p><p>Envío gratis</p>
+      <table><tr><th>Origen</th><td><span>Argentina</span></td></tr><tr><th>Código OEM</th><td>OEM-9</td></tr><tr><th>Tornillos de tapa incluidos</th><td>No</td></tr></table>
+      <script>{"seller_name":"OTRO","seller_id":"20","original_price":1200}</script></body></html>`;
+    const { listing, found } = parseItemPage(html, 'MLA10000011');
+    expect(found).toEqual(['datos estructurados', 'características', 'vendedor', 'vendidos', 'precio']);
+    expect(listing).toMatchObject({ title: 'Junta Sabó', seller: 'OTRO', sellerId: '20', price: 900, priceBefore: 1200, installments: 6, freeShipping: true, sold: 100, link: expect.stringContaining('/MLA-10000011') });
+    expect(Object.fromEntries(listing.attributes.map((a) => [a.id, a.value]))).toEqual({ BRAND: 'Sabó', PART_NUMBER: '74040', OEM: 'OEM-9', ORIGIN: 'Argentina', HEAD_BOLTS_INCLUDED: 'No' });
+    // Una página sin nada reconocible no inventa datos.
+    expect(parseItemPage('<html><body>captcha</body></html>', 'MLA1').found).toEqual([]);
+    expect(parseQuestionsPage('{"question":{"id":1,"text":"\u00bfSirve?"},"x":1,"answer":{"text":"S\u00ed."}} {"question":{"text":"\u00bfStock?"},"answer":null}')).toEqual([
+      { text: '¿Sirve?', askedAt: null, answer: 'Sí.', answeredAt: null },
+      { text: '¿Stock?', askedAt: null, answer: null, answeredAt: null },
+    ]);
+  });
 });
 
 describe.skipIf(!url)('search_channel_competitors', () => {
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: url! }) });
   let server: http.Server;
   const seen: string[] = [];
-  let busy = 0;
-  let blockSearch = false;
+  // Qué deja leer la API con la llave: el detalle y las preguntas de publicaciones de otros.
+  let apiItems = true;
+  let apiQuestions = true;
+  let robots = false;
   let longQuestions = false;
   let userId = '';
+  const waits: number[] = [];
 
-  const item = (id: string, seller: number, brand: string | null, part: string | null, extra: Record<string, unknown> = {}) => ({
-    id,
-    title: `Juego de juntas ${id}`,
-    permalink: `https://articulo.mercadolibre.com.ar/${id}`,
-    price: 1000,
-    original_price: null,
-    seller: { id: seller, nickname: `VENDEDOR_${seller}` },
-    installments: { quantity: 3, rate: 0 },
-    shipping: { free_shipping: false },
-    // En la búsqueda viene solo la marca; el resto, en el detalle.
-    attributes: brand ? [{ id: 'BRAND', name: 'Marca', value_name: brand }] : [],
-    _detail: [
-      ...(brand ? [{ id: 'BRAND', name: 'Marca', value_name: brand }] : []),
-      ...(part ? [{ id: 'PART_NUMBER', name: 'Número de pieza', value_name: part }] : []),
-      { id: 'OEM', name: 'Código OEM', value_name: 'OEM-9' },
-      { id: 'ORIGIN', name: 'Origen', value_name: 'Argentina' },
-      { id: 'INCLUDES_BOLTS', name: 'Tornillos de tapa incluidos', value_name: 'No' },
-    ],
-    ...extra,
-  });
-  const listings = [
-    item('MLA10', 7, 'Sabó', '74040', {}),
-    item('MLA11', 20, 'Sabo', '74.040', { price: 900, original_price: 1200 }),
-    item('MLA12', 21, 'Ciccarelli', 'C-55'),
-    item('MLA13', 22, null, null),
-    item('MLA14', 23, 'Sabó', '99999'),
+  type Item = { id: string; seller: number; brand: string | null; part: string | null; price: number; before: number | null; ad?: boolean };
+  const listings: Item[] = [
+    { id: 'MLA10000090', seller: 30, brand: 'Sabó', part: '74040', price: 500, before: null, ad: true },
+    { id: 'MLA10000010', seller: 7, brand: 'Sabó', part: '74040', price: 1000, before: null },
+    { id: 'MLA10000011', seller: 20, brand: 'Sabo', part: '74.040', price: 900, before: 1200 },
+    { id: 'MLA10000012', seller: 21, brand: 'Ciccarelli', part: 'C-55', price: 1000, before: null },
+    { id: 'MLA10000013', seller: 22, brand: null, part: null, price: 1000, before: null },
+    { id: 'MLA10000014', seller: 23, brand: 'Sabó', part: '99999', price: 1000, before: null },
   ];
+  const attributes = (l: Item) => [
+    ...(l.brand ? [{ id: 'BRAND', name: 'Marca', value_name: l.brand }] : []),
+    ...(l.part ? [{ id: 'PART_NUMBER', name: 'Número de pieza', value_name: l.part }] : []),
+    { id: 'OEM', name: 'Código OEM', value_name: 'OEM-9' },
+    { id: 'ORIGIN', name: 'Origen', value_name: 'Argentina' },
+    { id: 'HEAD_BOLTS_INCLUDED', name: 'Tornillos de tapa incluidos', value_name: 'No' },
+  ];
+  const listingPage = () =>
+    `<html><script>${listings.map((l) => `{"metadata":{"id":"${l.id}","is_pad":"${l.ad ? 'true' : 'false'}"},"title":{"text":"Juego de juntas ${l.id}"},"price":{"current_price":{"value":${l.price}}}}`).join(',')}</script></html>`;
+  const itemPage = (l: Item) =>
+    `<html><head><script type="application/ld+json">${JSON.stringify({ '@type': 'Product', name: `Juego de juntas ${l.id}`, ...(l.brand ? { brand: { name: l.brand } } : {}), ...(l.part ? { mpn: l.part } : {}), offers: { price: l.price } })}</script></head>
+     <body><span>+25 vendidos</span><table><tr><th>Código OEM</th><td>OEM-9</td></tr><tr><th>Origen</th><td>Argentina</td></tr><tr><th>Tornillos de tapa incluidos</th><td>No</td></tr></table>
+     <script>{"seller_name":"VENDEDOR_${l.seller}","seller_id":"${l.seller}"${l.before ? `,"original_price":${l.before}` : ''}}</script></body></html>`;
 
   beforeAll(async () => {
     process.env.CHANNEL_TOKEN_KEY = 'clave-de-prueba-para-cifrar';
     server = http.createServer((req, res) => {
       const u = new URL(req.url ?? '/', 'http://x');
-      const json = (status: number, body: unknown, headers: Record<string, string> = {}) => res.writeHead(status, { 'Content-Type': 'application/json', ...headers }).end(JSON.stringify(body));
-      if (req.headers.authorization !== 'Bearer llave') return json(401, {});
+      const json = (status: number, body: unknown) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+      const page = (body: string) => res.writeHead(200, { 'Content-Type': 'text/html' }).end(body);
       seen.push(`${u.pathname}${u.search}`);
-      if (u.pathname === '/sites/MLA/search') {
-        if (blockSearch) return json(403, { message: 'forbidden' });
-        // Pide esperar una vez: se reintenta.
-        if (busy-- > 0) return json(429, {}, { 'retry-after': '0' });
-        return json(200, { results: listings.map(({ _detail, ...l }) => l) });
-      }
-      if (u.pathname === '/items/bulk') {
+      // La búsqueda de la API ya no se puede usar: si alguien la llama, falla la prueba.
+      if (u.pathname === '/sites/MLA/search') return json(403, { message: 'forbidden' });
+      if (u.pathname === '/items/bulk' || u.pathname === '/items') {
+        if (!apiItems) return json(403, { message: 'forbidden' });
         const ids = (u.searchParams.get('ids') ?? '').split(',');
-        return json(200, listings.filter((l) => ids.includes(l.id)).map((l) => ({ code: 200, body: { id: l.id, sold_quantity: 40, attributes: l._detail } })));
+        return json(200, listings.filter((l) => ids.includes(l.id)).map((l) => ({ code: 200, body: { id: l.id, title: `Juego de juntas ${l.id}`, permalink: `https://articulo.mercadolibre.com.ar/${l.id}`, seller_id: l.seller, price: l.price, original_price: l.before, sold_quantity: 40, shipping: { free_shipping: false }, attributes: attributes(l) } })));
       }
       if (u.pathname === '/questions/search') {
+        if (!apiQuestions) return json(403, { message: 'forbidden' });
         const text = longQuestions ? 'x'.repeat(2500) : '¿Sirve para el Endura?';
         return json(200, { questions: Array.from({ length: longQuestions ? 10 : 1 }, () => ({ text, date_created: '2026-12-10T12:00:00Z', answer: { text: 'Sí, le sirve.', date_created: '2026-12-10T13:00:00Z' } })) });
       }
-      return json(404, {});
+      if (robots) return page('<html><body><div class="g-recaptcha"></div>No sos un robot</body></html>');
+      if (u.pathname.includes('_NoIndex_True')) return page(listingPage());
+      const q = u.pathname.match(/^\/noindex\/questions\/(MLA\d+)$/);
+      if (q) return page('{"question":{"text":"¿Viene completo?"},"answer":{"text":"Sí, completo."}}');
+      const one = u.pathname.match(/^\/MLA-(\d+)$/);
+      const found = one ? listings.find((l) => l.id === `MLA${one[1]}`) : undefined;
+      return found ? page(itemPage(found)) : json(404, {});
     });
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-    process.env.MERCADOLIBRE_API_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    process.env.MERCADOLIBRE_API_URL = base;
+    process.env.MERCADOLIBRE_LISTING_URL = base;
+    process.env.MERCADOLIBRE_ITEM_URL = base;
   });
 
   afterAll(async () => {
     server.close();
-    delete process.env.MERCADOLIBRE_API_URL;
+    for (const k of ['MERCADOLIBRE_API_URL', 'MERCADOLIBRE_LISTING_URL', 'MERCADOLIBRE_ITEM_URL']) delete process.env[k];
     await db.$disconnect();
   });
 
   beforeEach(async () => {
     await db.$executeRawUnsafe('TRUNCATE competitor_listings, channel_connections, publications, products, stores, channels, accounts, users CASCADE');
     seen.length = 0;
-    busy = 0;
-    blockSearch = false;
+    waits.length = 0;
+    apiItems = true;
+    apiQuestions = true;
+    robots = false;
     longQuestions = false;
     const channel = await db.channel.create({ data: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
     const account = await db.account.create({ data: { slug: 'prueba', name: 'Cuenta de prueba' } });
-    const store = await db.store.create({ data: { accountId: account.id, channelId: channel.id, name: 'TIENDA', externalSellerId: '7' } });
+    const store = await db.store.create({ data: { accountId: account.id, channelId: channel.id, name: 'VENDEDOR_7', externalSellerId: '7' } });
     await db.channelConnection.create({
       data: { storeId: store.id, appId: '1', appSecret: encrypt('secreto'), appSecretHint: 'reto', status: 'ACTIVE', externalUserId: '7', accessToken: encrypt('llave'), refreshToken: encrypt('renovar'), expiresAt: new Date(Date.now() + 6 * 3600_000) },
     });
@@ -132,30 +156,32 @@ describe.skipIf(!url)('search_channel_competitors', () => {
   const call = async (args: Record<string, unknown>) => {
     const { handleRpc } = await import('@/lib/mcp/server');
     const { competitorPace } = await import('@/lib/mcp/competitor-search-tools');
-    competitorPace.sleep = async () => undefined;
+    competitorPace.sleep = async (ms) => void waits.push(ms);
     const ctx = { db, userId, access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
     const r = (await handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_channel_competitors', arguments: args } }, ctx as never)) as { result: { content: { text: string }[]; isError?: boolean } };
     const text = r.result.content[0].text;
     return { text, isError: r.result.isError === true, data: r.result.isError ? null : JSON.parse(text) };
   };
+  const codes = (row: { resultados: { link: string }[] }) => row.resultados.map((x) => x.link.split('/').pop()!.replace('-', ''));
 
-  it('busca con lo de la ficha, saca la tienda propia, marca lo que coincide y sigue aunque una búsqueda falle', async () => {
-    busy = 1;
+  it('busca en la página pública sin las publicidades, lee el detalle por la API y sigue aunque una búsqueda falle', async () => {
     const r = await call({ busquedas: [{ publicacion: 'MLA1' }, { publicacion: 'MLA2' }, { publicacion: 'MLA404' }], por_busqueda: 3 });
     expect(r.isError).toBe(false);
     const [first, second, third] = r.data.busquedas;
-    // Sin texto, se arma con el tipo, la marca y el número de pieza. Mercado Libre pidió esperar y se reintentó.
+    // Sin texto, se arma con el tipo, la marca y el número de pieza. No usa la búsqueda de la API.
     expect(first.se_busco).toBe('Juego de juntas Sabó 74040');
-    expect(seen.filter((s) => s.startsWith('/sites/MLA/search'))).toHaveLength(2);
-    expect(first).toMatchObject({ encontrados_en_el_canal: 5, de_la_tienda_propia_que_se_sacaron: 1 });
-    expect(first.resultados.map((x: { link: string }) => x.link.split('/').pop())).toEqual(['MLA11', 'MLA12', 'MLA13']);
+    expect(seen.some((s) => s.startsWith('/sites/MLA/search'))).toBe(false);
+    expect(seen[0]).toContain('_NoIndex_True');
+    expect(first).toMatchObject({ encontrados_en_la_pagina: 5, publicidades_que_se_saltearon: 1, de_la_tienda_propia_que_se_sacaron: 1 });
+    expect(codes(first)).toEqual(['MLA10000011', 'MLA10000012', 'MLA10000013']);
     expect(first.resultados[0]).toEqual({
-      titulo: 'Juego de juntas MLA11',
-      link: 'https://articulo.mercadolibre.com.ar/MLA11',
-      vendedor: 'VENDEDOR_20',
+      titulo: 'Juego de juntas MLA10000011',
+      link: 'https://articulo.mercadolibre.com.ar/MLA10000011',
+      de_donde: 'api',
+      vendedor: '20',
       precio: 900,
       precio_antes_del_descuento: 1200,
-      cuotas_sin_interes: 3,
+      cuotas_sin_interes: null,
       envio_gratis: false,
       vendidos: 40,
       marca: 'Sabo',
@@ -169,36 +195,62 @@ describe.skipIf(!url)('search_channel_competitors', () => {
     });
     expect(first.resultados[1]).toMatchObject({ marca: 'Ciccarelli', coincide_marca: false, coincide_numero_de_pieza: false });
     expect(first.resultados[2]).toMatchObject({ marca: null, coincide_marca: null, coincide_numero_de_pieza: null });
-    // Las que no se pueden buscar traen su motivo, y las demás siguen.
     expect(second.error).toContain('No hay qué buscar');
     expect(third).toMatchObject({ publicacion: 'MLA404' });
     expect(third.error).toBeTruthy();
-    // No guarda nada.
     expect(await db.competitorListing.count()).toBe(0);
   });
 
-  it('con marca o número de pieza deja solo los que coinciden, y trae las preguntas si se piden', async () => {
-    const r = await call({ busquedas: [{ publicacion: 'MLA1', texto: 'juntas endura', marca: 'sabo', numero_de_pieza: '74040', categoria: 'MLA47093' }], con_preguntas: 'true' });
+  it('si la API no deja leer el detalle ni las preguntas, los lee de las páginas públicas, con pausas de 2 a 3 segundos', async () => {
+    apiItems = false;
+    apiQuestions = false;
+    const r = await call({ busquedas: [{ publicacion: 'MLA1', texto: 'juntas endura', marca: 'sabo', numero_de_pieza: '74040' }], con_preguntas: 'true' });
     const [only] = r.data.busquedas;
     expect(only.se_busco).toBe('juntas endura 74040');
-    expect(seen[0]).toContain('category=MLA47093');
-    expect(only).toMatchObject({ filtros: { marca: 'sabo', numero_de_pieza: '74040' }, descartados_por_no_coincidir: 3 });
-    expect(only.resultados).toHaveLength(1);
-    expect(only.resultados[0].preguntas).toEqual([{ fecha: '2026-12-10', pregunta: '¿Sirve para el Endura?', respuesta: 'Sí, le sirve.', respondida: '2026-12-10' }]);
+    expect(only).toMatchObject({ filtros: { marca: 'sabo', numero_de_pieza: '74040' }, descartados_por_no_coincidir: 3, de_la_tienda_propia_que_se_sacaron: 1 });
+    expect(codes(only)).toEqual(['MLA10000011']);
+    expect(only.resultados[0]).toMatchObject({
+      de_donde: 'pagina',
+      vendedor: 'VENDEDOR_20',
+      precio: 900,
+      precio_antes_del_descuento: 1200,
+      vendidos: 25,
+      marca: 'Sabo',
+      numero_de_pieza: '74.040',
+      codigo_oem: 'OEM-9',
+      origen: 'Argentina',
+      tornillos_de_tapa_incluidos: 'No',
+      coincide_marca: true,
+      preguntas_de_donde: 'pagina',
+      preguntas: [{ fecha: null, pregunta: '¿Viene completo?', respuesta: 'Sí, completo.', respondida: null }],
+    });
+    // A la API le pidió una vez cada cosa, y después fue a las páginas.
+    expect(seen.filter((s) => s.startsWith('/items')).length).toBeLessThanOrEqual(2);
     expect(seen.filter((s) => s.startsWith('/questions/search'))).toHaveLength(1);
+    expect(seen.filter((s) => /^\/MLA-\d+$/.test(s))).toHaveLength(5);
+    const pageWaits = waits.filter((ms) => ms >= 2000);
+    expect(pageWaits.length).toBe(6);
+    expect(pageWaits.every((ms) => ms >= 2000 && ms <= 3000)).toBe(true);
   });
 
-  it('si la respuesta se pasa del largo, corta las preguntas y lo avisa; si el canal no deja buscar, lo dice en esa búsqueda', async () => {
+  it('la página anti robots es el error de esa búsqueda, y las que faltan quedan sin pedirle más', async () => {
+    robots = true;
+    const r = await call({ busquedas: [{ publicacion: 'MLA1' }, { publicacion: 'MLA1', texto: 'otra' }] });
+    expect(r.isError).toBe(false);
+    expect(r.data.busquedas).toHaveLength(1);
+    expect(r.data.busquedas[0].error).toContain('página anti robots');
+    expect(r.data.busquedas[0]).not.toHaveProperty('resultados');
+    expect(r.data.quedan).toEqual(['MLA1']);
+    expect(r.data.aviso).toContain('probalas más tarde');
+    expect(seen.filter((s) => s.includes('_NoIndex_True'))).toHaveLength(1);
+  });
+
+  it('si la respuesta se pasa del largo, corta las preguntas y lo avisa', async () => {
     longQuestions = true;
     const long = await call({ busquedas: [{ publicacion: 'MLA1' }], con_preguntas: true });
     expect(long.text.length).toBeLessThan(30_000);
     expect(long.data.preguntas_cortadas).toContain('se sacaron las preguntas de 4 resultados');
     expect(long.data.busquedas[0].resultados).toHaveLength(4);
     expect(long.data.busquedas[0].resultados[0]).not.toHaveProperty('preguntas');
-
-    blockSearch = true;
-    const blocked = await call({ busquedas: [{ publicacion: 'MLA1' }] });
-    expect(blocked.isError).toBe(false);
-    expect(blocked.data.busquedas[0].error).toContain('código 403');
   });
 });

@@ -789,6 +789,10 @@ describe.skipIf(!url)('herramientas de escritura', () => {
     expect(second.errores[0]).toMatch(/^competencia: /);
     expect(third).toMatchObject({ publicacion: 'MLA9999999', guardado: false });
     expect(fourth.errores[0]).toContain('dos veces');
+    // Un dato de catálogo que no va dice cuál y por qué, no un error genérico.
+    const bad = await call('save_information_batch', { solo_validar: true, productos: [{ publicacion: 'MLA1110001', datos_de_catalogo: { valores: { CAMPO_QUE_NO_EXISTE: 'Quizás' } } }] });
+    expect(bad.data.productos[0].errores[0]).toMatch(/^datos_de_catalogo: /);
+    expect(bad.data.productos[0].errores[0]).not.toContain('error de la app');
     // La respuesta es corta: no devuelve los textos.
     expect(r.text).not.toContain('Kit completo de embrague');
     expect(r.text.length).toBeLessThan(1500);

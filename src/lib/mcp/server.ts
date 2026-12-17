@@ -1,13 +1,4 @@
 import { z } from 'zod';
-import { OptionError } from '@/lib/product-options';
-import { CatalogError } from '@/domain/catalog-data';
-import { ComboError } from '@/domain/combos';
-import { PipelineError } from '@/domain/pipeline';
-import { ResearchError } from '@/domain/research';
-import { TitleError } from '@/domain/title-work';
-import { TechnicalSheetError } from '@/domain/technical-sheet';
-import { TaskError } from '@/domain/tasks';
-import { StockError } from '@/domain/stock';
 import { READ_TOOLS } from './read-tools';
 import { WRITE_TOOLS } from './write-tools';
 import { TASK_TOOLS } from './task-tools';
@@ -49,7 +40,8 @@ import { PIECE_TOOLS } from './piece-tools';
 import { CHECKLIST_TOOLS } from './checklist-tools';
 import { COMPETITOR_SCOPE_TOOLS } from './competitor-scope-tools';
 import { MCP_INSTRUCTIONS } from './instructions';
-import { McpToolError, type McpContext, type McpTool } from './tool';
+import { appErrorMessage } from './known-errors';
+import { type McpContext, type McpTool } from './tool';
 import { can, SECTIONS } from '@/domain/access';
 import { logActivity } from '@/lib/activity';
 
@@ -132,21 +124,8 @@ async function callTool(ctx: McpContext, name: string, rawArgs: unknown) {
     console.info(`[mcp] ${name} ${Date.now() - started} ms`);
     return text(JSON.stringify(out));
   } catch (e) {
-    if (e instanceof McpToolError) return text(e.message, true);
-    // Los avisos de la app hablan de la pantalla: para Claude, volver a consultar.
-    if (
-      e instanceof PipelineError ||
-      e instanceof TitleError ||
-      e instanceof ResearchError ||
-      e instanceof CatalogError ||
-      e instanceof ComboError ||
-      e instanceof TechnicalSheetError ||
-      e instanceof TaskError ||
-      e instanceof StockError ||
-      e instanceof OptionError
-    ) {
-      return text(e.message.replace(/Recargá la página\./g, 'Volvé a consultarla antes de seguir.'), true);
-    }
+    const known = appErrorMessage(e);
+    if (known !== null) return text(known, true);
     console.error(`[mcp] ${name} falló: ${e instanceof Error ? e.name : 'error'}`);
     return text('Algo falló en la app al hacer esto. Probá de nuevo en un rato.', true);
   }

@@ -18,7 +18,7 @@ export const PAGE_SIZE = 48;
 const API_LIMIT = 50;
 const PROBE_QUERY = 'kit de distribucion';
 
-async function get(url: string, accept: string, accessToken?: string): Promise<Response> {
+export async function get(url: string, accept: string, accessToken?: string): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(url, {
@@ -133,7 +133,7 @@ export function parseSearchResults(body: unknown): SearchResult[] {
 }
 
 // La página que muestra Mercado Libre cuando sospecha de un robot, en vez de los resultados.
-const ANTI_ROBOT = /micro-?landing|suspicious[-_ ]traffic|account-verification|g-recaptcha|captcha|no sos un robot|not a robot/i;
+export const ANTI_ROBOT = /micro-?landing|suspicious[-_ ]traffic|account-verification|g-recaptcha|captcha|no sos un robot|not a robot/i;
 
 /**
  * Los resultados de la página pública de resultados, en orden: salen del JSON

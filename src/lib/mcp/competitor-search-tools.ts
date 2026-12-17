@@ -1,21 +1,25 @@
 import { z } from 'zod';
 import { ConnectError } from '@/channels/connect';
-import { listingDetails, listingQuestions, searchListings, type FoundListing, type ListingQuestion } from '@/channels/mercadolibre/competitors';
+import { apiRefused, BlockedError, itemFromPage, listingDetails, listingQuestions, questionsFromPage, searchPublicListing, type FoundListing, type ListingQuestion } from '@/channels/mercadolibre/competitors';
+import { ResearchError } from '@/channels/research-types';
 import { MercadoLibreRequestError } from '@/channels/mercadolibre/http';
 import { normalizeText } from '@/domain/catalog-data';
 import { withAccessToken } from '@/lib/connections';
 import { McpToolError, accountArg, defineTool, findPublications, resolveAccount } from './tool';
 
-// Buscar la competencia de varios productos por la API de Mercado Libre, con la llave de la
-// cuenta y sin navegar páginas. Solo lee: lo que se elige se carga después con
-// save_competitors o save_information_batch.
+// Buscar la competencia de varios productos en Mercado Libre desde el servidor de la app, sin
+// navegar con un navegador. Los resultados salen de la página pública de resultados, que marca
+// las publicidades: la búsqueda de la API ya no se puede usar con la llave de una cuenta. El
+// detalle y las preguntas van por la API y, si no deja, por la página de la publicación. Solo
+// lee: lo que se elige se carga después con save_competitors o save_information_batch.
 
 const MAX_SEARCHES = 25;
 // La respuesta no pasa de esto: si se pasa, se cortan las preguntas.
 const MAX_CHARS = 30_000;
 // Cuánto dura una vuelta, y las pausas entre pedidos para no cargar al canal.
 const TOTAL_MS = 45_000;
-export const competitorPace = { betweenCallsMs: 250, sleep: (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)) };
+// Entre dos páginas públicas, de 2 a 3 segundos: más seguido, Mercado Libre muestra su página anti robots.
+export const competitorPace = { betweenCallsMs: 250, pageMinMs: 2000, pageMaxMs: 3000, sleep: (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)) };
 
 const asBoolean = (v: unknown) => (v === 'true' ? true : v === 'false' ? false : v);
 const asList = (v: unknown) => {
@@ -36,6 +40,7 @@ const attrByName = (l: FoundListing, pattern: RegExp) => l.attributes.find((a) =
 
 /** Lo que dice Mercado Libre cuando no deja, para mostrar. */
 function reason(e: unknown): string {
+  if (e instanceof BlockedError || e instanceof ResearchError) return e.message;
   if (e instanceof MercadoLibreRequestError && e.status === 403) return 'Mercado Libre no deja leer esto por la API con la cuenta conectada (código 403).';
   if (e instanceof ConnectError) return e.message;
   if (e instanceof Error && e.name !== 'Error') return e.message;
@@ -56,7 +61,7 @@ const tool = defineTool({
   section: ['pipeline', 'productos'],
   title: 'Buscar la competencia de varios productos en el canal',
   description:
-    'Busca la competencia de hasta 25 productos en Mercado Libre por la API, con la llave de la cuenta y sin navegar las páginas. Cada búsqueda lleva una publicación del producto y, si se quiere, texto, marca, numero_de_pieza y categoria. Sin texto se arma con el tipo, la marca y el número de pieza de la ficha; con numero_de_pieza, se suma al texto. marca y numero_de_pieza dejan solo los resultados que coinciden con lo que dice la publicación del competidor en sus datos de catálogo, así no se mezclan otros motores ni otras marcas; los que no lo dicen quedan afuera y se cuentan en descartados. De cada resultado, en corto: titulo, link, vendedor, precio, precio_antes_del_descuento, cuotas_sin_interes, envio_gratis, vendidos, y de sus datos: marca, numero_de_pieza, codigo_oem, origen y tornillos_de_tapa_incluidos. coincide_marca y coincide_numero_de_pieza dicen si son los de la ficha (null si el competidor no lo dice). Nunca trae las publicaciones de la tienda propia; las publicidades no vienen por la API. con_preguntas suma las últimas 10 preguntas de cada resultado, con su respuesta y fecha. No guarda nada: lo que se elige se carga con save_competitors o save_information_batch. Hace pausas entre pedidos y reintenta con espera si Mercado Libre pide esperar. Si una búsqueda falla, trae su motivo y sigue con las demás. Si no llega a todas en una vuelta, devuelve quedan con las publicaciones que faltan. La respuesta no pasa de unos 30.000 caracteres: si se pasa, corta las preguntas y lo avisa.',
+    'Busca la competencia de hasta 25 productos en Mercado Libre desde el servidor de la app, sin navegar con un navegador. Los resultados salen de la página pública de resultados, salteando las publicidades que esa página marca (la búsqueda de la API ya no se puede usar con la llave de una cuenta). El detalle de cada resultado se lee por la API de publicaciones, de a 20, y si no deja, de la página pública de la publicación; las preguntas, por la API y si no deja, de la página pública de preguntas. de_donde dice cómo se leyó cada resultado: api o pagina. Cada búsqueda lleva una publicación del producto y, si se quiere, texto, marca y numero_de_pieza. Sin texto se arma con el tipo, la marca y el número de pieza de la ficha; con numero_de_pieza, se suma al texto. marca y numero_de_pieza dejan solo los resultados que coinciden con lo que dice la publicación del competidor; los que no lo dicen quedan afuera y se cuentan en descartados. categoria no se puede aplicar en la página pública. De cada resultado, en corto: titulo, link, de_donde, vendedor, precio, precio_antes_del_descuento, cuotas_sin_interes, envio_gratis, vendidos, marca, numero_de_pieza, codigo_oem, origen y tornillos_de_tapa_incluidos; detalle_no_leido si solo se tiene lo de la página de resultados. coincide_marca y coincide_numero_de_pieza dicen si son los de la ficha (null si el competidor no lo dice). Nunca trae las publicaciones de la tienda propia. con_preguntas suma las últimas 10 preguntas de cada resultado. Entre dos páginas públicas espera de 2 a 3 segundos, así que leyendo por páginas entran pocas búsquedas por vuelta: lo que no entra vuelve en quedan. Si Mercado Libre muestra su página anti robots, es el error de esa búsqueda, no «sin resultados», y las que faltan vuelven en quedan sin pedirle más. No guarda nada: lo que se elige se carga con save_competitors o save_information_batch. La respuesta no pasa de unos 30.000 caracteres: si se pasa, corta las preguntas y lo avisa.',
   input: z.object({
     cuenta: accountArg,
     busquedas: z.preprocess(asList, z.array(searchInput).min(1).max(MAX_SEARCHES)),
@@ -79,10 +84,22 @@ const tool = defineTool({
     const rows: Record<string, unknown>[] = [];
     const left: string[] = [];
     let calls = 0;
+    let pages = 0;
     const paced = async <T>(run: () => Promise<T>): Promise<T> => {
       if (calls++ > 0) await competitorPace.sleep(competitorPace.betweenCallsMs);
       return run();
     };
+    // Las páginas públicas van más espaciadas.
+    const pacedPage = async <T>(run: () => Promise<T>): Promise<T> => {
+      if (pages++ > 0) await competitorPace.sleep(Math.round(competitorPace.pageMinMs + Math.random() * (competitorPace.pageMaxMs - competitorPace.pageMinMs)));
+      return run();
+    };
+    const late = () => Date.now() - started > TOTAL_MS;
+    // Lo que la API ya no dejó leer en esta llamada no se le vuelve a pedir.
+    let apiDetails = true;
+    let apiQuestions = true;
+    // Mercado Libre mostró su página anti robots: no se le pide más en esta llamada.
+    let blocked: string | null = null;
     for (const b of args.busquedas) {
       const ref = b.publicacion.trim();
       const pub = pubs.get(found.byRef.get(ref) ?? '');
@@ -90,15 +107,11 @@ const tool = defineTool({
         rows.push({ publicacion: ref, error: found.missing.find((m) => m.publicacion === ref)?.motivo ?? 'No hay una publicación con ese id o ese código en la cuenta.' });
         continue;
       }
-      if (rows.length > 0 && Date.now() - started > TOTAL_MS) {
+      if (blocked || (rows.some((r) => r.resultados) && late())) {
         left.push(ref);
         continue;
       }
       const base = { publicacion: pub.externalId ?? pub.id, ficha: { tipo: pub.product.productType, marca: pub.product.brand, numero_de_pieza: pub.product.partNumber } };
-      if (!pub.store.connection || pub.store.connection.status !== 'ACTIVE') {
-        rows.push({ ...base, error: `La tienda ${pub.store.name} no está conectada al canal: se conecta en Ajustes, Conexión.` });
-        continue;
-      }
       const part = b.numero_de_pieza?.trim() || null;
       const brand = b.marca?.trim() || null;
       const typed = b.texto?.trim();
@@ -107,59 +120,112 @@ const tool = defineTool({
         rows.push({ ...base, error: 'No hay qué buscar: la ficha no tiene tipo, marca ni número de pieza. Mandá texto.' });
         continue;
       }
-      const own = new Set([pub.store.externalSellerId, pub.store.connection.externalUserId].filter((x): x is string => Boolean(x)));
+      const connected = pub.store.connection?.status === 'ACTIVE';
+      const own = new Set([pub.store.externalSellerId, pub.store.connection?.externalUserId, pub.store.name].filter((x): x is string => Boolean(x)).map((x) => x.toUpperCase()));
+      const mine = (l: FoundListing) => (l.sellerId !== null && own.has(l.sellerId)) || (l.seller !== null && own.has(l.seller.toUpperCase()));
       try {
-        const out = await withAccessToken(ctx.db, pub.storeId, async (token) => {
-          const all = await paced(() => searchListings(token, { text, category: b.categoria?.trim() || null, limit: 50 }));
-          const others = all.filter((l) => !l.sellerId || !own.has(l.sellerId));
-          // El detalle de los primeros: en la búsqueda vienen pocos datos de catálogo.
-          const head = others.slice(0, Math.max(args.por_busqueda * 2, 20));
+        const listed = await pacedPage(() => searchPublicListing(text));
+        const run = async (token: string | null) => {
+          // El detalle por la API, de a 20: de todos los que pueden hacer falta.
+          const head = listed.results.slice(0, Math.max(args.por_busqueda * 2, 20));
           let details = new Map<string, FoundListing>();
           let detailProblem: string | null = null;
-          try {
-            if (head.length > 0) details = await paced(() => listingDetails(token, head.map((l) => l.code)));
-          } catch (e) {
-            detailProblem = reason(e);
+          if (token && apiDetails && head.length > 0) {
+            try {
+              details = await paced(() => listingDetails(token, head.map((l) => l.code)));
+              // Respondió, pero sin ninguna: no deja leer las de otros vendedores.
+              if (details.size === 0) apiDetails = false;
+            } catch (e) {
+              if (!apiRefused(e)) detailProblem = reason(e);
+              apiDetails = false;
+            }
           }
-          const merged = head.map((l) => {
-            const d = details.get(l.code);
-            return d ? { ...l, sold: d.sold ?? l.sold, freeShipping: l.freeShipping ?? d.freeShipping, attributes: d.attributes.length >= l.attributes.length ? d.attributes : l.attributes } : l;
-          });
-          const facts = merged.map((l) => {
+          const same = (theirs: string | null, ours: string | null | undefined) => (theirs && ours ? plain(theirs) === plain(ours) : null);
+          type Fact = { l: FoundListing; from: 'api' | 'pagina'; read: boolean; theirBrand: string | null; theirPart: string | null; brandOk: boolean | null; partOk: boolean | null };
+          const kept: Fact[] = [];
+          let dropped = 0;
+          let ownFound = 0;
+          let unread = 0;
+          for (const r of head) {
+            if (kept.length >= args.por_busqueda) break;
+            const start: FoundListing = { code: r.code, title: r.title, link: r.link, sellerId: null, seller: null, price: r.price, priceBefore: null, installments: null, freeShipping: null, sold: null, attributes: [] };
+            let l = start;
+            let from: Fact['from'] = 'pagina';
+            let read = false;
+            const api = details.get(r.code);
+            if (api) {
+              l = { ...start, ...api, title: api.title ?? r.title, link: api.link ?? r.link, price: api.price ?? r.price };
+              from = 'api';
+              read = true;
+            } else if (!late() && !blocked) {
+              // Por la página pública de la publicación.
+              try {
+                const page = await pacedPage(() => itemFromPage(r.code));
+                const p = page.listing;
+                l = { ...start, ...p, title: p.title ?? r.title, price: p.price ?? r.price };
+                read = page.found.length > 0;
+              } catch (e) {
+                if (e instanceof BlockedError) blocked = e.message;
+                else detailProblem = detailProblem ?? reason(e);
+              }
+            }
+            if (!read) unread++;
+            if (mine(l)) {
+              ownFound++;
+              continue;
+            }
             const theirBrand = attr(l, 'BRAND');
             const theirPart = attr(l, 'PART_NUMBER', 'MPN');
-            const same = (theirs: string | null, ours: string | null | undefined) => (theirs && ours ? plain(theirs) === plain(ours) : null);
-            return { l, theirBrand, theirPart, brandOk: same(theirBrand, pub.product.brand), partOk: same(theirPart, pub.product.partNumber), brandWanted: brand ? same(theirBrand, brand) : true, partWanted: part ? same(theirPart, part) : true };
-          });
-          const kept = facts.filter((f) => f.brandWanted === true && f.partWanted === true).slice(0, args.por_busqueda);
-          const questions = new Map<string, ListingQuestion[] | string>();
+            if ((brand && same(theirBrand, brand) !== true) || (part && same(theirPart, part) !== true)) {
+              dropped++;
+              continue;
+            }
+            kept.push({ l, from, read, theirBrand, theirPart, brandOk: same(theirBrand, pub.product.brand), partOk: same(theirPart, pub.product.partNumber) });
+          }
+          const questions = new Map<string, { list: ListingQuestion[]; from: 'api' | 'pagina' } | string>();
           if (args.con_preguntas) {
             for (const f of kept) {
-              if (Date.now() - started > TOTAL_MS) {
-                questions.set(f.l.code, 'No se llegó a leer en esta vuelta.');
+              if (late() || blocked) {
+                questions.set(f.l.code, blocked ?? 'No se llegó a leer en esta vuelta.');
                 continue;
               }
               try {
-                questions.set(f.l.code, await paced(() => listingQuestions(token, f.l.code)));
+                if (token && apiQuestions) {
+                  try {
+                    questions.set(f.l.code, { list: await paced(() => listingQuestions(token, f.l.code)), from: 'api' });
+                    continue;
+                  } catch (e) {
+                    if (!apiRefused(e)) throw e;
+                    apiQuestions = false;
+                  }
+                }
+                questions.set(f.l.code, { list: await pacedPage(() => questionsFromPage(f.l.code)), from: 'pagina' });
               } catch (e) {
+                if (e instanceof BlockedError) blocked = e.message;
                 questions.set(f.l.code, reason(e));
               }
             }
           }
-          return { total: all.length, own: all.length - others.length, dropped: facts.length - facts.filter((f) => f.brandWanted === true && f.partWanted === true).length, kept, questions, detailProblem };
-        });
+          return { kept, dropped, ownFound, unread, questions, detailProblem };
+        };
+        const out = connected ? await withAccessToken(ctx.db, pub.storeId, (token) => run(token)) : await run(null);
         rows.push({
           ...base,
           se_busco: text,
+          ...(b.categoria ? { aviso_de_categoria: 'La categoría no se puede aplicar leyendo la página pública de resultados: se buscó por el texto.' } : {}),
           ...(brand || part ? { filtros: { ...(brand ? { marca: brand } : {}), ...(part ? { numero_de_pieza: part } : {}) }, descartados_por_no_coincidir: out.dropped } : {}),
-          encontrados_en_el_canal: out.total,
-          ...(out.own > 0 ? { de_la_tienda_propia_que_se_sacaron: out.own } : {}),
-          ...(out.detailProblem ? { aviso: `No se pudo leer el detalle de las publicaciones, así que faltan datos de catálogo y vendidos: ${out.detailProblem}` } : {}),
-          resultados: out.kept.map(({ l, theirBrand, theirPart, brandOk, partOk }) => {
+          encontrados_en_la_pagina: listed.results.length,
+          ...(listed.ads > 0 ? { publicidades_que_se_saltearon: listed.ads } : {}),
+          ...(out.ownFound > 0 ? { de_la_tienda_propia_que_se_sacaron: out.ownFound } : {}),
+          ...(out.unread > 0 ? { sin_detalle: out.unread, aviso: `De ${out.unread} ${out.unread === 1 ? 'publicación' : 'publicaciones'} no se pudo leer el detalle${out.detailProblem ? `: ${out.detailProblem}` : blocked ? `: ${blocked}` : late() ? ': no entraron en el tiempo de esta vuelta.' : '.'} Van con lo que muestra la página de resultados.` } : {}),
+          ...(blocked ? { se_corto: blocked } : {}),
+          resultados: out.kept.map(({ l, from, read, theirBrand, theirPart, brandOk, partOk }) => {
             const q = out.questions.get(l.code);
             return {
               titulo: l.title,
               link: l.link,
+              de_donde: from,
+              ...(read ? {} : { detalle_no_leido: true }),
               vendedor: l.seller ?? l.sellerId,
               precio: l.price,
               precio_antes_del_descuento: l.priceBefore,
@@ -170,22 +236,23 @@ const tool = defineTool({
               numero_de_pieza: theirPart,
               codigo_oem: attr(l, 'OEM'),
               origen: attr(l, 'ORIGIN'),
-              tornillos_de_tapa_incluidos: attrByName(l, /tornillos? de tapa/),
+              tornillos_de_tapa_incluidos: attr(l, 'HEAD_BOLTS_INCLUDED') ?? attrByName(l, /tornillos? de tapa/),
               coincide_marca: brandOk,
               coincide_numero_de_pieza: partOk,
-              ...(q === undefined ? {} : typeof q === 'string' ? { preguntas_no_leidas: q } : { preguntas: q.map((x) => ({ fecha: x.askedAt?.slice(0, 10) ?? null, pregunta: x.text, respuesta: x.answer, respondida: x.answeredAt?.slice(0, 10) ?? null })) }),
+              ...(q === undefined ? {} : typeof q === 'string' ? { preguntas_no_leidas: q } : { preguntas_de_donde: q.from, preguntas: q.list.map((x) => ({ fecha: x.askedAt?.slice(0, 10) ?? null, pregunta: x.text, respuesta: x.answer, respondida: x.answeredAt?.slice(0, 10) ?? null })) }),
             };
           }),
         });
       } catch (e) {
         if (e instanceof McpToolError) throw e;
+        if (e instanceof BlockedError) blocked = e.message;
         rows.push({ ...base, se_busco: text, error: reason(e) });
       }
     }
     const result: Record<string, unknown> = {
       cuenta: account.slug,
       busquedas: rows,
-      ...(left.length > 0 ? { quedan: left, aviso: 'No entraron todas en esta vuelta: volvé a llamar con las búsquedas de quedan.' } : {}),
+      ...(left.length > 0 ? { quedan: left, aviso: blocked ? `Mercado Libre frenó la lectura (${blocked}) Las búsquedas de quedan no se hicieron: probalas más tarde, de a pocas.` : 'No entraron todas en esta vuelta: volvé a llamar con las búsquedas de quedan.' } : {}),
       siguiente: 'No se guardó nada. Lo que elijas se carga con save_competitors o save_information_batch.',
     };
     // Si se pasa del largo, se cortan las preguntas, de la última búsqueda a la primera.
