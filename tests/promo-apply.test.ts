@@ -558,7 +558,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).state).toBe('ON');
   });
 
-  it('reajustar los eventos en curso: la tradicional cambia de precio sin salir, la co-fondeada y la relámpago no se tocan', async () => {
+  it('reajustar los eventos en curso: en la tradicional bajar es un cambio de precio y subir es salir para volver a entrar; la co-fondeada y la relámpago no se tocan', async () => {
     const { generatePlan } = await import('@/lib/promo/plan');
     const { applyDue, dueActions } = await import('@/lib/promo/apply');
     const { savePromoSettings } = await import('@/lib/promo/settings');
@@ -592,7 +592,10 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     const preview = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
     const at11 = priceForMargin(eco(0, listOf(0)), 11)!;
     const change = preview.readjust!.find((r) => r.publicationId === flat)!;
-    expect(change).toMatchObject({ result: 'change', type: 'DEAL', before: { price: at10 }, after: { price: at11 }, confirm: false });
+    // Subir: adentro de la campaña el canal solo deja bajar el precio. No es un reajuste: sale para volver a entrar.
+    expect(change).toMatchObject({ result: 'leave', type: 'DEAL', before: { price: at10 }, after: { price: at11 }, confirm: false });
+    expect(change.why).toContain('solo deja bajarlo');
+    expect(change.left).toBeUndefined();
     expect(change.before.marginPct).toBeLessThan(11);
     expect(change.after!.marginPct).toBeGreaterThanOrEqual(11);
     // La co-fondeada no se toca, y dice por qué y que quedó bajo el piso. La relámpago no aparece: los picos no se miran.
@@ -604,32 +607,74 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).repriceTo).toBeNull();
     expect(await dueActions(db, { accountId, joinLeadDays: 3, now })).toEqual([]);
 
-    // Ahora de verdad: queda anotado el precio nuevo y la corrida lo manda como cambio de precio, sin sacarla.
-    await generatePlan(db, { accountId, productId, now, readjustEvents: true });
-    expect(Number((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).repriceTo)).toBe(at11);
-    const due = await dueActions(db, { accountId, joinLeadDays: 3, now });
-    expect(due.map((d) => [d.reprice, d.price, d.repriceFrom])).toEqual([[true, at11, at10]]);
+    // Ahora de verdad: no se anota ningún reajuste. Sale de la campaña sin quedar como decisión a mano.
+    const out = await generatePlan(db, { accountId, productId, now, readjustEvents: true });
+    expect(out.readjust!.find((r) => r.publicationId === flat)).toMatchObject({ result: 'leave', left: { ok: true } });
+    expect(sent).toEqual([{ what: 'leave', publicationId: flat, value: expect.anything() }]);
+    expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).toMatchObject({ state: 'OUT', reason: 'REEVALUATE', repriceTo: null });
+    expect((await dueActions(db, { accountId, joinLeadDays: 3, now })).filter((d) => d.publicationId === flat)).toEqual([]);
+    // Mientras el canal no la invite de nuevo, sigue afuera.
+    await generatePlan(db, { accountId, productId, now });
+    expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).state).toBe('OUT');
+    // El canal la vuelve a invitar: entra sola, al precio de las reglas.
+    await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV', publicationId: flat }, data: { status: 'invited', join: 'price', price: null } });
+    await generatePlan(db, { accountId, productId, now });
+    expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).toMatchObject({ state: 'PLANNED', reason: null });
+    sent.length = 0;
     await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
-    expect(sent).toEqual([{ what: 'reprice', publicationId: flat, value: at11 }]);
-    const after = await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } });
-    expect(after).toMatchObject({ state: 'ON', repriceTo: null });
-    expect(Number(after.price)).toBe(at11);
-    expect(Number(after.marginPct)).toBeGreaterThanOrEqual(11);
+    expect(sent).toEqual([{ what: 'join', publicationId: flat, value: at11 }]);
+    await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV', publicationId: flat }, data: { status: 'active', join: null, price: at11 } });
+    const back = await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } });
+    expect(back).toMatchObject({ state: 'ON' });
+    expect(Number(back.price)).toBe(at11);
     // Ya quedó en regla: otra vez no hay nada que reajustar.
     const again = await generatePlan(db, { accountId, productId, now, readjustEvents: true });
     expect(again.readjust!.find((r) => r.publicationId === flat)!.result).toBe('same');
-    expect(await dueActions(db, { accountId, joinLeadDays: 3, now })).toEqual([]);
 
-    // Si el canal rechaza el cambio, sigue adentro al precio anterior, con el motivo, y no se insiste.
-    await savePromoSettings(db, { accountId, userId: null, rules: { floors: { eventPct: 12 } } });
-    await generatePlan(db, { accountId, productId, now, readjustEvents: true });
-    reject = (what) => (what === 'reprice' ? 'New deal_price must be lower than current deal_price' : null);
+    // Bajar: el piso de los eventos vuelve a 10 %. Queda anotado y la corrida lo manda como cambio de precio, sin sacarla.
+    await savePromoSettings(db, { accountId, userId: null, rules: { floors: { eventPct: 10 } } });
+    const down = await generatePlan(db, { accountId, productId, now, readjustEvents: true });
+    expect(down.readjust!.find((r) => r.publicationId === flat)).toMatchObject({ result: 'change', before: { price: at11 }, after: { price: at10 } });
+    expect(Number((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).repriceTo)).toBe(at10);
+    const due = await dueActions(db, { accountId, joinLeadDays: 3, now });
+    expect(due.map((d) => [d.reprice, d.price, d.repriceFrom])).toEqual([[true, at10, at11]]);
+    // La vista previa muestra lo que deja al precio nuevo, no lo que dejaba el de antes.
+    const { marginAt } = await import('@/domain/promo/entry');
+    expect(due[0].marginPct).toBe(Math.round(marginAt(eco(0, listOf(0)), at10)! * 100) / 100);
+    expect(due[0].marginPct!).toBeLessThan(Number(back.marginPct));
+
+    // El canal lo rechaza porque allá tiene un precio más bajo que el que conoce la app: sigue adentro, con el motivo.
+    reject = (what) => (what === 'reprice' ? 'PRICE_GT_CURRENT - The new offer price is greater than actual offer' : null);
     sent.length = 0;
     const r = await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
     expect(r.done.map((d) => [d.reprice, d.ok])).toEqual([[true, false]]);
     const kept = await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } });
-    expect(kept).toMatchObject({ state: 'ON', repriceTo: null, lastError: expect.stringContaining('deal_price') });
+    expect(kept).toMatchObject({ state: 'ON', repriceTo: null, lastError: expect.stringContaining('PRICE_GT_CURRENT') });
     expect(Number(kept.price)).toBe(at11);
+    reject = null;
+    // No se vuelve a anotar el mismo reajuste: la corrida no lo reintenta, y pedirlo de nuevo lo trata como una subida.
+    expect(await dueActions(db, { accountId, joinLeadDays: 3, now })).toEqual([]);
+    const refused = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
+    expect(refused.readjust!.find((x) => x.publicationId === flat)!.result).toBe('leave');
+    expect((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).repriceTo).toBeNull();
+
+    // Sin ese rechazo, la bajada se manda como cambio de precio.
+    await db.promotionSlotItem.update({ where: { id: joined.id }, data: { lastError: null } });
+    await generatePlan(db, { accountId, productId, now, readjustEvents: true });
+    sent.length = 0;
+    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    expect(sent).toEqual([{ what: 'reprice', publicationId: flat, value: at10 }]);
+    const after = await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } });
+    expect(after).toMatchObject({ state: 'ON', repriceTo: null });
+    expect(Number(after.price)).toBe(at10);
+
+    // Un reajuste anotado que subiría el precio no se manda: el canal lo rechaza siempre.
+    await db.promotionSlotItem.update({ where: { id: joined.id }, data: { repriceTo: at11 } });
+    sent.length = 0;
+    const up = await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
+    expect(sent).toEqual([]);
+    expect(up.skipped.map((x) => x.why).join(' ')).toContain('solo deja bajarlo');
+    expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: joined.id } })).toMatchObject({ state: 'ON', repriceTo: null, lastError: expect.stringContaining('PRICE_GT_CURRENT') });
   }, 60_000);
 
   it('un reajuste que deja más de 20 % de descuento en un producto sin tope espera confirmación', async () => {
@@ -660,7 +705,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect(sent.map((x) => x.what)).toEqual(['reprice']);
   }, 30_000);
 
-  it('reajuste en una tradicional sin rango informado: solo se manda si sube el precio y deja 5 % de descuento o más', async () => {
+  it('reajuste en una tradicional sin rango informado: si sube y deja 5 % de descuento o más sale para volver a entrar; nunca baja a ciegas', async () => {
     const { generatePlan } = await import('@/lib/promo/plan');
     const { applyDue, dueActions } = await import('@/lib/promo/apply');
     const { savePromoSettings } = await import('@/lib/promo/settings');
@@ -681,29 +726,31 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     await db.productPromotion.update({ where: { productId }, data: { lifecycle: 'MATURE' } });
     const item = () => db.promotionSlotItem.findFirstOrThrow({ where: { publicationId: flat, slot: { group: 'DEAL:NAV' } } });
 
-    // Sube el precio y queda con 13 % de descuento: se manda sin rango, y lo dice.
+    // Sube el precio y queda con 13 % de descuento: adentro de la campaña no se puede subir, sale para volver a entrar.
     const target13 = marginFor(13)!;
     await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: Math.round(target13 * 100) / 100, floorMarginPct: 5 });
     await inside(Math.round(list * 0.8));
     const up = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
     expect(up.readjust).toHaveLength(1);
-    expect(up.readjust![0]).toMatchObject({ result: 'change', range: 'sin rango', before: { price: Math.round(list * 0.8) } });
+    expect(up.readjust![0]).toMatchObject({ result: 'leave', range: 'sin rango', before: { price: Math.round(list * 0.8) } });
     expect(up.readjust![0].after!.price).toBeGreaterThan(Math.round(list * 0.8));
     expect(Math.round(discountOf(list, up.readjust![0].after!.price)!)).toBe(13);
-    expect(up.readjust![0].why).toContain('no informa entre qué precios acepta');
+    expect((await item()).state).toBe('ON');
+    sent.length = 0;
     await generatePlan(db, { accountId, productId, now, readjustEvents: true });
+    expect(sent).toEqual([{ what: 'leave', publicationId: flat, value: expect.anything() }]);
+    expect(await item()).toMatchObject({ state: 'OUT', reason: 'REEVALUATE', repriceTo: null });
+    // No queda ningún cambio de precio para mandar.
     sent.length = 0;
     await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
-    expect(sent).toEqual([{ what: 'reprice', publicationId: flat, value: up.readjust![0].after!.price }]);
+    expect(sent.filter((x) => x.what === 'reprice')).toEqual([]);
 
-    // El canal lo rechaza: sigue adentro al precio anterior, con el motivo, y no se reintenta.
+    // Si el canal no deja sacarla, sigue adentro al precio anterior, con el motivo.
     await inside(Math.round(list * 0.8));
-    await generatePlan(db, { accountId, productId, now, readjustEvents: true });
-    reject = (what) => (what === 'reprice' ? 'El canal no acepta ese precio en la campaña' : null);
-    sent.length = 0;
-    await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
-    expect(sent).toEqual([]);
-    expect(await item()).toMatchObject({ state: 'ON', repriceTo: null, lastError: 'El canal no acepta ese precio en la campaña' });
+    reject = (what) => (what === 'leave' ? 'El canal no deja salir de la campaña' : null);
+    const stuck = await generatePlan(db, { accountId, productId, now, readjustEvents: true });
+    expect(stuck.readjust![0]).toMatchObject({ result: 'leave', left: { ok: false, message: expect.stringContaining('no deja salir') } });
+    expect(await item()).toMatchObject({ state: 'ON', repriceTo: null });
     expect(Number((await item()).price)).toBe(Math.round(list * 0.8));
     expect(await dueActions(db, { accountId, joinLeadDays: 3, now })).toEqual([]);
     reject = null;
@@ -763,8 +810,9 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
     expect((await dueActions(db, { accountId, joinLeadDays: 3, now })).filter((d) => d.reprice)).toEqual([]);
     // Pidiéndolo, sí.
     const asked = await generatePlan(db, { accountId, productId, now, readjustEvents: true });
-    expect(asked.readjust![0].result).toBe('change');
-    expect((await dueActions(db, { accountId, joinLeadDays: 3, now })).map((d) => d.reprice)).toEqual([true]);
+    expect(asked.readjust![0].result).toBe('leave');
+    expect((await dueActions(db, { accountId, joinLeadDays: 3, now })).filter((d) => d.reprice)).toEqual([]);
+    expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ state: 'OUT', reason: 'REEVALUATE' });
   }, 60_000);
 
   it('cada corrida automática queda anotada, haya hecho algo o no, y mientras una está en curso no arranca otra', async () => {
@@ -1201,7 +1249,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
       await db.competitorListing.create({ data: { publicationId: flat, title: 'El más barato', listPrice: Math.round(priceForMargin(eco(0, listOf(0)), marginPct)! / 1.1), position: 0 } });
     };
 
-    it('con competencia: la campaña en curso pasa de 10 % a quedar arriba del competidor, y se manda como cambio de precio', async () => {
+    it('con competencia: la campaña en curso pasa de 10 % a quedar arriba del competidor: sale y vuelve a entrar a ese precio', async () => {
       const { generatePlan } = await import('@/lib/promo/plan');
       const { applyDue } = await import('@/lib/promo/apply');
       const { loadProductGrid } = await import('@/lib/promo/view');
@@ -1209,7 +1257,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
       await competitorAt(20.85);
       const preview = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
       const change = preview.readjust!.find((r) => r.publicationId === flat)!;
-      expect(change).toMatchObject({ result: 'change', type: 'DEAL', before: { price: at10 }, confirm: false, sought: { why: 'COMPETITION' } });
+      expect(change).toMatchObject({ result: 'leave', type: 'DEAL', before: { price: at10 }, confirm: false, sought: { why: 'COMPETITION' } });
       expect(change.sought.marginPct).toBeGreaterThan(20.5);
       expect(change.sought.marginPct).toBeLessThan(21.2);
       expect(change.after!.price).toBe(priceForMargin(eco(0, listOf(0)), change.sought.marginPct)!);
@@ -1218,9 +1266,15 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
 
       await generatePlan(db, { accountId, productId, now, readjustEvents: true });
       expect(await db.promotionSlot.findUniqueOrThrow({ where: { id: slotId } })).toMatchObject({ targetWhy: 'COMPETITION', strict: false });
-      expect(Number((await db.promotionSlotItem.findUniqueOrThrow({ where: { id: itemId } })).repriceTo)).toBe(change.after!.price);
+      // Subir no es un cambio de precio: sale sin quedar como decisión a mano.
+      expect(await db.promotionSlotItem.findUniqueOrThrow({ where: { id: itemId } })).toMatchObject({ state: 'OUT', reason: 'REEVALUATE', repriceTo: null });
+      expect(sent).toContainEqual({ what: 'leave', publicationId: flat, value: expect.anything() });
+      // Cuando el canal la invita de nuevo, la corrida la reinscribe al precio de las reglas.
+      await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV', publicationId: flat }, data: { status: 'invited', join: 'price', price: null } });
+      await generatePlan(db, { accountId, productId, now });
       await applyDue(db, { accountId, auto: true, userId: null, budgetMs: 60_000, now });
-      expect(sent).toContainEqual({ what: 'reprice', publicationId: flat, value: change.after!.price });
+      expect(sent).toContainEqual({ what: 'join', publicationId: flat, value: change.after!.price });
+      expect(sent.filter((x) => x.what === 'reprice')).toEqual([]);
       // La base también queda arriba del competidor, no en el techo.
       const base = await db.promotionSlot.findFirstOrThrow({ where: { productId, layer: 'BASE' }, orderBy: { start: 'asc' } });
       expect(Number(base.targetMarginPct)).toBe(change.sought.marginPct);
@@ -1234,14 +1288,14 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
       await navidadAt10();
       const free = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
       const a = free.readjust!.find((r) => r.publicationId === flat)!;
-      expect(a).toMatchObject({ result: 'change', sought: { marginPct: 25, why: 'CEILING' } });
+      expect(a).toMatchObject({ result: 'leave', sought: { marginPct: 25, why: 'CEILING' } });
       expect(a.after!.price).toBe(priceForMargin(eco(0, listOf(0)), 25)!);
       // La campaña no acepta más que el precio que deja 20 %: va a ese, no queda afuera.
       const top = priceForMargin(eco(0, listOf(0)), 20)!;
       await db.channelPromotionItem.updateMany({ where: { group: 'DEAL:NAV' }, data: { maxPrice: top } });
       const capped = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
       const b = capped.readjust!.find((r) => r.publicationId === flat)!;
-      expect(b).toMatchObject({ result: 'change', sought: { marginPct: 25, why: 'CEILING' }, after: { price: top } });
+      expect(b).toMatchObject({ result: 'leave', sought: { marginPct: 25, why: 'CEILING' }, after: { price: top } });
       expect(b.after!.marginPct).toBeGreaterThanOrEqual(20);
       expect(b.after!.marginPct).toBeLessThan(25);
     });
@@ -1252,7 +1306,7 @@ describe.skipIf(!url)('promociones: prender y apagar según el almanaque', () =>
       await competitorAt(2);
       const r = await generatePlan(db, { accountId, productId, now, preview: true, readjustEvents: true });
       const c = r.readjust!.find((x) => x.publicationId === flat)!;
-      expect(c).toMatchObject({ result: 'change', sought: { marginPct: 11, why: 'FLOOR' } });
+      expect(c).toMatchObject({ result: 'leave', sought: { marginPct: 11, why: 'FLOOR' } });
       expect(c.after!.price).toBe(priceForMargin(eco(0, listOf(0)), 11)!);
     });
 

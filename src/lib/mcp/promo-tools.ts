@@ -463,7 +463,7 @@ const actionOut = (a: DueAction | AppliedAction) => ({
   casillero: a.itemId,
   producto: a.productName,
   publicacion: a.externalId ?? a.publicationId,
-  que: a.reprice ? 'reajustar el precio, sin sacarla de la campaña' : a.action === 'ON' ? 'prender' : 'apagar',
+  que: a.reprice ? 'bajar el precio, sin sacarla de la campaña' : a.action === 'ON' ? 'prender' : 'apagar',
   ...(a.reprice ? { precio_de_antes: a.repriceFrom ?? null } : {}),
   oferta: a.kind === 'OWN_DISCOUNT' ? `Descuento propio${a.action === 'ON' && a.discountPct !== null ? ` de ${a.discountPct} %` : ''}` : a.name,
   capa: LAYER_LABEL[a.layer as keyof typeof LAYER_LABEL] ?? a.layer,
@@ -744,7 +744,7 @@ const generate = defineTool({
       .describe('true = si la franja base que ya está prendida quedaría con otra rentabilidad con las reglas de ahora, la corta y arranca otra desde este momento, para que el precio nuevo valga desde hoy. La app reemplaza el descuento en el canal en su próxima corrida. Sin esto, lo que ya empezó no se toca.'),
     reajustar_eventos: z
       .preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() === 'true' : v), z.boolean().optional())
-      .describe('true = mira también los eventos en curso: las formas de cobro que ya están adentro de una campaña del canal y que, con lo que busca hoy la base del producto (quedar arriba del competidor más barato, o la receta si no hay competencia que empuje; nunca menos que la rentabilidad de los eventos), el tope de descuento, el costo y las reglas de ahora, tendrían otro precio. Si la campaña no acepta un precio tan alto, va a lo más alto que acepte. En la campaña tradicional (DEAL) la app le cambia el precio sin sacarla, en su próxima corrida. En las co-fondeadas, las co-fondeadas automáticas y los precios competitivos el precio lo pone el canal y no se puede cambiar: no se tocan, y se dice cuánto dejan. La relámpago y la oferta del día tampoco se tocan. No toca lo armado o decidido a mano. Adentro de la campaña el canal deja de informar entre qué precios acepta: la app usa el rango de la invitación de esa publicación o el de otra publicación del producto en la misma campaña. Si no hay ninguno, solo manda el reajuste cuando sube el precio para el comprador y deja por lo menos 5 % de descuento (sin_rango_informado en el detalle): nunca baja el precio sin conocer el rango. El reajuste corre solo cuando se pide acá: ni la corrida automática ni lo_que_toca lo calculan por su cuenta, solo mandan lo que este pedido dejó anotado. Un reajuste que deja más de 20 % de descuento en un producto sin tope espera confirmación. Con solo_mostrar, devuelve en eventos_en_curso cada una con el precio de antes y el de después, sin guardar nada.'),
+      .describe('true = mira también los eventos en curso: las formas de cobro que ya están adentro de una campaña del canal y que, con lo que busca hoy la base del producto (quedar arriba del competidor más barato, o la receta si no hay competencia que empuje; nunca menos que la rentabilidad de los eventos), el tope de descuento, el costo y las reglas de ahora, tendrían otro precio. Si la campaña no acepta un precio tan alto, va a lo más alto que acepte. En la campaña tradicional (DEAL) el precio adentro solo se puede bajar: el canal rechaza siempre uno más alto (PRICE_GT_CURRENT). Si el precio de las reglas es más bajo, la app le cambia el precio sin sacarla, en su próxima corrida. Si es más alto, no anota ningún reajuste: saca la forma de cobro de la campaña para volver a evaluarla, igual que apply_promotion_changes con accion sacar_y_reevaluar (no queda como decisión a mano), y la corrida automática la reinscribe al precio de las reglas cuando el canal la invite de nuevo; van aparte en eventos_en_curso.se_sacan_para_subir, con el precio de antes y el buscado. Sin solo_mostrar esa salida se manda al canal en el momento. En las co-fondeadas, las co-fondeadas automáticas y los precios competitivos el precio lo pone el canal y no se puede cambiar: no se tocan, y se dice cuánto dejan. La relámpago y la oferta del día tampoco se tocan. No toca lo armado o decidido a mano. Adentro de la campaña el canal deja de informar entre qué precios acepta: la app usa el rango de la invitación de esa publicación o el de otra publicación del producto en la misma campaña. Si no hay ninguno, nunca baja el precio sin conocer el rango: solo actúa si el precio sube y deja por lo menos 5 % de descuento, y en ese caso la saca para volver a entrar. El reajuste corre solo cuando se pide acá: ni la corrida automática ni lo_que_toca lo calculan por su cuenta, solo mandan lo que este pedido dejó anotado. Un reajuste que deja más de 20 % de descuento en un producto sin tope espera confirmación. Con solo_mostrar, devuelve en eventos_en_curso cada una con el precio de antes y el de después, sin guardar nada.'),
     desde: z.coerce.number().int().min(0).optional().describe('Cuántos productos saltear, para seguir cuando no entraron todos. Con solo_mostrar hace falta: sin guardar, la lista no avanza sola.'),
   }),
   readOnly: false,
@@ -754,6 +754,9 @@ const generate = defineTool({
       const account = await resolveAccount(ctx, args.cuenta);
       const productIds = (await resolveProducts(ctx, account, args)).slice(args.desde ?? 0);
       const started = Date.now();
+      // Antes de rearmar se vuelve a mirar la competencia y el ciclo de vida de esos productos, como en la corrida de
+      // cada hora: así el motivo de la etiqueta (por_que en get_promotions) sale de los competidores de ahora.
+      if (args.solo_mostrar !== true && productIds.length > 0) await classifyAccount(ctx.db, { accountId: account.id, productIds, apply: true });
       const done = [];
       const previews = new Map<string, ReturnType<typeof previewOut>>();
       const left: string[] = [];
@@ -769,27 +772,55 @@ const generate = defineTool({
       // Los eventos en curso, de todos los productos: lo que cambia, lo que ya está bien y lo que no se toca.
       const events = done.flatMap((r) => (r.readjust ?? []).map((x) => ({ product: r.name, ...x })));
       const changing = events.filter((x) => x.result === 'change');
+      // Las que tendrían que subir de precio: adentro de la campaña el canal solo deja bajarlo, así que salen para volver a entrar.
+      const leaving = events.filter((x) => x.result === 'leave');
       return {
         guardado: args.solo_mostrar !== true,
         ...(args.reajustar_eventos === true
           ? {
               eventos_en_curso: {
-                que_es: args.solo_mostrar === true ? 'Lo que se reajustaría. No se guardó ni se mandó nada.' : 'A las que cambian les quedó anotado el precio nuevo: la app lo manda al canal en su próxima corrida, o ahora con apply_promotion_changes, accion lo_que_toca.',
+                que_es:
+                  args.solo_mostrar === true
+                    ? 'Lo que se reajustaría. No se guardó ni se mandó nada.'
+                    : 'A las que bajan de precio les quedó anotado el precio nuevo: la app lo manda al canal en su próxima corrida, o ahora con apply_promotion_changes, accion lo_que_toca. Las que tenían que subir se sacaron de la campaña para volver a evaluarlas: la corrida automática las reinscribe al precio de las reglas cuando el canal las invite de nuevo.',
                 se_reajustan: changing.length,
                 // De esas, las que el canal no informa entre qué precios acepta: se mandan igual porque suben el precio.
                 de_esas_sin_rango_informado: changing.filter((x) => x.range === 'sin rango').length,
                 productos_con_reajuste: new Set(changing.map((x) => x.product)).size,
                 ya_estan_bien: events.filter((x) => x.result === 'same').length,
                 no_se_tocan: events.filter((x) => x.result === 'untouched').length,
+                // Adentro de una campaña el canal solo deja bajar el precio. Estas tendrían que subir: salen y vuelven a entrar.
+                ...(leaving.length > 0
+                  ? {
+                      se_sacan_para_subir: {
+                        cuantas: leaving.length,
+                        productos: new Set(leaving.map((x) => x.product)).size,
+                        que_pasa: args.solo_mostrar === true ? 'Se sacarían de la campaña para volver a evaluarlas, sin quedar como decisión a mano.' : 'Se sacaron de la campaña para volver a evaluarlas, sin quedar como decisión a mano.',
+                        ...(args.solo_mostrar === true ? {} : { sacadas: leaving.filter((x) => x.left?.ok).length, no_se_pudo_sacar: leaving.filter((x) => x.left && !x.left.ok).length }),
+                        detalle: leaving.slice(0, 300).map((x) => ({
+                          producto: x.product,
+                          publicacion: x.externalId ?? x.publicationId,
+                          campana: x.slot,
+                          tipo_de_campana: x.kind,
+                          precio_de_antes: x.before.price,
+                          rentabilidad_de_antes_pct: x.before.marginPct,
+                          precio_buscado: x.after?.price ?? null,
+                          rentabilidad_buscada_pct: x.after?.marginPct ?? x.sought.marginPct,
+                          ...(x.sought.why ? { buscada_por: TARGET_WHY_LABEL[x.sought.why] } : {}),
+                          ...(x.left ? { resultado: x.left.ok ? 'sacada' : 'no_se_pudo', ...(x.left.message ? { motivo: x.left.message } : {}) } : {}),
+                        })),
+                      },
+                    }
+                  : {}),
                 detalle: events
-                  .filter((x) => x.result !== 'same')
+                  .filter((x) => x.result !== 'same' && x.result !== 'leave')
                   .slice(0, 300)
                   .map((x) => ({
                     producto: x.product,
                     publicacion: x.externalId ?? x.publicationId,
                     campana: x.slot,
                     tipo_de_campana: x.kind,
-                    que_pasa: x.result === 'change' ? 'se le cambia el precio, sin sacarla' : 'no se toca',
+                    que_pasa: x.result === 'change' ? 'se le baja el precio, sin sacarla' : 'no se toca',
                     precio_de_antes: x.before.price,
                     rentabilidad_de_antes_pct: x.before.marginPct,
                     rentabilidad_buscada_pct: x.sought.marginPct,
@@ -870,7 +901,7 @@ const applyChanges = defineTool({
   name: 'apply_promotion_changes',
   section: ['promociones', 'subir'],
   title: 'Prender y apagar ofertas',
-  description: `Prende y apaga ofertas en el canal, por forma de cobro, cada una con su código. Sin confirmar no hace nada: devuelve la vista previa, con cada cambio, el precio para el comprador y la rentabilidad que deja. accion confirmar_descuentos_grandes: las ofertas con más de 20 % de descuento en productos sin tope de descuento, que la app no manda sola; sin confirmar las lista con su precio y su descuento (con publicaciones, solo las de esos productos), y con confirmar y los casilleros que la persona aceptó quedan por entrar. accion reintentar_cambio_de_descuento: los descuentos propios vigentes que quedaron en «no se pudo» al cambiar un descuento por otro (el canal no acepta el nuevo hasta unos segundos después de sacar el viejo), o porque eran de 5 % justo y el canal pide más de 5 %; sin confirmar dice cuántos son y de qué productos, con confirmar los vuelve a decidir y la app los manda sola, sin pasar casilleros. accion lo_que_toca: lo que el almanaque marca para hoy (las bases que empiezan o terminan, las campañas a las que ya toca entrar); con productos se limita a esos. prender: los casilleros elegidos que están por entrar, aunque todavía no sea su fecha. sacar: saca los casilleros elegidos de su oferta (si están en el canal, los saca de ahí) y quedan como sacados a mano: el almanaque no los vuelve a meter. volver_a_decidir: deshace lo sacado a mano o lo que no se pudo, y se decide de nuevo con las reglas. Los casilleros son los casillero de get_promotions. Antes de prender, la app vuelve a sacar la rentabilidad con el costo del momento: si ya no deja el piso, no entra y lo dice. Una oferta del día o una relámpago que ya empezó no se puede sacar: solo pausando la publicación. Lo que el canal rechaza queda como no se pudo, con el motivo, y no se vuelve a mandar en ninguna corrida ni con lo_que_toca: solo se reintentan solas las fallas pasajeras del canal (errores 500, demasiados pedidos, cortes de conexión). Un rechazo se vuelve a evaluar cuando cambia el precio o se rearma el almanaque del producto (generate_promotion_plan), o a mano con volver_a_decidir; antes de anotar en una campaña relee del canal su ventana de precios: si el precio de las reglas no entra en ella, o el canal no informa la ventana, no se manda y queda afuera con el motivo; y si aun así el canal pide más descuento, queda afuera sin reintentos. Trabaja varios productos a la vez; si no entran todos en una llamada, con lo_que_toca la app sigue sola hasta terminar. Manda solo lo de esta llamada: lo que haya en Por subir no se toca. ${CONFIRM} accion sacar_y_reevaluar: saca casilleros de una campaña del canal sin que quede como decisión a mano; cuando el canal vuelve a invitar a esa publicación y el precio de las reglas entra en lo que acepta la campaña, la corrida automática la vuelve a inscribir sola, sin pedir volver_a_decidir. Sirve para salir de una campaña y volver a entrar con el precio de las reglas de ahora, que adentro el canal no deja subir. No vale para el descuento propio ni para una franja puesta a mano.`,
+  description: `Prende y apaga ofertas en el canal, por forma de cobro, cada una con su código. Sin confirmar no hace nada: devuelve la vista previa, con cada cambio, el precio para el comprador y la rentabilidad que deja. accion confirmar_descuentos_grandes: las ofertas con más de 20 % de descuento en productos sin tope de descuento, que la app no manda sola; sin confirmar las lista con su precio y su descuento (con publicaciones, solo las de esos productos), y con confirmar y los casilleros que la persona aceptó quedan por entrar. accion reintentar_cambio_de_descuento: los descuentos propios vigentes que quedaron en «no se pudo» al cambiar un descuento por otro (el canal no acepta el nuevo hasta unos segundos después de sacar el viejo), o porque eran de 5 % justo y el canal pide más de 5 %; sin confirmar dice cuántos son y de qué productos, con confirmar los vuelve a decidir y la app los manda sola, sin pasar casilleros. accion lo_que_toca: lo que el almanaque marca para hoy (las bases que empiezan o terminan, las campañas a las que ya toca entrar, y los reajustes de precio que dejó anotados generate_promotion_plan con reajustar_eventos); con productos se limita a esos. En una campaña tradicional (DEAL) el precio de una publicación que ya está adentro solo se puede bajar: un reajuste figura como «bajar el precio, sin sacarla de la campaña», con el precio de antes, el nuevo y la rentabilidad que deja al precio nuevo; uno que subiría el precio no se manda (el canal lo rechaza con PRICE_GT_CURRENT) y queda en no_entraron con el motivo. prender: los casilleros elegidos que están por entrar, aunque todavía no sea su fecha. sacar: saca los casilleros elegidos de su oferta (si están en el canal, los saca de ahí) y quedan como sacados a mano: el almanaque no los vuelve a meter. volver_a_decidir: deshace lo sacado a mano o lo que no se pudo, y se decide de nuevo con las reglas. Los casilleros son los casillero de get_promotions. Antes de prender, la app vuelve a sacar la rentabilidad con el costo del momento: si ya no deja el piso, no entra y lo dice. Una oferta del día o una relámpago que ya empezó no se puede sacar: solo pausando la publicación. Lo que el canal rechaza queda como no se pudo, con el motivo, y no se vuelve a mandar en ninguna corrida ni con lo_que_toca: solo se reintentan solas las fallas pasajeras del canal (errores 500, demasiados pedidos, cortes de conexión). Un rechazo se vuelve a evaluar cuando cambia el precio o se rearma el almanaque del producto (generate_promotion_plan), o a mano con volver_a_decidir; antes de anotar en una campaña relee del canal su ventana de precios: si el precio de las reglas no entra en ella, o el canal no informa la ventana, no se manda y queda afuera con el motivo; y si aun así el canal pide más descuento, queda afuera sin reintentos. Trabaja varios productos a la vez; si no entran todos en una llamada, con lo_que_toca la app sigue sola hasta terminar. Manda solo lo de esta llamada: lo que haya en Por subir no se toca. ${CONFIRM} accion sacar_y_reevaluar: saca casilleros de una campaña del canal sin que quede como decisión a mano; cuando el canal vuelve a invitar a esa publicación y el precio de las reglas entra en lo que acepta la campaña, la corrida automática la vuelve a inscribir sola, sin pedir volver_a_decidir. Sirve para salir de una campaña y volver a entrar con el precio de las reglas de ahora, que adentro el canal no deja subir. No vale para el descuento propio ni para una franja puesta a mano.`,
   input: z.object({
     cuenta: accountArg,
     accion: z.enum(['lo_que_toca', 'prender', 'sacar', 'sacar_y_reevaluar', 'volver_a_decidir', 'reintentar_cambio_de_descuento', 'confirmar_descuentos_grandes']),

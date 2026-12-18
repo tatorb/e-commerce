@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@/generated/prisma/client';
+import { formatPrice } from '@/domain/money';
 import { decideCampaign, marginAt, OWN_DISCOUNT_RANGE, priceForMargin } from '@/domain/promo/entry';
 import { BIG_DISCOUNT_PCT, capPrice, discountOf } from '@/domain/promo/params';
 import { targetMargin, type TargetWhy } from '@/domain/promo/plan';
@@ -13,7 +14,10 @@ import { loadPromoSettings, PromoError } from './settings';
 // las reglas de ahora, tendrían otro precio. Solo calcula y deja anotado el
 // precio nuevo: lo manda la próxima corrida. Solo en las campañas donde el
 // canal deja cambiar el precio sin salir; las demás no se tocan y se dice por
-// qué. Recibe la base por parámetro para poder probarlo.
+// qué. Adentro de una campaña el canal solo deja bajar el precio: si el de las
+// reglas es más alto, la forma de cobro sale para volver a evaluarla y vuelve a
+// entrar sola, al precio de las reglas, cuando el canal la invita de nuevo.
+// Recibe la base por parámetro para poder probarlo.
 
 type Db = PrismaClient;
 
@@ -26,8 +30,11 @@ export type Readjust = {
   // El tipo de campaña, como lo llama el canal.
   type: string;
   kind: string;
-  // change: se le cambia el precio; same: ya está en el precio que toca; untouched: no se toca, con el motivo.
-  result: 'change' | 'same' | 'untouched';
+  // change: se le cambia el precio; same: ya está en el precio que toca; untouched: no se toca, con el motivo;
+  // leave: el precio que toca es más alto y adentro de la campaña el canal solo deja bajarlo: sale para volver a entrar.
+  result: 'change' | 'same' | 'untouched' | 'leave';
+  // Con leave y sin preview: si se pudo sacar del canal, y si no, por qué.
+  left?: { ok: boolean; message: string | null };
   why: string | null;
   before: { price: number | null; marginPct: number | null };
   after: { price: number; marginPct: number } | null;
@@ -41,6 +48,8 @@ export type Readjust = {
 };
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
+/** El canal rechazó un cambio de precio adentro de una campaña por ser más alto que el que ya tenía. */
+export const RISE_REFUSED = /PRICE_GT_CURRENT|greater than actual offer/i;
 const pct = (n: number) => `${round2(n).toLocaleString('es-AR')} %`;
 
 /**
@@ -49,7 +58,7 @@ const pct = (n: number) => `${round2(n).toLocaleString('es-AR')} %`;
  * mande la corrida, y la franja queda con la rentabilidad de ahora. No toca los picos, ni lo armado o decidido a
  * mano, ni los productos en Manual.
  */
-export async function readjustEvents(db: Db, args: { accountId: string; productId: string; preview?: boolean; now?: Date; targets?: Map<string, { targetMarginPct: number; why: TargetWhy; strict: boolean }> }): Promise<Readjust[]> {
+export async function readjustEvents(db: Db, args: { accountId: string; productId: string; preview?: boolean; now?: Date; userId?: string | null; targets?: Map<string, { targetMarginPct: number; why: TargetWhy; strict: boolean }> }): Promise<Readjust[]> {
   const now = args.now ?? new Date();
   const promo = await loadProductPromo(db, args.accountId, args.productId);
   if (!promo) throw new PromoError('El producto no es de esta cuenta.');
@@ -64,6 +73,10 @@ export async function readjustEvents(db: Db, args: { accountId: string; productI
     include: { items: { include: { publication: { select: { externalId: true, store: { select: { channel: { select: { kind: true } } } } } } } } },
   });
   const out: Readjust[] = [];
+  // Las que salen para subir de precio: se sacan al final, todas juntas.
+  const leaving: string[] = [];
+  const leaveWhy = (price: number, priceNow: number) =>
+    `El precio de las reglas, ${formatPrice(price)}, es más alto que el que tiene adentro, ${formatPrice(priceNow)}, y adentro de la campaña ${promo.channelName} solo deja bajarlo`;
   for (const slot of slots) {
     // La rentabilidad que busca el evento con las reglas de ahora, nunca debajo de su piso.
     // Lo que busca la base del producto si es más que la rentabilidad de los eventos. Una que ya está adentro no
@@ -125,11 +138,13 @@ export async function readjustEvents(db: Db, args: { accountId: string; productI
           out.push({ ...base, result: 'untouched', after: null, why: `${promo.channelName} no informa entre qué precios acepta y falta el costo o el precio para calcular el nuevo. No se toca.${under}` });
           continue;
         }
-        if (Math.abs(price - priceNow) < 1) {
+        // El canal ya rechazó un precio por ser más alto que el de adentro: el que tiene allá es más bajo que el que conoce la app.
+        const refused = RISE_REFUSED.test(item.lastError ?? '');
+        if (Math.abs(price - priceNow) < 1 && !refused) {
           out.push({ ...base, result: 'same', after: null, why: null });
           continue;
         }
-        if (price < priceNow) {
+        if (price < priceNow && !refused) {
           out.push({ ...base, result: 'untouched', after: null, why: `El reajuste bajaría el precio para el comprador y ${promo.channelName} no informa entre qué precios acepta: sin conocer el rango no se baja. No se toca.` });
           continue;
         }
@@ -139,9 +154,10 @@ export async function readjustEvents(db: Db, args: { accountId: string; productI
           continue;
         }
         const margin = marginAt(o.eco, price, row.channelPct, list);
-        out.push({ ...base, result: 'change', after: { price, marginPct: margin === null ? 0 : round2(margin) }, why: `${promo.channelName} no informa entre qué precios acepta esta publicación ni hay un rango de la invitación: se manda igual porque sube el precio y deja ${pct(discount)} de descuento. Si el canal lo rechaza, sigue adentro al precio anterior.`, confirm: false });
+        // Sube: adentro de la campaña el canal no lo acepta. Sale y vuelve a entrar al precio de las reglas.
+        out.push({ ...base, result: 'leave', after: { price, marginPct: margin === null ? 0 : round2(margin) }, why: `${leaveWhy(price, priceNow)}: sale de la campaña y vuelve a entrar sola, al precio de las reglas, cuando ${promo.channelName} la invite de nuevo.` });
         if (!args.preview) {
-          await db.promotionSlotItem.update({ where: { id: item.id }, data: { repriceTo: price, confirmNeeded: false, lastError: null, nextTryAt: null } });
+          leaving.push(item.id);
           changes = true;
         }
         continue;
@@ -152,8 +168,18 @@ export async function readjustEvents(db: Db, args: { accountId: string; productI
         out.push({ ...base, result: 'untouched', after: null, why: `No hay un precio que la deje en regla: ${d.text} Sigue adentro como está: la app no la saca sola.` });
         continue;
       }
-      if (priceNow !== null && Math.abs(d.price - priceNow) < 1) {
+      const refusedRise = RISE_REFUSED.test(item.lastError ?? '');
+      if (priceNow !== null && Math.abs(d.price - priceNow) < 1 && !refusedRise) {
         out.push({ ...base, result: 'same', after: null, why: null });
+        continue;
+      }
+      if (priceNow !== null && (d.price > priceNow || refusedRise)) {
+        // Sube: adentro de la campaña el canal no lo acepta. Sale y vuelve a entrar al precio de las reglas.
+        out.push({ ...base, result: 'leave', after: { price: d.price, marginPct: d.marginPct }, why: `${leaveWhy(d.price, priceNow)}: sale de la campaña y vuelve a entrar sola, al precio de las reglas, cuando ${promo.channelName} la invite de nuevo.` });
+        if (!args.preview) {
+          leaving.push(item.id);
+          changes = true;
+        }
         continue;
       }
       // Un descuento grande en un producto sin tope espera confirmación, salvo que ya se haya confirmado ese precio o uno más bajo.
@@ -166,6 +192,16 @@ export async function readjustEvents(db: Db, args: { accountId: string; productI
       }
     }
     if (changes && (Number(slot.targetMarginPct) !== target || (fresh && slot.targetWhy !== fresh.why))) await db.promotionSlot.update({ where: { id: slot.id }, data: { targetMarginPct: target, ...(fresh ? { targetWhy: fresh.why, strict: fresh.strict } : {}) } });
+  }
+  if (leaving.length > 0) {
+    // Lo mismo que sacar y volver a evaluar: no queda como decisión de una persona, y la corrida la reinscribe.
+    const { takeOut } = await import('./apply');
+    const done = await takeOut(db, { accountId: args.accountId, itemIds: leaving, why: 'el precio de las reglas es más alto que el que tenía adentro, y adentro de la campaña el canal solo deja bajarlo', userId: args.userId ?? null, now, reevaluate: true });
+    for (const r of out) {
+      if (r.result !== 'leave') continue;
+      const d = done.find((x) => x.itemId === r.itemId);
+      r.left = d ? { ok: d.ok, message: d.message } : { ok: false, message: 'No se encontró el casillero para sacarla.' };
+    }
   }
   return out;
 }

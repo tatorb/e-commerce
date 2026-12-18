@@ -315,6 +315,45 @@ describe.skipIf(!url)('promociones en la base', () => {
     expect(stale.productos).toEqual([expect.objectContaining({ producto: 'Subconjunto SP-9', por_que: 'No tiene competidores cargados.' })]);
   });
 
+  it('reajustar_eventos por MCP: lo que tendría que subir va aparte, y rearmar vuelve a mirar la competencia', async () => {
+    process.env.DATABASE_URL ??= url;
+    const { PROMO_TOOLS } = await import('@/lib/mcp/promo-tools');
+    const tool = (name: string) => PROMO_TOOLS.find((t) => t.name === name)!;
+    await db.user.create({ data: { id: 'u1', name: 'Persona', email: 'persona@example.com' } });
+    const ctx = { db, userId: 'u1', access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const run = async (name: string, args: Record<string, unknown>): Promise<any> => tool(name).run(ctx, tool(name).input.parse(args));
+    await savePromoSettings(db, { accountId, userId: null, healthyMarginPct: 20, floorMarginPct: 10 });
+    await setPromoTags(db, { accountId, productIds: [productId], change: { lifecycle: 'MATURE' }, userId: null });
+    // La forma sin cuotas de la STD ya está adentro de NAVIDAD, tradicional, a un precio que deja 10 %.
+    const at10 = priceForMargin(eco(0, listOf(0)), 10)!;
+    await db.channelPromotionItem.create({
+      data: { publicationId: ids.MLA100, group: 'DEAL:NAV', ref: JSON.stringify(['DEAL', 'NAV', null]), type: 'DEAL', name: 'NAVIDAD', kind: 'Campaña tradicional', status: 'active', join: null, start: day(-1), finish: day(10), price: at10, listPrice: listOf(0), minPrice: 1000, maxPrice: listOf(0) - 1 },
+    });
+    await run('generate_promotion_plan', { cuenta: 'prueba', publicaciones: [ids.MLA100] });
+    const shown = await run('generate_promotion_plan', { cuenta: 'prueba', publicaciones: [ids.MLA100], solo_mostrar: true, reajustar_eventos: 'true' });
+    expect(shown.guardado).toBe(false);
+    expect(shown.eventos_en_curso).toMatchObject({ se_reajustan: 0, se_sacan_para_subir: { cuantas: 1, productos: 1, que_pasa: expect.stringContaining('Se sacarían') } });
+    const row = shown.eventos_en_curso.se_sacan_para_subir.detalle[0];
+    expect(row).toMatchObject({ publicacion: 'MLA100', campana: 'NAVIDAD', precio_de_antes: at10 });
+    expect(row.precio_buscado).toBeGreaterThan(at10);
+    expect(row.rentabilidad_buscada_pct).toBeGreaterThan(row.rentabilidad_de_antes_pct);
+    expect(row.resultado).toBeUndefined();
+    // No va mezclada con los reajustes, y no se tocó nada.
+    expect(shown.eventos_en_curso.detalle.filter((d: { publicacion: string }) => d.publicacion === 'MLA100')).toEqual([]);
+    expect(await db.promotionSlotItem.findFirstOrThrow({ where: { publicationId: ids.MLA100, slot: { group: 'DEAL:NAV' } } })).toMatchObject({ state: 'ON', repriceTo: null });
+
+    // El motivo de la etiqueta de competencia sale de los competidores de ahora: cambia el competidor, se rearma y cambia.
+    const competitor = await db.competitorListing.create({ data: { publicationId: ids.MLA100, title: 'El más barato', listPrice: Math.round(listOf(0) * 0.5), position: 0 } });
+    await run('generate_promotion_plan', { cuenta: 'prueba', publicaciones: [ids.MLA100] });
+    const before = (await run('get_promotions', { cuenta: 'prueba', publicacion: ids.MLA100 })).por_que.competition;
+    expect(before).toContain('50 % por debajo');
+    await db.competitorListing.update({ where: { id: competitor.id }, data: { listPrice: Math.round(listOf(0) * 0.9) } });
+    await run('generate_promotion_plan', { cuenta: 'prueba', publicaciones: [ids.MLA100] });
+    const after = (await run('get_promotions', { cuenta: 'prueba', publicacion: ids.MLA100 })).por_que.competition;
+    expect(after).toContain('10 % por debajo');
+  }, 60_000);
+
   it('la regla mira todos los productos con publicaciones, en Manual o en Automático, y al que no puede clasificar lo lista con el motivo', async () => {
     process.env.DATABASE_URL ??= url;
     const { PROMO_TOOLS } = await import('@/lib/mcp/promo-tools');

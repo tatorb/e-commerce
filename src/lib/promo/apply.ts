@@ -145,6 +145,7 @@ export async function dueActions(
     for (const r of rows) stillIn.add(`${r.publicationId}:${r.group}`);
   }
   const out: DueAction[] = [];
+  const repriceGroup = new Map<string, string | null>();
   // El descuento propio que le toca ahora a cada publicación: si empieza uno, el que termina no hace falta apagarlo.
   // Uno que espera confirmación no cuenta: mientras nadie lo confirme no entra, y el anterior se apaga en su fecha.
   const ownStarting = new Set(items.filter((i) => i.slot.kind === 'OWN_DISCOUNT' && i.state === 'PLANNED' && !i.confirmNeeded && !i.slot.cancelled && i.slot.start <= now && i.slot.finish > now).map((i) => i.publicationId));
@@ -172,7 +173,9 @@ export async function dueActions(
       // Un evento en curso al que hay que cambiarle el precio. Uno grande espera que una persona lo confirme.
       if (i.confirmNeeded) continue;
       if (i.nextTryAt && i.nextTryAt > now && !args.force) continue;
-      out.push({ ...actionOf(i, 'ON', now), current: true, reprice: true, price: num(i.repriceTo), repriceFrom: num(i.price) });
+      // La rentabilidad guardada es la del precio de antes: la del precio nuevo se calcula abajo.
+      out.push({ ...actionOf(i, 'ON', now), current: true, reprice: true, price: num(i.repriceTo), repriceFrom: num(i.price), marginPct: null });
+      repriceGroup.set(i.id, s.group);
     } else if (takenDown(i) && s.finish > now) {
       // Quedó bajo el piso, pasando el tope o con precio lleno: se saca del canal sin esperar a que termine la franja.
       if (i.nextTryAt && i.nextTryAt > now && !args.force) continue;
@@ -186,6 +189,17 @@ export async function dueActions(
       if (s.kind === 'OWN_DISCOUNT' && ownStarting.has(i.publicationId)) continue;
       out.push(actionOf(i, 'OFF', now));
     }
+  }
+  // Un reajuste muestra lo que deja al precio nuevo, con el costo y el cargo de ahora: lo mismo que queda al mandarlo.
+  const promos = new Map<string, ProductPromo | null>();
+  for (const a of out) {
+    if (!a.reprice || a.price === null) continue;
+    if (!promos.has(a.productId)) promos.set(a.productId, await loadProductPromo(db, args.accountId, a.productId));
+    const promo = promos.get(a.productId);
+    const option = promo?.options.find((o) => o.publicationId === a.publicationId);
+    const invite = promo?.campaigns.find((c) => c.group === repriceGroup.get(a.itemId) && c.publicationId === a.publicationId);
+    const margin = option ? marginAt(option.eco, a.price, invite?.channelPct ?? null, invite?.listPrice ?? option.eco.listPrice) : null;
+    a.marginPct = margin === null ? null : Math.round(margin * 100) / 100;
   }
   // Primero los picos: duran horas y son lo que más apura.
   // Después lo vigente hoy, y al final las campañas a las que se entra por adelantado.
@@ -283,6 +297,14 @@ export async function applyDue(
       if (item.repriceTo === null || item.confirmNeeded || (item.state !== 'ON' && item.state !== 'SCHEDULED')) return;
       const price = Number(item.repriceTo);
       const before = num(item.price);
+      if (before !== null && price > before + 1) {
+        // Adentro de una campaña el canal solo deja bajar el precio: uno más alto lo rechaza siempre. No se manda.
+        const text = `No se mandó el reajuste de ${a.name} a ${formatPrice(price)}: es más alto que el precio que tiene adentro, ${formatPrice(before)}, y adentro de la campaña el canal solo deja bajarlo (PRICE_GT_CURRENT). Para subirlo, sale y vuelve a entrar: generate_promotion_plan con reajustar_eventos.`;
+        await db.promotionSlotItem.update({ where: { id: item.id }, data: { repriceTo: null, lastError: text, nextTryAt: null } });
+        await log(db, { ...ctx, publicationId: a.publicationId, slotItemId: item.id, kind: 'SKIP', text, auto: args.auto });
+        result.skipped.push({ itemId: a.itemId, publicationId: a.publicationId, externalId: a.externalId, name: a.name, why: text });
+        return;
+      }
       await sleep(pause);
       let error: string | null;
       try {
@@ -503,7 +525,7 @@ export async function takeOut(db: Db, args: { accountId: string; itemIds: string
       out.push({ ...act, ok: false, message: error, state: item.state as ItemState });
       continue;
     }
-    await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: 'OUT', reason: args.reevaluate ? 'REEVALUATE' : 'MANUAL', reasonText: text, endedAt: inChannel ? now : null, nextTryAt: null, repriceTo: null } });
+    await db.promotionSlotItem.update({ where: { id: item.id }, data: { state: 'OUT', reason: args.reevaluate ? 'REEVALUATE' : 'MANUAL', reasonText: text, endedAt: inChannel ? now : null, nextTryAt: null, repriceTo: null, ...(args.reevaluate ? { lastError: null } : {}) } });
     await log(db, { accountId: args.accountId, publicationId: item.publicationId, slotItemId: item.id, kind: 'OFF', text: `${inChannel ? 'Se sacó' : 'No va a entrar'}: ${act.name}. ${text}`, auto: false, userId: args.userId });
     out.push({ ...act, ok: true, message: null, state: 'OUT' });
   }
