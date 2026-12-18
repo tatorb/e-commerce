@@ -308,6 +308,40 @@ function addMonths(day: string, n: number): string {
   return new Date(Date.UTC(y, m - 1 + n, 1)).toISOString().slice(0, 10);
 }
 
+// ───────────────────────────── La curva de ventas ─────────────────────────────
+
+export type SalesPoint = { key: string; label: string; sold: number; count: number };
+
+/** Los tramos de un período para la curva: un punto por día, o por mes si son más de tres meses. */
+export function periodBuckets(period: Pick<Period, 'fromDay' | 'toDay'>): { key: string; label: string }[] {
+  const days = Math.round((Date.parse(`${period.toDay}T00:00:00Z`) - Date.parse(`${period.fromDay}T00:00:00Z`)) / 86_400_000) + 1;
+  const out: { key: string; label: string }[] = [];
+  if (days > 92) {
+    for (let m = `${period.fromDay.slice(0, 7)}-01`; m <= period.toDay; m = addMonths(m, 1)) out.push({ key: m.slice(0, 7), label: `${m.slice(5, 7)}/${m.slice(0, 4)}` });
+    return out;
+  }
+  for (let i = 0; i < days; i++) {
+    const day = addDays(period.fromDay, i);
+    out.push({ key: day, label: `${day.slice(8, 10)}/${day.slice(5, 7)}` });
+  }
+  return out;
+}
+
+/** Lo vendido en cada tramo del período: las ventas pagadas, como la cifra «Vendido». Los días sin ventas van en 0. */
+export function salesCurve(period: Pick<Period, 'fromDay' | 'toDay'>, rows: { day: string; state: string; sold: number }[]): SalesPoint[] {
+  const buckets = periodBuckets(period);
+  const monthly = buckets[0]?.key.length === 7;
+  const points = new Map(buckets.map((b) => [b.key, { ...b, sold: 0, count: 0 }]));
+  for (const r of rows) {
+    if (r.state === 'CANCELLED' || r.state === 'PENDING') continue;
+    const p = points.get(monthly ? r.day.slice(0, 7) : r.day);
+    if (!p) continue;
+    p.sold += r.sold;
+    p.count++;
+  }
+  return [...points.values()];
+}
+
 /** "27/10/2026". */
 export const dayText = (day: string) => day.split('-').reverse().join('/');
 

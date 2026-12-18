@@ -19,7 +19,10 @@ import {
   type SaleMoney,
   type SaleParams,
   type SalesSummary,
+  salesCurve,
+  type SalesPoint,
 } from '@/domain/sales';
+import { dayIn } from '@/domain/tasks';
 import { HISTORY_DAYS, parseLines, parsePayments, type SaleLineRow } from './read';
 
 // Lo que muestran las pantallas de Ventas y lo que ve Claude: la lista con sus
@@ -305,6 +308,13 @@ export async function listSales(db: Db, accountId: string, f: SalesFilters) {
 export async function salesSummary(db: Db, accountId: string, f: SalesFilters): Promise<SalesSummary> {
   const all = await db.sale.findMany({ where: where(accountId, f), select: ROW_SELECT });
   return summaryOf(await shape(db, accountId, all, await saleParams(db, accountId)));
+}
+
+/** Lo mismo, con lo vendido en cada día del período, para la curva. */
+export async function salesSummaryByDay(db: Db, accountId: string, f: SalesFilters & { period: Period }, timeZone: string): Promise<{ summary: SalesSummary; curve: SalesPoint[] }> {
+  const all = await db.sale.findMany({ where: where(accountId, f), select: ROW_SELECT });
+  const rows = await shape(db, accountId, all, await saleParams(db, accountId));
+  return { summary: summaryOf(rows), curve: salesCurve(f.period, rows.map((r) => ({ day: dayIn(r.orderedAt, timeZone), state: r.state, sold: r.money.sold }))) };
 }
 
 function summaryOf(rows: SaleRow[]): SalesSummary {

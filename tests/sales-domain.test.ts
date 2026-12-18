@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { mercadolibreSalesLedger, parsePaymentMoney, parseSaleRecord, parseShipment } from '@/channels/mercadolibre/sales';
-import { cashFlow, dispatchUrgency, parsePeriod, saleCost, saleMoney, splitShipping, summarize, type SaleParams } from '@/domain/sales';
+import { cashFlow, dispatchUrgency, parsePeriod, periodBuckets, salesCurve, saleCost, saleMoney, splitShipping, summarize, type SaleParams } from '@/domain/sales';
 
 // Las cuentas de Ventas y lo que se entiende de Mercado Libre, sin base de datos. Datos inventados.
 
@@ -190,5 +190,30 @@ describe('la plata, los períodos y los envíos', () => {
     expect(dispatchUrgency(new Date('2026-10-31T22:00:00.000Z'), now, tz)).toBe('today');
     expect(dispatchUrgency(new Date('2026-11-01T14:00:00.000Z'), now, tz)).toBe('later');
     expect(dispatchUrgency(null, now, tz)).toBeNull();
+  });
+
+  it('la curva: lo vendido en cada día del período, sin las canceladas ni las sin pagar, y por mes si es largo', () => {
+    const week = { fromDay: '2026-12-08', toDay: '2026-12-10' };
+    const curve = salesCurve(week, [
+      { day: '2026-12-08', state: 'PAID', sold: 100 },
+      { day: '2026-12-08', state: 'PAID', sold: 50 },
+      { day: '2026-12-10', state: 'CANCELLED', sold: 999 },
+      { day: '2026-12-10', state: 'PENDING', sold: 999 },
+      { day: '2026-12-10', state: 'PAID', sold: 30 },
+      // De otro día: no entra.
+      { day: '2026-12-11', state: 'PAID', sold: 999 },
+    ]);
+    // Los días sin ventas van en 0, así la curva no saltea días.
+    expect(curve).toEqual([
+      { key: '2026-12-08', label: '08/12', sold: 150, count: 2 },
+      { key: '2026-12-09', label: '09/12', sold: 0, count: 0 },
+      { key: '2026-12-10', label: '10/12', sold: 30, count: 1 },
+    ]);
+    // Más de tres meses: un punto por mes.
+    const year = { fromDay: '2025-12-18', toDay: '2026-12-17' };
+    expect(periodBuckets(year)).toHaveLength(13);
+    expect(periodBuckets(year)[0]).toEqual({ key: '2025-12', label: '12/2025' });
+    expect(salesCurve(year, [{ day: '2026-03-05', state: 'PAID', sold: 10 }, { day: '2026-03-28', state: 'PAID', sold: 5 }]).find((p) => p.key === '2026-03')).toMatchObject({ sold: 15, count: 2 });
+    expect(periodBuckets({ fromDay: '2026-12-17', toDay: '2026-12-17' })).toEqual([{ key: '2026-12-17', label: '17/12' }]);
   });
 });

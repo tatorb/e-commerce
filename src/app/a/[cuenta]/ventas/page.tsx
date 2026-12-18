@@ -6,11 +6,12 @@ import { Card } from '@/components/ui/card';
 import { Figure, money, PeriodPicker, ReaderNotice, SaleLine, SalesHeader } from '@/components/sales/SalesParts';
 import { amountChange, countChange } from '@/domain/performance';
 import { parsePeriod, previousPeriod } from '@/domain/sales';
+import { SalesCurve } from '@/components/sales/SalesCurve';
 import { formatPercent } from '@/domain/money';
 import { accountForTitle, requireAccount } from '@/lib/auth/account';
 import { prisma } from '@/lib/db';
 import { plural } from '@/lib/format';
-import { dispatchDueCount, listSales, parseSaleFilter, parseShipFilter, readerStatus, SALE_FILTERS, salesSummary, SHIP_FILTERS } from '@/lib/sales/queries';
+import { dispatchDueCount, listSales, parseSaleFilter, parseShipFilter, readerStatus, SALE_FILTERS, salesSummaryByDay, SHIP_FILTERS } from '@/lib/sales/queries';
 import { cn } from '@/lib/utils/cn';
 
 // Ventas: la lista de las ventas de la cuenta en un período, con filtros por
@@ -38,12 +39,15 @@ export default async function SalesPage({ params, searchParams }: { params: Prom
   const page = Math.max(1, Number(search.pagina) || 1);
   // El período anterior, con los mismos filtros, para comparar lo que suma.
   const before = previousPeriod(period, tz);
-  const [list, status, due, was] = await Promise.all([
+  const [list, status, due, before1, now1] = await Promise.all([
     listSales(prisma, account.id, { period, state, ship, q, page }),
     readerStatus(prisma, account.id),
     dispatchDueCount(prisma, account.id, now, tz),
-    salesSummary(prisma, account.id, { period: before, state, ship, q }),
+    salesSummaryByDay(prisma, account.id, { period: before, state, ship, q }, tz),
+    // Lo vendido en cada día del período, para la curva.
+    salesSummaryByDay(prisma, account.id, { period, state, ship, q }, tz),
   ]);
+  const was = before1.summary;
   const s = list.summary;
   const keepPeriod = { periodo: period.key === 'fechas' ? undefined : period.key, desde: period.key === 'fechas' ? period.fromDay : undefined, hasta: period.key === 'fechas' ? period.toDay : undefined };
   const keep = { ...keepPeriod, estado: state === 'todas' ? undefined : state, envio: ship === 'todos' ? undefined : ship, q: q || undefined };
@@ -104,6 +108,10 @@ export default async function SalesPage({ params, searchParams }: { params: Prom
           />
         </Card>
         <p className="-mt-2 text-xs text-muted-foreground">Cada cifra se compara con el período anterior: {before.label.toLowerCase()}.</p>
+
+        <Card className="p-4">
+          <SalesCurve current={now1.curve} previous={before1.curve} label={period.label} previousLabel={`Período anterior, ${before.label.toLowerCase()}`} />
+        </Card>
 
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex flex-wrap gap-1.5">
