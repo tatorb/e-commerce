@@ -808,6 +808,37 @@ describe.skipIf(!url)('herramientas de escritura', () => {
     expect(await db.activityLog.count({ where: { summary: 'Cargó el paso Información', publicationId: kit.id } })).toBe(1);
   });
 
+  it('save_information_batch: content trae la lista como el texto de un archivo JSON, en vez de productos', async () => {
+    const kit = await db.publication.findFirstOrThrow({ where: { externalId: 'MLA1110001' }, select: { productId: true } });
+    const list = [
+      { publicacion: 'MLA1110001', contenido_del_kit: '1 placa y 1 disco', lo_que_sabe_la_tienda: 'x'.repeat(8000) },
+      { publicacion: 'MLA2220002', ficha_tecnica: [{ nombre: 'Largo', valor: '10 cm' }] },
+    ];
+    // Valida igual que con productos, con la misma respuesta corta, y no guarda.
+    const checked = await call('save_information_batch', { solo_validar: true, content: JSON.stringify({ productos: list }) });
+    expect(checked.isError).toBe(false);
+    expect(checked.data.resumen).toBe('2 sin errores, 0 con errores. No se guardó nada.');
+    expect(checked.data.productos.map((x: { publicacion: string; valido: boolean; secciones: string[] }) => [x.publicacion, x.valido, x.secciones])).toEqual([
+      ['MLA1110001', true, ['contenido_del_kit', 'lo_que_sabe_la_tienda']],
+      ['MLA2220002', true, ['ficha_tecnica']],
+    ]);
+    expect(checked.text.length).toBeLessThan(600);
+    expect((await db.product.findUniqueOrThrow({ where: { id: kit.productId } })).kitContents).toBeNull();
+    // La lista sola también vale, y guarda.
+    const saved = await call('save_information_batch', { content: JSON.stringify(list) });
+    expect(saved.data.resumen).toBe('2 guardados, 0 con errores.');
+    expect((await db.product.findUniqueOrThrow({ where: { id: kit.productId } })).kitContents).toBe('1 placa y 1 disco');
+    // Uno de los dos, no ambos ni ninguno.
+    expect((await call('save_information_batch', { productos: list, content: JSON.stringify(list) })).text).toBe('Mandá productos o content, no los dos.');
+    expect((await call('save_information_batch', { solo_validar: true })).text).toContain('Faltan los productos');
+    // Lo que no se puede leer dice por qué.
+    expect((await call('save_information_batch', { content: '[{"publicacion": "MLA1"' })).text).toContain('content no es un JSON válido');
+    expect((await call('save_information_batch', { content: '{"otra_cosa": 1}' })).text).toContain('tiene que ser la lista de productos');
+    expect((await call('save_information_batch', { content: JSON.stringify([{ contenido_del_kit: 'sin publicación' }]) })).text).toContain('productos.0.publicacion');
+    expect((await call('save_information_batch', { content: '[]' })).text).toContain('No trae ningún producto');
+    expect((await call('save_information_batch', { content: JSON.stringify([{ publicacion: 'MLA1110001', lo_que_sabe_la_tienda: 'x'.repeat(70_000) }]) })).text).toContain('puede tener hasta 64 KB');
+  });
+
   it('copy_publication_data: copia lo elegido desde otra del mismo producto', async () => {
     await call('save_competitors', {
       publicacion: 'MLA1110001',

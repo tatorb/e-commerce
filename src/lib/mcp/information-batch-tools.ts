@@ -15,6 +15,8 @@ import { WRITE_TOOLS } from './write-tools';
 // deshace, así la revisión es la misma que al guardar.
 
 const MAX_PRODUCTS = 25;
+// Lo más que puede pesar el archivo que viene en content.
+const MAX_CONTENT_BYTES = 64 * 1024;
 // Cuánto dura una vuelta: lo que no entra, vuelve en quedan.
 const TOTAL_MS = 38_000;
 const PRODUCT_MS = 30_000;
@@ -60,6 +62,25 @@ const productInput = z.object({
 });
 
 type ProductInput = z.infer<typeof productInput>;
+
+const productList = z.array(productInput).min(1, 'No trae ningún producto.').max(MAX_PRODUCTS, `Son más de ${MAX_PRODUCTS} productos: mandalos en tandas.`);
+
+/** Los productos que vienen en content: el texto de un archivo JSON con la lista, sola o en { productos: [...] }. */
+function productsFromContent(text: string): ProductInput[] {
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes > MAX_CONTENT_BYTES) throw new McpToolError(`content pesa ${Math.ceil(bytes / 1024)} KB y puede tener hasta 64 KB: mandá menos productos por llamada.`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    throw new McpToolError(`content no es un JSON válido: ${e instanceof Error ? e.message.slice(0, 200) : 'no se pudo leer'}. Tiene que ser la lista de productos, sola o como { "productos": [...] }.`);
+  }
+  const list = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as { productos?: unknown }).productos : parsed;
+  if (!Array.isArray(list)) throw new McpToolError('content tiene que ser la lista de productos, sola o como { "productos": [...] }.');
+  const checked = productList.safeParse(list);
+  if (!checked.success) throw new McpToolError(`content: ${checked.error.issues.slice(0, 8).map((i) => (i.path.length > 0 ? `productos.${i.path.join('.')}: ${i.message}` : i.message)).join('; ')}`);
+  return checked.data;
+}
 
 /** La lista puede venir escrita, como el contenido de un archivo JSON: la lista sola o { productos: [...] }. */
 function asProducts(raw: unknown): unknown {
@@ -140,11 +161,15 @@ const batchTool = defineTool({
   section: ['pipeline', 'productos'],
   title: 'Cargar el paso Información de varios productos',
   description:
-    'Carga el paso Información de hasta 25 productos en una sola llamada. De cada producto va una publicación y las secciones que se quieran guardar; lo que no viene queda como está. ficha (línea, origen, garantía en texto, medidas y compatibilidades, que reemplazan la lista entera, como update_product_info), ficha_tecnica (cambia o suma dato por dato), contenido_del_kit, fabricante (sitio, pagina_del_producto, texto), lo_que_sabe_la_tienda, aclaraciones_para_imagenes, datos_de_catalogo (categoria y valores, como save_catalog_data), competencia (reemplaza la lista, como save_competitors), preguntas_competencia, dolores y objeciones (se agregan), garantia_canal (tipo, tiempo y unidad, como set_warranty: queda en Por subir) y nota (una nota del equipo). Cada sección se guarda con las mismas reglas que su herramienta suelta y queda igual en el registro. Cada producto se guarda entero o no se guarda: si una sección tiene un error (un tipo o una marca que no está en la lista, una opción que el campo del canal no tiene, una publicación que no existe), ese producto no se guarda y los demás sí. Con solo_validar revisa todo con esas mismas reglas y no guarda nada; la nota ahí no se escribe. productos acepta la lista o el texto de un archivo JSON con la lista (sola o en { "productos": [...] }). La respuesta es corta, una línea por producto: publicación, número de pieza, guardado, secciones guardadas, errores y el puntaje de antes y de después; no devuelve los textos ni los campos del formulario. Si no llega a todos en una vuelta, devuelve quedan con las publicaciones que faltan: se llama de nuevo con esos productos. No sube nada al canal.',
+    'Carga el paso Información de hasta 25 productos en una sola llamada. De cada producto va una publicación y las secciones que se quieran guardar; lo que no viene queda como está. ficha (línea, origen, garantía en texto, medidas y compatibilidades, que reemplazan la lista entera, como update_product_info), ficha_tecnica (cambia o suma dato por dato), contenido_del_kit, fabricante (sitio, pagina_del_producto, texto), lo_que_sabe_la_tienda, aclaraciones_para_imagenes, datos_de_catalogo (categoria y valores, como save_catalog_data), competencia (reemplaza la lista, como save_competitors), preguntas_competencia, dolores y objeciones (se agregan), garantia_canal (tipo, tiempo y unidad, como set_warranty: queda en Por subir) y nota (una nota del equipo). Cada sección se guarda con las mismas reglas que su herramienta suelta y queda igual en el registro. Cada producto se guarda entero o no se guarda: si una sección tiene un error (un tipo o una marca que no está en la lista, una opción que el campo del canal no tiene, una publicación que no existe), ese producto no se guarda y los demás sí. Con solo_validar revisa todo con esas mismas reglas y no guarda nada; la nota ahí no se escribe. Los productos van en productos, como lista, o en content, como el texto de un archivo JSON con la lista (sola o en { "productos": [...] }), hasta 64 KB: uno de los dos, no ambos. Con content se puede mandar el archivo entero por su referencia, sin escribir el JSON en la llamada, y se valida y se guarda igual. La respuesta es corta, una línea por producto: publicación, número de pieza, guardado, secciones guardadas, errores y el puntaje de antes y de después; no devuelve los textos ni los campos del formulario. Si no llega a todos en una vuelta, devuelve quedan con las publicaciones que faltan: se llama de nuevo con esos productos. No sube nada al canal.',
   input: z.object({
     cuenta: accountArg,
     solo_validar: z.preprocess((v) => (v === 'true' ? true : v === 'false' ? false : v), z.boolean().default(false)).describe('true: revisa todo y no guarda nada.'),
-    productos: z.preprocess(asProducts, z.array(productInput).min(1).max(MAX_PRODUCTS)).describe('Hasta 25 productos. La lista, o el texto de un archivo JSON con la lista.'),
+    productos: z.preprocess(asProducts, productList.optional()).describe('Hasta 25 productos, como lista. O content, no los dos.'),
+    content: z
+      .string()
+      .optional()
+      .describe('En vez de productos: el texto de un archivo JSON con la lista de productos, sola o como { "productos": [...] }, hasta 64 KB. Sirve para mandar el archivo entero sin escribirlo en la llamada. O productos, no los dos.'),
   }),
   readOnly: false,
   destructive: true,
@@ -152,12 +177,15 @@ const batchTool = defineTool({
   async run(ctx, args) {
     const account = await resolveAccount(ctx, args.cuenta);
     const started = Date.now();
-    const found = await findPublications(ctx.db, account.id, args.productos.map((p) => p.publicacion));
+    if (args.productos && args.content !== undefined) throw new McpToolError('Mandá productos o content, no los dos.');
+    const products = args.content !== undefined ? productsFromContent(args.content) : args.productos;
+    if (!products) throw new McpToolError('Faltan los productos: mandalos en productos, como lista, o en content, como el texto de un archivo JSON.');
+    const found = await findPublications(ctx.db, account.id, products.map((p) => p.publicacion));
     const missing = new Map(found.missing.map((m) => [m.publicacion, m.motivo]));
     const rows: Record<string, unknown>[] = [];
     const left: string[] = [];
     const seen = new Set<string>();
-    for (const p of args.productos) {
+    for (const p of products) {
       const code = p.publicacion.trim();
       const id = found.byRef.get(code);
       if (!id) {

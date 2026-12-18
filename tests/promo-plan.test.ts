@@ -25,7 +25,8 @@ const listOf = (plan: (typeof PLANS)[number]) => priceForMargin(eco(plan), 30)!;
 
 describe.skipIf(!url)('promociones en la base', () => {
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: url! }), transactionOptions: TRANSACTION_OPTIONS });
-  const now = new Date('2026-12-01T15:00:00Z');
+  // Relativa al día en que corre: las herramientas usan la fecha de hoy, y con una fecha fija las campañas «en 20 días» un día pasan a estar por empezar.
+  const now = new Date(`${new Date().toISOString().slice(0, 10)}T15:00:00Z`);
   const day = (n: number) => new Date(now.getTime() + n * 86_400_000);
   let accountId = '';
   let productId = '';
