@@ -1391,6 +1391,21 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       expect((await db.channelSync.findUniqueOrThrow({ where: { id: run!.id } })).ids).toEqual([]);
     });
 
+    it('de la que está en revisión se lee qué pide corregir Mercado Libre, y si no lo informa, lo dice', async () => {
+      const pub = await db.publication.create({ data: { productId, storeId, externalId: 'MLA1', title: 'Kit Embrague Ford Ka' } });
+      Object.assign(items.MLA1, { status: 'under_review', sub: ['waiting_for_patch'], infractions: [{ related_item_id: 'MLA1', date_created: '2026-12-14T10:00:00Z', reason: 'La foto de portada tiene texto', remedy: 'Subí una portada sin texto' }] });
+      await readAll();
+      const read = await db.channelCopy.findUniqueOrThrow({ where: { publicationId: pub.id } });
+      expect(read).toMatchObject({ status: 'UNDER_REVIEW', statusNeedsFix: true, closedByChannel: false });
+      expect(read.statusReason).toBe(
+        'Mercado Libre pide corregir datos para volver a activarla. Código de Mercado Libre: waiting_for_patch. Qué hay que corregir, según Mercado Libre: La foto de portada tiene texto. Cómo se resuelve, según Mercado Libre: Subí una portada sin texto.',
+      );
+      // Sin moderación informada: lo dice, no inventa.
+      delete items.MLA1.infractions;
+      await readAll();
+      expect((await db.channelCopy.findUniqueOrThrow({ where: { publicationId: pub.id } })).statusReason).toContain('Mercado Libre no informa por la API qué hay que corregir');
+    });
+
     it('la que Mercado Libre finalizó por sus políticas se lee como finalizada por el canal, con su motivo; no se republica y se puede eliminar', async () => {
       const { deleteInChannel, deletePlan } = await import('@/lib/channel-status');
       const pub = await db.publication.create({ data: { productId, storeId, externalId: 'MLA1', title: 'Kit Embrague Ford Ka' } });
@@ -1732,6 +1747,29 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       expect(again.family).toMatchObject({ joined: true, variantName: 'Medidas', members: [expect.objectContaining({ externalId: 'MLA901', familyId: 'FAM-MLA900' })] });
       expect(again.warnings.join(' ')).toContain('se usa el del canal');
       expect(again.warnings.join(' ')).not.toContain('no quedó en la misma familia');
+    });
+
+    it('el valor de la medida nueva se escribe como el de las publicadas: al lado de «-060» va «-030»', async () => {
+      await db.productVariant.updateMany({ where: { productId, measure: '0,50' }, data: { sku: 'RECHAZAR' } });
+      const pub = await db.publication.create({ data: { productId, storeId, title: 'Subconjunto Peugeot 1.6 SP-413', channelStatus: 'UNPUBLISHED' } });
+      await withPackage(pub.id);
+      await saveMedia(db, { accountId, publicationId: pub.id, refs: [{ kind: 'asset', url: 'https://otra/foto.jpg' }] });
+      const rejected = 'sku:RECHAZAR medida:0.50';
+      await createInChannel(db, { accountId, publicationId: pub.id, price: 80000, quantities: { [std]: 2, [rejected]: 5 }, listingType: 'clasica', userId: null });
+      // En el canal la publicada tiene la medida sin separador, con el cero adelante.
+      items.MLA900.attributes = (items.MLA900.attributes as { name?: string }[]).map((a) => (a.name === 'Medida' ? { name: 'Medida', value_name: '-060' } : a));
+      const other = await db.publication.findFirstOrThrow({ where: { productId, variantKey: rejected } });
+      await db.productVariant.updateMany({ where: { productId, measure: '0,50' }, data: { sku: 'SP-414', measure: '-0,30' } });
+      const key = (await db.productVariant.findFirstOrThrow({ where: { productId, sku: 'SP-414' } }));
+      const { measuresOf } = await import('@/lib/media');
+      const newKey = measuresOf([key])[0].key;
+      await db.publication.update({ where: { id: other.id }, data: { variantKey: newKey } });
+      const info = await createChecks(db, { accountId, publicationId: other.id });
+      expect(info.familyShape).toMatchObject({ source: 'canal', variantName: 'Medida', values: { [newKey]: '-030' } });
+      calls.length = 0;
+      await createInChannel(db, { accountId, publicationId: other.id, price: 80000, quantities: { [newKey]: 5 }, listingType: 'clasica', userId: null });
+      const post = calls.find((c) => c.path === '/items')!.body as { attributes: object[] };
+      expect(post.attributes).toEqual(expect.arrayContaining([{ name: 'Medida', value_name: '-030' }]));
     });
 
     it('si la medida nueva queda en otra familia del canal, lo dice en avisos', async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { channelStatusLabel, needsReactivation, statusActions, statusConfirm, statusHelp } from '@/domain/channel-status';
-import { moderationReasonOf, parseItem } from '@/channels/mercadolibre/listings';
+import { moderationReasonOf, parseItem, reviewDetailOf } from '@/channels/mercadolibre/listings';
 
 // Los estados de una publicación en el canal y lo que se puede hacer en cada uno.
 
@@ -80,6 +80,18 @@ describe('los estados en el canal', () => {
     expect(moderationReasonOf({ infractions: [{ related_item_id: 'MLA2', reason: 'De otra' }] }, 'MLA1')).toBeNull();
     expect(moderationReasonOf(null, 'MLA1')).toBeNull();
     expect(moderationReasonOf({ message: 'not found' }, 'MLA1')).toBeNull();
+  });
+
+  it('en revisión: el código del motivo, qué hay que corregir y las marcas de calidad', () => {
+    const item = { status: 'under_review', sub_status: ['waiting_for_patch'], tags: ['incomplete_technical_specs', 'good_quality_picture'] };
+    expect(reviewDetailOf(item, 'El título nombra una marca que no es la del producto.', true)).toBe(
+      'Mercado Libre pide corregir datos para volver a activarla. Código de Mercado Libre: waiting_for_patch. Qué hay que corregir, según Mercado Libre: El título nombra una marca que no es la del producto. Marcas de Mercado Libre: le faltan datos de la ficha técnica.',
+    );
+    // Si Mercado Libre no dice qué corregir, no se inventa: se avisa.
+    expect(reviewDetailOf({ status: 'under_review', sub_status: ['waiting_for_patch'] }, null, true)).toBe(
+      'Mercado Libre pide corregir datos para volver a activarla. Código de Mercado Libre: waiting_for_patch. Mercado Libre no informa por la API qué hay que corregir: se ve en su panel.',
+    );
+    expect(reviewDetailOf({ status: 'under_review', sub_status: [] }, null, false)).toBe('Mercado Libre no informa por la API qué hay que corregir: se ve en su panel.');
   });
 });
 

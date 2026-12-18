@@ -153,6 +153,30 @@ export function moderationReasonOf(body: unknown, itemId?: string): string | nul
   return (remedy && remedy !== reason ? `${dot(reason)} Cómo se resuelve, según Mercado Libre: ${dot(remedy)}` : dot(reason)).slice(0, 1000);
 }
 
+// Las marcas de calidad que Mercado Libre le pone a una publicación, en palabras.
+const QUALITY_TAG_TEXT: Record<string, string> = {
+  incomplete_technical_specs: 'le faltan datos de la ficha técnica',
+  poor_quality_picture: 'la foto de portada no cumple lo que pide',
+  poor_quality_thumbnail: 'la miniatura de la portada no cumple lo que pide',
+  moderation_penalty: 'tiene una penalización por una moderación',
+};
+
+/**
+ * El detalle de una publicación que Mercado Libre tiene en revisión o frenada:
+ * sus códigos de motivo, lo que dice la moderación y las marcas de calidad.
+ * Si no informa qué corregir, lo dice, para que nadie lo dé por leído.
+ */
+export function reviewDetailOf(item: Obj, moderation: string | null, needsFix: boolean): string {
+  const codes = subStatus(item);
+  const marks = tagsOf(item).flatMap((t) => (QUALITY_TAG_TEXT[t] ? [QUALITY_TAG_TEXT[t]] : []));
+  const parts = [statusReasonOf(item) ?? ''];
+  if (codes.length > 0) parts.push(`Código de Mercado Libre: ${codes.join(', ')}.`);
+  if (moderation) parts.push(`${needsFix ? 'Qué hay que corregir, según Mercado Libre' : 'Motivo de la moderación'}: ${moderation}`);
+  if (marks.length > 0) parts.push(`Marcas de Mercado Libre: ${marks.join(', ')}.`);
+  if (!moderation && marks.length === 0) parts.push('Mercado Libre no informa por la API qué hay que corregir: se ve en su panel.');
+  return parts.filter(Boolean).join(' ');
+}
+
 /** El motivo de la moderación de una publicación frenada. Null si Mercado Libre no lo da. */
 async function moderationOf(accessToken: string, userId: string, itemId: string): Promise<string | null> {
   const id = encodeURIComponent(itemId);
@@ -579,16 +603,21 @@ export const mercadolibreListings: ChannelListings = {
       (item) => item.seller_id === undefined || item.seller_id === null || String(item.seller_id) === userId,
     );
     const listings = own.map(parseItem);
+    const rawOf = new Map(own.map((item) => [String(item.id), item]));
     const visits = await visitsOf(accessToken, listings.map((l) => l.externalId));
     const tasks: (() => Promise<void>)[] = [];
     for (const l of listings) {
       l.visits90d = visits.get(l.externalId) ?? null;
       // De las que Mercado Libre frenó, el motivo de la moderación en sus palabras.
-      if (l.statusBlocked || l.closedByChannel) {
+      // De las que tiene en revisión o pide corregir, también: qué hay que corregir.
+      const inReview = l.status === 'UNDER_REVIEW' || l.statusNeedsFix === true;
+      if (l.statusBlocked || l.closedByChannel || inReview) {
         tasks.push(async () => {
           l.moderationReason = await moderationOf(accessToken, userId, l.externalId);
           // El motivo va también con el estado, para que se vea en todos lados donde se muestra.
-          if (l.moderationReason) l.statusReason = `${l.statusReason ?? ''} Motivo de la moderación: ${l.moderationReason}`.trim();
+          const raw = rawOf.get(l.externalId);
+          if (inReview && !l.closedByChannel && raw) l.statusReason = reviewDetailOf(raw, l.moderationReason, l.statusNeedsFix === true);
+          else if (l.moderationReason) l.statusReason = `${l.statusReason ?? ''} Motivo de la moderación: ${l.moderationReason}`.trim();
         });
       } else l.moderationReason = null;
       if (opts?.description && !opts.description(l)) continue;

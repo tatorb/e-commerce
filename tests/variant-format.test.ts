@@ -9,6 +9,16 @@ describe('el valor de la medida nueva, como las publicadas', () => {
     expect(valueLike('0,25', ['0.5'])).toBe('0.25');
     expect(valueLike('0,60', ['0.50 mm'])).toBe('0.60 mm');
     expect(valueLike('1', ['0.50'])).toBe('1.00');
+    // Las publicadas van sin separador, con el cero adelante: la nueva también.
+    expect(valueLike('-0,30', ['-060'])).toBe('-030');
+    expect(valueLike('-0.3', ['-060'])).toBe('-030');
+    expect(valueLike('0,25', ['050'])).toBe('025');
+    expect(valueLike('1', ['050'])).toBe('100');
+    expect(valueLike('0,25', ['0,50'])).toBe('0,25');
+    expect(valueLike('0,25', ['0.50'])).toBe('0.25');
+    expect(valueLike('-0,30', ['-0,60'])).toBe('-0,30');
+    // Un entero publicado sin cero adelante sigue siendo un entero.
+    expect(valueLike('20', ['10'])).toBe('20');
   });
   it('STD va como está, y sin nada publicado también', () => {
     expect(valueLike('STD', ['0.50'])).toBe('STD');

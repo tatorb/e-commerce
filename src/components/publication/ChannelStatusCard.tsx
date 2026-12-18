@@ -25,6 +25,7 @@ export function ChannelStatusCard({
   publicationId,
   status,
   needsFix = false,
+  reason = null,
   channelName,
   relist,
 }: {
@@ -33,6 +34,8 @@ export function ChannelStatusCard({
   status: ChannelStatus;
   // El canal pide corregirla para reactivarla.
   needsFix?: boolean;
+  // El motivo que informa el canal, con el detalle de lo que pide corregir.
+  reason?: string | null;
   channelName: string;
   // Lo que hace falta para republicar, si se puede.
   relist: RelistInfo | null;
@@ -91,6 +94,12 @@ export function ChannelStatusCard({
   return (
     <SectionCard title={`Estado en ${channelName}`} description={`${CHANNEL_STATUS_LABEL[status]}. ${statusHelp(status, channelName, needsFix)}`}>
       <SectionBody className="space-y-3">
+        {reason && status !== 'ACTIVE' ? (
+          <div className="rounded-md border bg-muted/30 p-3 text-sm">
+            <p className="font-medium">Motivo que informa {channelName}</p>
+            <p className="mt-1 text-muted-foreground">{reason}</p>
+          </div>
+        ) : null}
         {actions.length > 0 ? (
           <div className="flex flex-wrap gap-2">
             {actions.map((a) => {

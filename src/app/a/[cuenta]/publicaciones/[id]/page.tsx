@@ -355,7 +355,7 @@ export default async function PublicationPage({
           </nav>
         ) : null}
         {p.externalId ? (
-          <ChannelStatusCard accountSlug={account.slug} publicationId={p.id} status={p.channelStatus} needsFix={copy?.statusNeedsFix ?? false} channelName={channelName} relist={relist} />
+          <ChannelStatusCard accountSlug={account.slug} publicationId={p.id} status={p.channelStatus} needsFix={copy?.statusNeedsFix ?? false} reason={copy?.statusReason ?? null} channelName={channelName} relist={relist} />
         ) : null}
         {p.externalId && getChannelFlex(p.store.channel.kind) ? (
           <FlexCard accountSlug={account.slug} publicationId={p.id} channelName={channelName} flex={copy?.flex ?? null} familySize={family?.members.length ?? 0} />

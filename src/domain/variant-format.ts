@@ -2,7 +2,9 @@ import { measureText } from '@/domain/media';
 
 // Cómo se escribe una medida nueva para que quede igual que las que ya están
 // publicadas en la familia: el mismo separador decimal, los mismos decimales y
-// la misma unidad. "0,60" al lado de "0.50" va como "0.60".
+// la misma unidad. "0,60" al lado de "0.50" va como "0.60". Si las publicadas
+// van sin separador, con el cero adelante ("-060" por -0,60), la nueva también:
+// "-030".
 
 const NUMBER = /^([+-]?)(\d+)(?:[.,](\d+))?\s*(.*)$/;
 
@@ -14,8 +16,10 @@ export function valueLike(measure: string, samples: string[]): string {
   const numeric = samples.map((s) => ({ raw: s.trim(), m: NUMBER.exec(s.trim()) })).filter((x) => x.m);
   if (numeric.length === 0) return measure.trim();
   const { raw, m } = numeric[0];
-  const separator = raw.includes(',') ? ',' : '.';
-  const decimals = m![3]?.length ?? 0;
+  // Sin separador y con el cero adelante: el primer dígito es el entero y el resto los decimales.
+  const compact = !m![3] && m![2].length > 1 && m![2].startsWith('0');
+  const separator = compact ? '' : raw.includes(',') ? ',' : '.';
+  const decimals = compact ? m![2].length - 1 : (m![3]?.length ?? 0);
   const value = Number(`${mine[2]}.${mine[3] ?? '0'}`);
   const text = value.toFixed(Math.max(decimals, mine[3] ? mine[3].replace(/0+$/, '').length : 0)).replace('.', separator);
   const sign = mine[1] || (m![1] === '+' ? '+' : '');

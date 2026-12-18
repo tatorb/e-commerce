@@ -18,10 +18,10 @@ const shapeOut = (info: CreateInfo) => {
     familia_en_el_canal: {
       caracteristica_de_variante: f.variantName,
       family_name: f.familyName,
-      valores: info.measures.map((m) => ({ medida: m.label, valor: f.values[m.key] ?? null })),
+      valores: info.measures.map((m) => ({ medida: m.label, valor_que_se_manda: f.values[m.key] ?? null })),
       de_donde_sale:
         f.source === 'canal'
-          ? 'Leído de las medidas ya publicadas: va igual que ellas.'
+          ? 'Leído de las medidas ya publicadas: va con su mismo nombre de característica y el valor escrito como el de ellas.'
           : f.source === 'nueva'
             ? 'La familia no tiene medidas publicadas: va «Medida» y el título.'
             : 'No se pudo leer del canal: revisalo antes de crear.',
@@ -48,7 +48,7 @@ const getCreateStep = defineTool({
   section: 'subir',
   title: 'Ver qué falta para crear en el canal',
   description:
-    'Muestra lo mismo que la tarjeta "Crear en el canal" del paso Publicación, para una publicación que todavía no está publicada en el canal: qué está listo y qué falta (título, categoría, datos obligatorios, fotos de cada medida, medidas, descripción, garantía), las medidas que se van a crear (con varias medidas, una publicación por medida, en la misma familia), el precio guardado en el paso Precio, el stock de cada medida y los tipos de publicación que acepta el canal. Con medidas, familia_en_el_canal dice con qué nombre de característica de variante, qué family_name y qué valor va cada medida: si la familia ya tiene medidas publicadas, se leen de Mercado Libre y van iguales («Medida» o «Medidas», «0.50» o «0,50»), porque con otro nombre queda suelta, sin selector de medida; «Medida» y el título solo en una familia nueva. Alcanza con una foto en cada medida (sin medidas, en la publicación). La regla de fotos del Estándar solo suma al puntaje: no frena la creación. Usala antes de create_in_channel.',
+    'Muestra lo mismo que la tarjeta "Crear en el canal" del paso Publicación, para una publicación que todavía no está publicada en el canal: qué está listo y qué falta (título, categoría, datos obligatorios, fotos de cada medida, medidas, descripción, garantía), las medidas que se van a crear (con varias medidas, una publicación por medida, en la misma familia), el precio guardado en el paso Precio, el stock de cada medida y los tipos de publicación que acepta el canal. Con medidas, familia_en_el_canal dice con qué nombre de característica de variante, qué family_name y qué valor va cada medida: si la familia ya tiene medidas publicadas, se leen de Mercado Libre y van iguales («Medida» o «Medidas»), con el valor escrito como el de las publicadas (al lado de «0.50» va «0.25», al lado de «0,50» va «0,25» y al lado de «-060» va «-030»): valores trae en valor_que_se_manda el valor final de cada medida, porque con otro nombre queda suelta, sin selector de medida; «Medida» y el título solo en una familia nueva. Alcanza con una foto en cada medida (sin medidas, en la publicación). La regla de fotos del Estándar solo suma al puntaje: no frena la creación. Usala antes de create_in_channel.',
   input: z.object({ cuenta: accountArg, publicacion: publicationArg }),
   readOnly: true,
   run: async (ctx, args) => {

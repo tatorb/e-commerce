@@ -500,7 +500,7 @@ async function applyListing(
     statusBlocked: listing.statusBlocked ?? false,
     closedByChannel: listing.closedByChannel ?? false,
     // Sin consultar, queda el que había; si la consulta no trajo ninguno y sigue frenada, también.
-    ...(listing.moderationReason !== undefined && (listing.moderationReason !== null || !(listing.statusBlocked || listing.closedByChannel)) ? { moderationReason: listing.moderationReason } : {}),
+    ...(listing.moderationReason !== undefined && (listing.moderationReason !== null || !(listing.statusBlocked || listing.closedByChannel || listing.statusNeedsFix || listing.status === 'UNDER_REVIEW')) ? { moderationReason: listing.moderationReason } : {}),
     channelProductId: listing.channelProductId ?? null,
     url: listing.url,
     photos: listing.photos,
