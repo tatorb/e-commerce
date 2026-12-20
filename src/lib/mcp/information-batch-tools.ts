@@ -21,7 +21,7 @@ const MAX_CONTENT_BYTES = 64 * 1024;
 const TOTAL_MS = 38_000;
 const PRODUCT_MS = 30_000;
 // Cuántos productos se trabajan a la vez. Cada uno va en su transacción, con su conexión a la base.
-const AT_ONCE = 4;
+const AT_ONCE = 6;
 
 const tool = (name: string): McpTool => {
   const t = [...WRITE_TOOLS, ...WARRANTY_TOOLS, ...NOTE_TOOLS].find((x) => x.name === name);
@@ -163,7 +163,7 @@ const batchTool = defineTool({
   section: ['pipeline', 'productos'],
   title: 'Cargar el paso Información de varios productos',
   description:
-    'Carga el paso Información de hasta 25 productos en una sola llamada. De cada producto va una publicación y las secciones que se quieran guardar; lo que no viene queda como está. ficha (línea, origen, garantía en texto, medidas y compatibilidades, que reemplazan la lista entera, como update_product_info), ficha_tecnica (cambia o suma dato por dato), contenido_del_kit, fabricante (sitio, pagina_del_producto, texto), lo_que_sabe_la_tienda, aclaraciones_para_imagenes, datos_de_catalogo (categoria y valores, como save_catalog_data), competencia (reemplaza la lista, como save_competitors), preguntas_competencia, dolores y objeciones (se agregan), garantia_canal (tipo, tiempo y unidad, como set_warranty: queda en Por subir) y nota (una nota del equipo). Cada sección se guarda con las mismas reglas que su herramienta suelta y queda igual en el registro. Cada producto se guarda entero o no se guarda: si una sección tiene un error (un tipo o una marca que no está en la lista, una opción que el campo del canal no tiene, una publicación que no existe), ese producto no se guarda y los demás sí. Con solo_validar revisa todo con esas mismas reglas y no guarda nada; la nota ahí no se escribe. Los productos van en productos, como lista, o en content, como el texto de un archivo JSON con la lista (sola o en { "productos": [...] }), hasta 64 KB: uno de los dos, no ambos. Con content se puede mandar el archivo entero por su referencia, sin escribir el JSON en la llamada, y se valida y se guarda igual. La respuesta es corta, una línea por producto: publicación, número de pieza, guardado, secciones guardadas, errores y el puntaje de antes y de después; no devuelve los textos ni los campos del formulario. Si no llega a todos en una vuelta, devuelve quedan con las publicaciones que faltan: se llama de nuevo con esos productos. No sube nada al canal.',
+    'Carga el paso Información de hasta 25 productos en una sola llamada. De cada producto va una publicación y las secciones que se quieran guardar; lo que no viene queda como está. ficha (línea, origen, garantía en texto, medidas y compatibilidades, que reemplazan la lista entera, como update_product_info), ficha_tecnica (cambia o suma dato por dato), contenido_del_kit, fabricante (sitio, pagina_del_producto, texto), lo_que_sabe_la_tienda, aclaraciones_para_imagenes, datos_de_catalogo (categoria y valores, como save_catalog_data), competencia (reemplaza la lista, como save_competitors), preguntas_competencia, dolores y objeciones (se agregan), garantia_canal (tipo, tiempo y unidad, como set_warranty: queda en Por subir) y nota (una nota del equipo). Cada sección se guarda con las mismas reglas que su herramienta suelta y queda igual en el registro. Cada producto se guarda entero o no se guarda: si una sección tiene un error (un tipo o una marca que no está en la lista, una opción que el campo del canal no tiene, una publicación que no existe), ese producto no se guarda y los demás sí. Con solo_validar revisa todo con esas mismas reglas y no guarda nada; la nota ahí no se escribe. Los productos van en productos, como lista, o en content, como el texto de un archivo JSON con la lista (sola o en { "productos": [...] }), hasta 64 KB: uno de los dos, no ambos. Con content se puede mandar el archivo entero por su referencia, sin escribir el JSON en la llamada, y se valida y se guarda igual. La respuesta es corta, una línea por producto: publicación, número de pieza, guardado, secciones guardadas, errores y el puntaje de antes y de después; no devuelve los textos ni los campos del formulario. Trabaja 6 productos a la vez y cada vuelta empieza productos durante 38 segundos: el corte es por tiempo, no por cantidad. Si no llega a todos, devuelve quedan con las publicaciones que faltan: se llama de nuevo con esos productos. La respuesta dice cuánto tardó la vuelta (tardo_segundos), por qué cortó (corte) y cuánto tardó cada producto (tardo_ms); con medir: true suma cuánto tardó cada sección. No sube nada al canal.',
   input: z.object({
     cuenta: accountArg,
     solo_validar: z.preprocess((v) => (v === 'true' ? true : v === 'false' ? false : v), z.boolean().default(false)).describe('true: revisa todo y no guarda nada.'),
@@ -239,7 +239,7 @@ const batchTool = defineTool({
         await ctx.db.$transaction(
           async (tx) => {
             const db = nestedDb(tx);
-            const inner: McpContext = { ...ctx, db, touched: {} };
+            const inner: McpContext = { ...ctx, db, touched: {}, known: { account, publicationIds: new Set([id]) } };
             for (const s of todo) {
               try {
                 const t = tool(s.tool);

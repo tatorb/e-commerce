@@ -17,6 +17,8 @@ export type McpContext = {
   baseUrl: string;
   // La cuenta y la publicación que tocó la herramienta, para la actividad.
   touched?: { accountId?: string; publicationId?: string };
+  // Lo que ya resolvió quien llama a varias herramientas seguidas sobre lo mismo, para no volver a buscarlo en cada una.
+  known?: { account?: AccountRef; publicationIds?: Set<string> };
 };
 
 /** Un error que se le muestra a Claude tal cual, para que lo explique o corrija el pedido. */
@@ -62,6 +64,11 @@ export type AccountRef = { id: string; slug: string; name: string; timezone: str
 
 /** La cuenta pedida, entre las que ve la persona. */
 export async function resolveAccount(ctx: McpContext, ref: string | undefined): Promise<AccountRef> {
+  const known = ctx.known?.account;
+  if (known && ref !== undefined && ref.trim().toLowerCase() === known.slug.toLowerCase()) {
+    ctx.touched = { ...ctx.touched, accountId: known.id };
+    return known;
+  }
   const accounts = (
     await ctx.db.account.findMany({
       orderBy: { name: 'asc' },
@@ -92,6 +99,11 @@ function pick(accounts: AccountRef[], ref: string | undefined): AccountRef {
 
 /** Busca la publicación en la cuenta por id, código del canal o link. */
 export async function resolvePublication(ctx: McpContext, accountId: string, ref: string): Promise<string> {
+  // Ya se sabe que ese id es de una publicación de la cuenta.
+  if (ctx.known?.account?.id === accountId && ctx.known.publicationIds?.has(ref.trim())) {
+    ctx.touched = { ...ctx.touched, publicationId: ref.trim() };
+    return ref.trim();
+  }
   const id = await findPublication(ctx.db, accountId, ref);
   ctx.touched = { ...ctx.touched, publicationId: id };
   return id;

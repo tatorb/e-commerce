@@ -763,6 +763,13 @@ describe.skipIf(!url)('herramientas de escritura', () => {
     expect(checked.isError).toBe(false);
     expect(checked.data.productos).toHaveLength(1);
     expect(checked.data.productos[0]).toMatchObject({ publicacion: 'MLA1110001', guardado: false, valido: true });
+    // Dice cuánto tardó la vuelta y por qué cortó; con medir, cuánto tardó cada sección.
+    expect(checked.data).toMatchObject({ tardo_segundos: expect.any(Number), corte: 'No cortó: entraron todos.' });
+    expect(checked.data.productos[0].tardo_ms).toEqual(expect.any(Number));
+    expect(checked.data.tiempos_por_seccion_ms).toBeUndefined();
+    const measured = await call('save_information_batch', { solo_validar: true, medir: true, productos: [full] });
+    expect(Object.keys(measured.data.tiempos_por_seccion_ms)).toEqual(expect.arrayContaining(['ficha', 'competencia', 'garantia_canal', 'puntaje_antes', 'puntaje_despues']));
+    expect(measured.data.productos[0].tiempos_ms.ficha).toEqual(expect.any(Number));
     expect(checked.data.productos[0].secciones).toEqual(['ficha', 'ficha_tecnica', 'contenido_del_kit', 'fabricante', 'lo_que_sabe_la_tienda', 'aclaraciones_para_imagenes', 'competencia', 'preguntas_competencia', 'dolores', 'objeciones', 'garantia_canal']);
     expect(await snapshot()).toEqual(empty);
 
