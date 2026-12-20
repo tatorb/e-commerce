@@ -36,6 +36,41 @@ export async function loadRulesByChannel(accountId: string, db: PrismaClient = p
   return byChannel;
 }
 
+/**
+ * Solo el puntaje de una publicación, con las mismas reglas y los mismos datos que la lista de Publicaciones,
+ * sin armar todo lo demás que muestra la lista. Null: la publicación no es de la cuenta. Con rules, no las vuelve a leer.
+ */
+export async function scoreOfPublication(accountId: string, publicationId: string, db: PrismaClient = prisma, rules?: Map<string, RuleConfig[]>): Promise<number | null> {
+  const [byChannel, p] = await Promise.all([
+    rules ? Promise.resolve(rules) : loadRulesByChannel(accountId, db),
+    db.publication.findFirst({
+      where: { id: publicationId, product: { accountId } },
+      select: {
+        title: true,
+        description: true,
+        attributes: true,
+        warranty: true,
+        store: { select: { channelId: true } },
+        measurements: { orderBy: { takenAt: 'desc' }, take: LATEST_MEASUREMENTS, select: { takenAt: true, metrics: true } },
+        channelCopy: { select: { warranty: true } },
+        product: {
+          select: {
+            warranty: true,
+            kitContents: true,
+            partNumber: true,
+            specs: true,
+            variants: { select: { measure: true, sku: true }, orderBy: { position: 'asc' } },
+            compatibilities: { select: { vehicleBrand: true, model: true, engine: true } },
+            assets: { select: { kind: true } },
+          },
+        },
+      },
+    }),
+  ]);
+  if (!p) return null;
+  return scorePublication(byChannel.get(p.store.channelId) ?? [], toScoreInput(p.product, p)).score;
+}
+
 export type ScoredPublication = Awaited<ReturnType<typeof listScoredPublications>>[number];
 
 export async function listScoredPublications(

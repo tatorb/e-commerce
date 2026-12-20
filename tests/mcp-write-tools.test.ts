@@ -766,6 +766,10 @@ describe.skipIf(!url)('herramientas de escritura', () => {
     // Dice cuánto tardó la vuelta y por qué cortó; con medir, cuánto tardó cada sección.
     expect(checked.data).toMatchObject({ tardo_segundos: expect.any(Number), corte: 'No cortó: entraron todos.' });
     expect(checked.data.productos[0].tardo_ms).toEqual(expect.any(Number));
+    // El puntaje es el mismo que muestra la lista de Publicaciones.
+    const { listScoredPublications } = await import('@/lib/queries/scoring');
+    const listed = (await listScoredPublications(accountId, { id: kit.id }, db))[0].score;
+    expect(checked.data.productos[0].puntaje_antes).toBe(listed);
     expect(checked.data.tiempos_por_seccion_ms).toBeUndefined();
     const measured = await call('save_information_batch', { solo_validar: true, medir: true, productos: [full] });
     expect(Object.keys(measured.data.tiempos_por_seccion_ms)).toEqual(expect.arrayContaining(['ficha', 'competencia', 'garantia_canal', 'puntaje_antes', 'puntaje_despues']));

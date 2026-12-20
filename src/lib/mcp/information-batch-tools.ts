@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { logActivity } from '@/lib/activity';
-import { listScoredPublications } from '@/lib/queries/scoring';
+import { loadRulesByChannel, scoreOfPublication } from '@/lib/queries/scoring';
 import { appErrorMessage } from './known-errors';
 import { NOTE_TOOLS } from './note-tools';
 import { McpToolError, accountArg, defineTool, findPublications, resolveAccount, type McpContext, type McpTool } from './tool';
@@ -209,6 +209,8 @@ const batchTool = defineTool({
       const key = pubs.get(j.id)?.productId ?? j.id;
       groups.set(key, [...(groups.get(key) ?? []), j]);
     }
+    // Las reglas del Estándar no cambian durante la vuelta: se leen una vez.
+    const rules = await loadRulesByChannel(account.id, ctx.db);
     const left: string[] = [];
     const timings: Record<string, number[]> = {};
     const one = async (job: (typeof jobs)[number]): Promise<Record<string, unknown>> => {
@@ -228,7 +230,8 @@ const batchTool = defineTool({
           (timings[name] ??= []).push(Date.now() - t0);
         }
       };
-      const scoreOf = async (db: PrismaClient) => (await listScoredPublications(account.id, { id }, db))[0]?.score ?? null;
+      // Solo el puntaje, con las reglas ya leídas: la lista entera de Publicaciones hace muchas consultas que acá no hacen falta.
+      const scoreOf = (db: PrismaClient) => scoreOfPublication(account.id, id, db, rules);
       // El puntaje de antes se lee mientras se guarda: no depende de lo que cambia.
       const beforeP = timed('puntaje_antes', () => scoreOf(ctx.db));
       beforeP.catch(() => null);
