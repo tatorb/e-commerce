@@ -9,6 +9,26 @@ import { decideItem, ITEM_STATE_LABEL, type ItemState } from './plan';
 import { loadProductPromo, type ProductPromo, type PromoOption } from './product';
 import { settingsFor } from './params';
 import { loadPromoSettings, type PromoSettings } from './settings';
+import { COMPETITION_LABEL } from '@/domain/promo/tags';
+import { classifyAccount } from './classify';
+
+/**
+ * Por qué tiene cada etiqueta, con la regla y la competencia de ahora. Lo guardado es de la última vez que se
+ * clasificó: si después cambió la competencia cargada o la lista de marcas que cuentan, quedaba viejo.
+ */
+async function freshWhy(db: Db, accountId: string, promo: ProductPromo, now: Date): Promise<Partial<Record<TagGroup, string>>> {
+  const fresh = (await classifyAccount(db, { accountId, productIds: [promo.productId], apply: false, includeManual: true, now }).catch(() => null))?.products[0];
+  if (!fresh) return promo.why;
+  const why = { ...promo.why };
+  if (fresh.lifecycle) why.lifecycle = fresh.lifecycle.why;
+  if (fresh.competition) {
+    const c = fresh.competition;
+    // Si con los datos de ahora la regla propone otra cosa y todavía no se reclasificó, se dice.
+    const label = c.proposed ? COMPETITION_LABEL[c.proposed] : 'sin etiqueta';
+    why.competition = c.changes ? `${c.why} Con esto la regla propone «${label}»: se aplica al reclasificar o al rearmar el almanaque.` : c.why;
+  } else if (fresh.competitionUnknown[0]) why.competition = fresh.competitionUnknown[0];
+  return why;
+}
 
 // La vista de promociones de un producto: la grilla de medidas por formas de
 // cobro y, para cada franja u oferta del canal, qué pasa en cada casillero:
@@ -267,7 +287,7 @@ export async function loadProductGrid(db: Db, accountId: string, productId: stri
     channelName: promo.channelName,
     tags: promo.tags,
     manual: promo.manual,
-    why: promo.why,
+    why: await freshWhy(db, accountId, promo, now),
     objective: objectiveOf(promo.tags),
     plannedAt: promo.plannedAt,
     competitor: promo.competitor,

@@ -352,6 +352,10 @@ describe.skipIf(!url)('promociones en la base', () => {
     await run('generate_promotion_plan', { cuenta: 'prueba', publicaciones: [ids.MLA100] });
     const after = (await run('get_promotions', { cuenta: 'prueba', publicacion: ids.MLA100 })).por_que.competition;
     expect(after).toContain('10 % por debajo');
+    // Aunque la etiqueta esté puesta a mano y nadie rearme: el motivo sale de la competencia y la regla de ahora.
+    await setPromoTags(db, { accountId, productIds: [productId], change: { competition: 'PRICE_FIGHT' }, userId: null });
+    await db.competitorListing.update({ where: { id: competitor.id }, data: { listPrice: Math.round(listOf(0) * 0.7) } });
+    expect((await run('get_promotions', { cuenta: 'prueba', publicacion: ids.MLA100 })).por_que.competition).toContain('30 % por debajo');
   }, 60_000);
 
   it('la regla mira todos los productos con publicaciones, en Manual o en Automático, y al que no puede clasificar lo lista con el motivo', async () => {
