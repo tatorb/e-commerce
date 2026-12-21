@@ -47,7 +47,7 @@ import { fileHref } from '@/lib/file-rules';
 import { loadKnowledge, loadResearch } from '@/lib/queries/research';
 import { loadCombo } from '@/lib/queries/combos';
 import { comboForAi, comboParts, PRODUCT_KIND_LABEL } from '@/domain/combos';
-import { loadCatalogData } from '@/lib/catalog-data';
+import { loadCatalogData, loadPendingByMeasure } from '@/lib/catalog-data';
 import { plannedText, plansFor } from '@/lib/stock-plan';
 import { COST_SELECT, costLines, costsForClaude } from '@/lib/costs';
 import { planLabel } from '@/domain/pricing';
@@ -766,6 +766,7 @@ const getPublication = defineTool({
     const pack = await packageState(ctx.db, id);
     const [vehicleGap] = await compatibilityGaps(ctx.db, { accountId: account.id, publicationIds: [id] });
     const channelNameOfPub = scored.channelName;
+    const pendingByMeasure = await loadPendingByMeasure(ctx.db, id).catch(() => []);
     return {
       ...summary(ctx, account, scored),
       ...(pack.loaded || pack.factory
@@ -852,6 +853,10 @@ const getPublication = defineTool({
           : {};
       })(),
       datos_de_catalogo: catalogForClaude(catalog),
+      // Lo cargado por medida para medidas que todavía no tienen su publicación: pasa solo cuando se crean.
+      ...(pendingByMeasure.length > 0
+        ? { por_medida_pendientes_de_la_familia: { que_es: 'Datos de catálogo guardados por medida de la ficha, para medidas que todavía no tienen su publicación. Pasan solos a cada publicación cuando create_publication, add_family_measure o create_in_channel crean las medidas.', medidas: pendingByMeasure.map((x) => ({ medida: x.measure, valores: x.values })) } }
+        : {}),
       // Si ofrece Envíos Flex, como lo leyó la app del canal. Se cambia con set_publication_flex.
       envios_flex: pub.channelCopy ? flexLabel(pub.channelCopy.flex) : 'Sin leer del canal',
       // En una cuenta con sucursales: si Flex sigue al stock de las sucursales con Flex y qué le toca.

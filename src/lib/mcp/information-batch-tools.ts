@@ -57,9 +57,13 @@ const productInput = z.object({
   dolores: z.array(z.string()).optional().describe('Se agregan al final.'),
   objeciones: z.array(z.string()).optional().describe('Se agregan al final.'),
   datos_de_catalogo: z
-    .object({ categoria: z.string().nullable().optional(), valores: z.record(z.string(), z.union([z.string(), z.array(z.string()), z.null()])).optional() })
+    .object({
+      categoria: z.string().nullable().optional(),
+      valores: z.record(z.string(), z.union([z.string(), z.array(z.string()), z.null()])).optional(),
+      por_medida: z.array(z.object({ medida: z.string().min(1), valores: z.record(z.string(), z.union([z.string(), z.array(z.string()), z.null()])) })).max(30).optional(),
+    })
     .optional()
-    .describe('Como en save_catalog_data.'),
+    .describe('Como en save_catalog_data. por_medida: los campos que cambian con la medida, por medida de la ficha; si la medida todavía no tiene su publicación, quedan guardados en el producto y pasan solos cuando se crea.'),
   nota: z.string().optional().describe('Una nota del equipo, a nombre de "Claude, por <persona>".'),
 });
 

@@ -67,7 +67,7 @@ import { QaError, saveQaTexts, setAutoAnswer } from '@/lib/publication-qa';
 import { loadSaleOptions, SaleOptionError, setMainOption } from '@/lib/sale-options';
 import { familyMemberIds } from '@/domain/family-members';
 import { getChannelQuestions } from '@/channels/questions';
-import { loadCatalogData, saveCatalogData } from '@/lib/catalog-data';
+import { applyPendingCatalog, loadCatalogData, saveCatalogData, savePendingByMeasure } from '@/lib/catalog-data';
 import { loadTitleContext } from '@/lib/queries/title-step';
 import { loadTitleRules } from '@/lib/title-rules';
 import { mergeSpecs, MAX_SPECS } from '@/domain/technical-sheet';
@@ -287,10 +287,13 @@ const createPublicationTool = defineTool({
       return { ...made, measures: (await familyByMeasure(tx, { publicationId: made.publicationId, userId: ctx.userId })).length };
     });
     const product = await ctx.db.product.findUniqueOrThrow({ where: { id: r.productId }, select: { name: true } });
+    // Los datos de catálogo que estaban guardados por medida pasan a la publicación de cada medida.
+    const fromPending = await applyPendingCatalog(ctx.db, r.productId);
     return {
       listo: true,
       producto: product.name,
       tienda: store.name,
+      ...(fromPending.length > 0 ? { datos_de_catalogo_por_medida_aplicados: fromPending.map((x) => ({ medida: x.measure, publicaciones: x.publications })) } : {}),
       ...(await stateOf(ctx, account, r.publicationId)),
       ...(titleWarnings.length > 0 ? { avisos_del_titulo: titleWarnings } : {}),
       ...(r.measures > 0 ? { familia: `El producto tiene varias medidas: se creó una publicación por medida, ${r.measures + 1} en total, juntas en su familia.` } : {}),
@@ -329,8 +332,12 @@ const addFamilyMeasureTool = defineTool({
       orderBy: { createdAt: 'asc' },
       select: { id: true, externalId: true, variantKey: true },
     });
+    // Los datos de catálogo que estaban guardados por medida pasan a la publicación de cada medida.
+    const owner = await ctx.db.publication.findUniqueOrThrow({ where: { id }, select: { productId: true } });
+    const fromPending = await applyPendingCatalog(ctx.db, owner.productId);
     return {
       listo: true,
+      ...(fromPending.length > 0 ? { datos_de_catalogo_por_medida_aplicados: fromPending.map((x) => ({ medida: x.measure, publicaciones: x.publications })) } : {}),
       creadas: await Promise.all(
         made.map(async (m) => ({ medida: m.label, sku: m.sku, publicacion: m.id, ...(await stateOf(ctx, account, m.id)) })),
       ),
@@ -367,21 +374,45 @@ const removeTool = defineTool({
   section: ['publicaciones', 'pipeline'],
   title: 'Sacar del pipeline',
   description:
-    'Saca una publicación del pipeline con un motivo. No borra nada: si se vuelve a agregar, retoma en el mismo paso. Confirmalo con la persona antes.',
+    'Saca una publicación del pipeline con un motivo. No borra nada: si se vuelve a agregar, retoma en el mismo paso. Confirmalo con la persona antes. En una familia el trabajo del pipeline es de todas sus medidas: sacar una saca a la familia entera, sea o no la principal. Por eso, si la publicación es de una familia con más de una publicación, sin alcance no cambia nada: devuelve la vista previa con cuántas y cuáles se sacarían. Con alcance "familia", después de que la persona lo confirme, saca a todas. Con alcance "solo_esta" saca solo esa: sirve si nunca se publicó en el canal, y la archiva (sale de la familia y del pipeline, como archive_unpublished_publication); si tiene código en el canal no se puede separar así y lo dice.',
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
     desde_paso: stepArg,
     motivo: asEnum(PIPELINE_REMOVALS).describe(`Motivo: ${labels(PIPELINE_REMOVALS.map((r) => [r, PIPELINE_REMOVAL_LABEL[r]]))}.`),
+    alcance: z.enum(['familia', 'solo_esta']).optional().describe('Solo en una familia: familia = saca a todas sus publicaciones; solo_esta = archiva solo esa, si nunca se publicó. Sin mandarlo, en una familia devuelve la vista previa.'),
   }),
   readOnly: false,
   destructive: true,
   async run(ctx, args) {
     const { account, id } = await target(ctx, args);
+    const self = await ctx.db.publication.findUniqueOrThrow({
+      where: { id },
+      select: { externalId: true, title: true, family: { select: { leadId: true, members: { orderBy: { createdAt: 'asc' }, select: { id: true, externalId: true, title: true, mainOptionId: true } } } } },
+    });
+    const members = self.family?.members ?? [];
+    if (members.length > 1 && !args.alcance) {
+      return {
+        vista_previa: true,
+        aviso: `Es de una familia de ${members.length} publicaciones${self.family!.leadId === id ? '' : ', y no es la principal'}: el trabajo del pipeline es de la familia, así que sacarla saca a las ${members.length}.`,
+        se_sacarian: members.map((m) => ({ publicacion: m.externalId ?? m.id, titulo: m.title, ...(m.id === self.family!.leadId ? { principal: true } : {}), ...(m.id === id ? { es_la_pedida: true } : {}), publicada: Boolean(m.externalId) })),
+        como_sigue: `No se cambió nada. Mostrale esto a la persona. Para sacar a las ${members.length}, volvé a llamar con alcance "familia". Para sacar solo esta${self.externalId ? ', no se puede: tiene código en el canal' : ', que nunca se publicó, con alcance "solo_esta": se archiva y sale de la familia'}.`,
+      };
+    }
+    if (members.length > 1 && args.alcance === 'solo_esta') {
+      const { archiveUnpublished, ArchiveError } = await import('@/lib/publication-archive');
+      try {
+        await archiveUnpublished(ctx.db, { accountId: account.id, publicationId: id, why: `Se sacó del pipeline sola, sin su familia: ${PIPELINE_REMOVAL_LABEL[args.motivo]}.`, userId: ctx.userId });
+      } catch (e) {
+        if (e instanceof ArchiveError) throw new McpToolError(`No se puede sacar solo esta: ${e.message} Una publicada comparte el pipeline con su familia: se saca la familia entera, con alcance "familia".`);
+        throw e;
+      }
+      return { listo: true, archivada: true, la_familia_sigue: members.length - 1, ...(await stateOf(ctx, account, id)) };
+    }
     await ctx.db.$transaction((tx) =>
       removeFromPipeline(tx, { publicationId: id, expected: args.desde_paso, userId: ctx.userId, reason: args.motivo }),
     );
-    return { listo: true, ...(await stateOf(ctx, account, id)) };
+    return { listo: true, ...(members.length > 1 ? { sacadas: members.length } : {}), ...(await stateOf(ctx, account, id)) };
   },
 });
 
@@ -1031,7 +1062,7 @@ const saveCatalogTool = defineTool({
       )
       .max(30)
       .optional()
-      .describe('En una familia, los campos que cambian con la medida: el valor de cada medida. Sirve para cualquier campo, por ejemplo el diámetro externo o la sobremedida. Se guarda solo en esa medida, en su publicación y en sus opciones de venta, sea o no la principal de la familia; create_in_channel y push_catalog_data mandan a cada una el suyo. Si una medida no es de la familia, no se guarda nada y lo dice.'),
+      .describe('En una familia, los campos que cambian con la medida: el valor de cada medida. Sirve para cualquier campo, por ejemplo el diámetro externo o la sobremedida. Se guarda solo en esa medida, en su publicación y en sus opciones de venta, sea o no la principal de la familia. Si la medida todavía no tiene su publicación (un producto sin publicar con una sola publicación y varias medidas en la ficha), los valores quedan guardados en el producto, por medida de la ficha, y pasan solos a cada publicación cuando create_publication, add_family_measure o create_in_channel crean las medidas; get_publication los muestra en por_medida_pendientes_de_la_familia; create_in_channel y push_catalog_data mandan a cada una el suyo. Si una medida no es de la familia, no se guarda nada y lo dice.'),
   }),
   readOnly: false,
   destructive: true,
@@ -1044,27 +1075,41 @@ const saveCatalogTool = defineTool({
     // Las medidas, antes de guardar nada: si alguna no está en la familia, no se guarda.
     const perMeasure: { id: string; values: Record<string, string | string[] | null> }[] = [];
     const savedIn: { medida: string; publicaciones: string[] }[] = [];
+    // Las medidas de la ficha que todavía no tienen su publicación: quedan guardadas en el producto, por medida.
+    const waiting: { measure: string; values: Record<string, string | string[] | null> }[] = [];
     if (args.por_medida?.length) {
       const family = await familyOf(ctx.db, id);
-      if (!family) throw new McpToolError('La publicación no es de una familia: los valores van en valores.');
       const p = await ctx.db.publication.findUniqueOrThrow({ where: { id }, select: { product: { select: { variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } } } });
       const measures = measuresOf(p.product.variants);
       const norm = (x: string) => x.replace(/\s+/g, '').replace(/,/g, '.').replace(/mm$/i, '').toLowerCase();
       for (const m of args.por_medida) {
         const measure = measures.find((x) => norm(x.label) === norm(m.medida));
+        if (!measure) throw new McpToolError(`La ficha no tiene la medida «${m.medida}». Tiene ${measures.map((x) => x.label).join(', ') || 'ninguna'}. No se guardó nada.`);
         // Todas las publicaciones de esa medida: la de la medida y sus opciones de venta, primero la de la medida.
-        const own = measure ? family.members.filter((x) => x.variantKey === measure.key).sort((a, b) => Number(a.mainOptionId !== null) - Number(b.mainOptionId !== null)) : [];
-        if (own.length === 0) throw new McpToolError(`La familia no tiene la medida «${m.medida}». Tiene ${measures.filter((x) => family.members.some((y) => y.variantKey === x.key)).map((x) => x.label).join(', ')}. No se guardó nada.`);
+        const own = family ? family.members.filter((x) => x.variantKey === measure.key).sort((a, b) => Number(a.mainOptionId !== null) - Number(b.mainOptionId !== null)) : [];
+        if (own.length === 0) {
+          waiting.push({ measure: measure.label, values: m.valores });
+          continue;
+        }
         for (const member of own) perMeasure.push({ id: member.id, values: m.valores });
-        savedIn.push({ medida: measure!.label, publicaciones: own.map((x) => x.externalId ?? x.id) });
+        savedIn.push({ medida: measure.label, publicaciones: own.map((x) => x.externalId ?? x.id) });
       }
     }
     if (args.categoria !== undefined || Object.keys(values).length > 0) await saveCatalogData(ctx.db, { publicationId: id, category: args.categoria, values });
     for (const m of perMeasure) await saveCatalogData(ctx.db, { publicationId: m.id, values: m.values, onlyThis: true });
+    const pendingSaved = waiting.length > 0 ? await savePendingByMeasure(ctx.db, { publicationId: id, entries: waiting }) : [];
     return {
       listo: true,
       // En qué publicaciones quedó lo de cada medida: la de la medida y sus opciones de venta.
       ...(savedIn.length > 0 ? { guardado_por_medida: savedIn } : {}),
+      ...(pendingSaved.length > 0
+        ? {
+            por_medida_pendientes_de_la_familia: {
+              medidas: pendingSaved.map((x) => x.measure),
+              aviso: 'Esas medidas todavía no tienen su publicación: los valores quedaron guardados en el producto, por medida de la ficha. Pasan solos a cada publicación cuando se crean las medidas (create_publication, add_family_measure o create_in_channel).',
+            },
+          }
+        : {}),
       datos_de_catalogo: catalogForClaude(await loadCatalogData(ctx.db, id)),
       link_app: appLink(ctx, account, id),
     };

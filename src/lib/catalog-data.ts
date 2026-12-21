@@ -3,7 +3,7 @@ import { fingerprint, parseFingerprints } from '@/domain/channel-sync';
 import { noteRemovedAttributes, parseRemovedAttributes } from '@/domain/removed-attributes';
 import type { NameValue } from '@/domain/name-value';
 import { categoryAlerts, type CategoryAlert } from '@/lib/channel-category';
-import type { Prisma, PrismaClient } from '@/generated/prisma/client';
+import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import { getChannelAdapter } from '@/channels';
 import {
   CatalogError,
@@ -287,4 +287,85 @@ export async function saveCatalogData(
     }
     return { category: ref(category), source, values: category ? readCatalogValues(editableFields(category), attributes) : {} };
   });
+}
+
+// ───────────── Por medida, antes de que exista la publicación de cada medida ─────────────
+
+type PendingByMeasure = Record<string, { label: string; values: Record<string, string | null> }>;
+
+const readPending = (raw: unknown): PendingByMeasure => (raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as PendingByMeasure) : {});
+const sameMeasureText = (a: string, b: string) => {
+  const n = (x: string) => x.replace(/\s+/g, '').replace(/,/g, '.').replace(/mm$/i, '').toLowerCase();
+  return n(a) === n(b);
+};
+
+/**
+ * Guarda en el producto los datos de catálogo de cada medida de la ficha, para cuando la medida todavía no tiene su
+ * publicación: un producto sin publicar con una sola publicación y varias medidas. Se revisan con el formulario de la
+ * categoría de la publicación, igual que al guardar. Pasan solos a cada publicación cuando se crea la medida.
+ */
+export async function savePendingByMeasure(
+  db: PrismaClient,
+  args: { publicationId: string; entries: { measure: string; values: Record<string, string | string[] | null | undefined> }[] },
+): Promise<{ measure: string; values: Record<string, string | null> }[]> {
+  const { pub, channelName, catalog } = await load(db, args.publicationId);
+  if (!catalog) throw new CatalogError(`${channelName} todavía no tiene datos de catálogo en la app.`);
+  const { category } = resolveCatalog(catalog, pub.product.productType?.trim() || null, pub.channelCategory);
+  if (!category) throw new CatalogError('La publicación no tiene categoría: elegí una primero.');
+  const product = await db.product.findUniqueOrThrow({ where: { id: pub.productId }, select: { catalogByMeasure: true, variants: { orderBy: { position: 'asc' }, select: { sku: true, measure: true } } } });
+  const measures = measuresOf(product.variants);
+  const pending = readPending(product.catalogByMeasure);
+  const out: { measure: string; values: Record<string, string | null> }[] = [];
+  for (const e of args.entries) {
+    const measure = measures.find((m) => sameMeasureText(m.label, e.measure));
+    if (!measure) throw new CatalogError(`La ficha no tiene la medida «${e.measure}». Tiene ${measures.map((m) => m.label).join(', ') || 'ninguna'}. No se guardó nada.`);
+    const values = cleanCatalogValues(category.fields, e.values);
+    pending[measure.key] = { label: measure.label, values: { ...(pending[measure.key]?.values ?? {}), ...values } };
+    out.push({ measure: measure.label, values });
+  }
+  await db.product.update({ where: { id: pub.productId }, data: { catalogByMeasure: pending } });
+  return out;
+}
+
+/** Lo que quedó guardado por medida y todavía no pasó a ninguna publicación, con el nombre de cada campo. */
+export async function loadPendingByMeasure(db: Db, publicationId: string): Promise<{ measure: string; values: Record<string, string | null> }[]> {
+  const { pub, catalog } = await load(db, publicationId);
+  const product = await db.product.findUniqueOrThrow({ where: { id: pub.productId }, select: { catalogByMeasure: true } });
+  const pending = readPending(product.catalogByMeasure);
+  if (Object.keys(pending).length === 0) return [];
+  const fields = catalog ? (resolveCatalog(catalog, pub.product.productType?.trim() || null, pub.channelCategory).category?.fields ?? []) : [];
+  const label = (id: string) => fields.find((f) => f.id === id)?.label ?? id;
+  return Object.values(pending).map((p) => ({ measure: p.label, values: Object.fromEntries(Object.entries(p.values).map(([id, v]) => [label(id), v])) }));
+}
+
+/**
+ * Cuando ya existen las publicaciones de las medidas: les pasa lo que estaba guardado por medida en el producto, a la
+ * de cada medida y a sus opciones de venta, y lo saca de pendientes. Devuelve en cuáles quedó.
+ */
+export async function applyPendingCatalog(db: PrismaClient, productId: string): Promise<{ measure: string; publications: string[] }[]> {
+  const product = await db.product.findUnique({ where: { id: productId }, select: { catalogByMeasure: true } });
+  const pending = readPending(product?.catalogByMeasure);
+  const keys = Object.keys(pending);
+  if (keys.length === 0) return [];
+  const pubs = await db.publication.findMany({ where: { productId, variantKey: { in: keys }, archivedAt: null, channelStatus: { notIn: ['CLOSED', 'DELETED'] } }, orderBy: { createdAt: 'asc' }, select: { id: true, externalId: true, variantKey: true } });
+  const done: { measure: string; publications: string[] }[] = [];
+  for (const key of keys) {
+    const mine = pubs.filter((p) => p.variantKey === key);
+    if (mine.length === 0) continue;
+    const applied: string[] = [];
+    for (const p of mine) {
+      try {
+        await saveCatalogData(db, { publicationId: p.id, values: pending[key].values, onlyThis: true });
+        applied.push(p.externalId ?? p.id);
+      } catch (e) {
+        // Si la categoría cambió y un campo ya no va, queda pendiente para que se vea.
+        if (!(e instanceof CatalogError)) throw e;
+      }
+    }
+    if (applied.length === 0) continue;
+    done.push({ measure: pending[key].label, publications: applied });
+    delete pending[key];
+  }
+  if (done.length > 0) await db.product.update({ where: { id: productId }, data: { catalogByMeasure: Object.keys(pending).length > 0 ? pending : Prisma.DbNull } });
+  return done;
 }

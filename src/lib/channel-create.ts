@@ -13,7 +13,7 @@ import { writeToFamily } from '@/domain/family-members';
 import { channelPhotos, measureText, parseMedia, type PhotoRef } from '@/domain/media';
 import { parseNameValueList } from '@/domain/name-value';
 import { checkTitle } from '@/domain/titles';
-import { loadCatalogData } from '@/lib/catalog-data';
+import { applyPendingCatalog, loadCatalogData } from '@/lib/catalog-data';
 import { readOne } from '@/lib/channel-sync';
 import { withAccessToken } from '@/lib/connections';
 import { familyByMeasure, fillFamilyCode } from '@/lib/families';
@@ -536,6 +536,8 @@ async function create(db: Db, args: CreateArgs, info: CreateInfo): Promise<Creat
   // Las medidas que todavía no tienen su publicación en la app se arman ahora, en su familia.
   if (targetsOf(p, soleMeasure(p, args.recreate)).targets.some((t) => t.id === null)) {
     await db.$transaction((tx) => familyByMeasure(tx, { publicationId: p.id, userId: args.userId, now }));
+    // Los datos de catálogo que estaban guardados por medida pasan a la publicación de cada medida, antes de crearla en el canal.
+    await applyPendingCatalog(db, p.product.id);
     p = await load(db, args.accountId, args.publicationId);
   }
   const { byMeasure, targets } = targetsOf(p, soleMeasure(p, args.recreate));

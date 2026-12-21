@@ -209,6 +209,67 @@ describe.skipIf(!url)('herramientas de escritura', () => {
     expect((await call('remove_from_pipeline', { publicacion: 'MLA2220002', desde_paso: 'INFO', motivo: 'OTRO' })).isError).toBe(true);
   });
 
+  it('datos de catálogo por medida antes de que exista la familia, y sacar del pipeline una sola de una familia', async () => {
+    // Un producto sin publicar, con una sola publicación y dos medidas en la ficha.
+    const store = await db.store.findFirstOrThrow();
+    const product = await db.product.create({
+      data: { accountId, name: 'Kit de embrague Corsa', productType: 'Kit de embrague', brand: 'Marca Uno', partNumber: 'P-200', variants: { create: [{ sku: 'P-200-00', measure: 'STD', position: 0 }, { sku: 'P-200-50', measure: '0,50', position: 1 }] } },
+    });
+    const only = (await db.publication.create({ data: { productId: product.id, storeId: store.id, title: 'Kit Embrague Corsa', channelStatus: 'UNPUBLISHED' } })).id;
+
+    // Un valor que no es una opción del campo no se guarda, ni pendiente.
+    const bad = await call('save_catalog_data', { publicacion: only, por_medida: [{ medida: 'STD', valores: { CLUTCH_TYPE: 'Tridisco' } }] });
+    expect(bad.isError).toBe(true);
+    expect((await call('save_catalog_data', { publicacion: only, por_medida: [{ medida: '1,00', valores: { CLUTCH_TYPE: 'Monodisco' } }] })).text).toContain('La ficha no tiene la medida «1,00»');
+    expect((await db.product.findUniqueOrThrow({ where: { id: product.id } })).catalogByMeasure).toBeNull();
+
+    // Sin familia todavía: queda guardado en el producto, por medida.
+    const saved = await call('save_catalog_data', {
+      publicacion: only,
+      por_medida: [
+        { medida: 'STD', valores: { CLUTCH_TYPE: 'Monodisco' } },
+        { medida: '0.50', valores: { CLUTCH_TYPE: 'Bidisco' } },
+      ],
+    });
+    expect(saved.isError).toBe(false);
+    expect(saved.data.por_medida_pendientes_de_la_familia.medidas).toEqual(['STD', '0,50']);
+    const shown = await call('get_publication', { publicacion: only });
+    expect(shown.data.por_medida_pendientes_de_la_familia.medidas).toEqual([
+      { medida: 'STD', valores: { 'Tipo de embrague': 'Monodisco' } },
+      { medida: '0,50', valores: { 'Tipo de embrague': 'Bidisco' } },
+    ]);
+    // Lo mismo por save_information_batch.
+    const batch = await call('save_information_batch', { solo_validar: true, productos: [{ publicacion: only, datos_de_catalogo: { por_medida: [{ medida: 'STD', valores: { CLUTCH_TYPE: 'Bidisco' } }] } }] });
+    expect(batch.data.productos[0]).toMatchObject({ valido: true, secciones: ['datos_de_catalogo'] });
+
+    // Al crear las medidas, cada publicación recibe lo suyo y deja de estar pendiente.
+    const { familyByMeasure } = await import('@/lib/families');
+    const { applyPendingCatalog } = await import('@/lib/catalog-data');
+    await db.$transaction((tx) => familyByMeasure(tx, { publicationId: only, userId: 'u1' }));
+    const applied = await applyPendingCatalog(db, product.id);
+    expect(applied.map((x) => x.measure).sort()).toEqual(['0,50', 'STD']);
+    const members = await db.publication.findMany({ where: { productId: product.id }, orderBy: { createdAt: 'asc' }, select: { id: true, variantKey: true, attributes: true, familyId: true } });
+    expect(members).toHaveLength(2);
+    const typeOf = (m: (typeof members)[number]) => (m.attributes as { name: string; value: string }[]).find((x) => x.name === 'Tipo de embrague')?.value;
+    expect(members.map(typeOf)).toEqual(['Monodisco', 'Bidisco']);
+    expect((await db.product.findUniqueOrThrow({ where: { id: product.id } })).catalogByMeasure).toBeNull();
+    expect((await call('get_publication', { publicacion: only })).data.por_medida_pendientes_de_la_familia).toBeUndefined();
+
+    // Sacar del pipeline una de la familia: primero avisa cuántas se van, sin cambiar nada.
+    await call('add_to_pipeline', { publicaciones: [only] });
+    const other = members.find((m) => m.id !== only)!.id;
+    const preview = await call('remove_from_pipeline', { publicacion: other, desde_paso: 'INFO', motivo: 'NOT_WORTH' });
+    expect(preview.data).toMatchObject({ vista_previa: true });
+    expect(preview.data.aviso).toContain('familia de 2 publicaciones, y no es la principal');
+    expect(preview.data.se_sacarian).toHaveLength(2);
+    expect((await db.publication.findUniqueOrThrow({ where: { id: only } })).pipelineStatus).toBe('IN_PIPELINE');
+    // Solo esa, que nunca se publicó: se archiva y la familia sigue.
+    const alone = await call('remove_from_pipeline', { publicacion: other, desde_paso: 'INFO', motivo: 'NOT_WORTH', alcance: 'solo_esta' });
+    expect(alone.data).toMatchObject({ listo: true, archivada: true, la_familia_sigue: 1 });
+    expect(await db.publication.findUniqueOrThrow({ where: { id: other } })).toMatchObject({ familyId: null, pipelineStatus: 'DISCARDED' });
+    expect((await db.publication.findUniqueOrThrow({ where: { id: only } })).pipelineStatus).toBe('IN_PIPELINE');
+  });
+
   it('update_product_info: cambia solo lo que se manda, conserva las medidas y saca la cilindrada del motor', async () => {
     const variantId = (await db.productVariant.findFirstOrThrow({ where: { productId } })).id;
     const r = await call('update_product_info', {

@@ -374,6 +374,9 @@ model Product {
   specs            Json             @default("[]")
   // En un combo de una sola pieza: lo que cambia de la ficha técnica que hereda de su pieza, [{ name, value }] con value null si no lo lleva.
   specOverrides    Json             @default("[]")
+  // Los datos de catálogo por medida cargados antes de que cada medida tenga su publicación
+  // (src/lib/catalog-data.ts): { clave de la medida: { label, values: { campo: valor } } }. Pasan a la publicación al crearla.
+  catalogByMeasure Json?
   notes            String?
   source           RecordSource     @default(MANUAL)
   // Importación que lo creó, para poder deshacerla.
