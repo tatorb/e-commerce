@@ -220,7 +220,7 @@ export async function planRecreate(db: Db, args: RecreateArgs): Promise<Recreate
       main: p.id === oldMainId,
       closeBlocked: STATUS_ACTIONS.close.from.includes(status)
         ? null
-        : `Está ${CHANNEL_STATUS_LABEL[status].toLowerCase()}: ${channelName} no deja finalizarla así. Queda pendiente y la app lo reintenta cada hora.`,
+        : `Está ${CHANNEL_STATUS_LABEL[status].toLowerCase()}: al final se le pide igual a ${channelName} que la finalice. Si no deja, queda pendiente y la app lo reintenta cada hora.`,
     };
   });
 
@@ -510,10 +510,16 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
   const closable = plan.old.filter((o) => !o.closeBlocked).map((o) => o.id);
   const r = closable.length > 0 ? await changeStatus(db, { accountId: args.accountId, publicationIds: closable, action: 'close', userId: args.userId }) : { done: [], failed: [] };
   const failedIds = new Set(r.failed.map((f) => f.id));
-  const pendingRows = plan.old.filter((o) => o.closeBlocked || failedIds.has(o.id));
-  const pending = pendingRows.map((o) => ({ externalId: o.externalId, why: r.failed.find((f) => f.id === o.id)?.message ?? o.closeBlocked! }));
+  // Las que están en revisión o inactivas: se le pide igual al canal, que suele aceptarlo. Lo que responda queda como motivo.
+  const forced = new Map<string, string | null>();
+  for (const o of plan.old.filter((x) => x.closeBlocked)) {
+    const t = await takeOffSale(db, { accountId: args.accountId, publicationId: o.id, userId: args.userId }).catch((e) => ({ done: false, attempts: [{ step: 'close' as const, error: e instanceof Error ? e.message : 'No se pudo.', transient: true }] }));
+    forced.set(o.id, t.done ? null : t.attempts.map((a) => a.error).join(' ') || o.closeBlocked);
+  }
+  const pendingRows = plan.old.filter((o) => (o.closeBlocked ? forced.get(o.id) !== null : failedIds.has(o.id)));
+  const pending = pendingRows.map((o) => ({ externalId: o.externalId, why: r.failed.find((f) => f.id === o.id)?.message ?? forced.get(o.id) ?? o.closeBlocked! }));
   if (pendingRows.length > 0) await markPendingClose(db, { accountId: args.accountId, publicationIds: pendingRows.map((o) => o.id), why, userId: args.userId, now: args.now });
-  return { plan, newMainId, created, closed: plan.old.filter((o) => r.done.some((d) => d.id === o.id)).map((o) => o.externalId), pending, warnings, joined, keptOld: [], ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}) };
+  return { plan, newMainId, created, closed: plan.old.filter((o) => r.done.some((d) => d.id === o.id) || forced.get(o.id) === null).map((o) => o.externalId), pending, warnings, joined, keptOld: [], ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}) };
 }
 
 // Después de tantos intentos en que el canal dijo que no, sin que fuera una falla pasajera, no se reintenta más:

@@ -26,7 +26,8 @@ export async function measureCheck(db: Db, productId: string) {
         select: { id: true, originalName: true, previewUrl: true, variantKey: true, variantLabel: true },
       },
       videos: { where: { goneAt: null }, select: { id: true, name: true, variantKey: true, variantLabel: true } },
-      publications: { where: { familyId: { not: null } }, select: { id: true, title: true, externalId: true, variantKey: true, familyId: true } },
+      // Las archivadas ya no son de ninguna familia: no se les pide medida.
+      publications: { where: { familyId: { not: null }, archivedAt: null }, select: { id: true, title: true, externalId: true, variantKey: true, familyId: true } },
     },
   });
   const measures = measuresOf(product.variants);

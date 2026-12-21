@@ -28,7 +28,7 @@ export const LOG_TYPES = [
   { value: 'subidas', label: 'Se subió', kinds: ['SENT', 'RENEWED'] },
   { value: 'creadas', label: 'Se creó en el canal', kinds: ['CREATED'] },
   { value: 'respuestas', label: 'Respuestas a preguntas', kinds: ['ANSWERED'] },
-  { value: 'estados', label: 'Cambios de estado', kinds: ['STATUS_CHANGED', 'RELISTED', 'MAIN_OPTION_CHANGED'] },
+  { value: 'estados', label: 'Cambios de estado', kinds: ['STATUS_CHANGED', 'RELISTED', 'MAIN_OPTION_CHANGED', 'ARCHIVED'] },
   { value: 'fotos_de_otro_producto', label: 'Fotos de otro producto', kinds: ['COPIED_FROM_PRODUCT', 'MOVED_FROM_PRODUCT'] },
   { value: 'fallidas', label: 'No se pudo', kinds: ['REJECTED', 'CREATE_FAILED', 'ANSWER_FAILED', 'STATUS_FAILED'] },
   { value: 'elecciones', label: 'Se eligió', kinds: ['CHOSE_CHANNEL', 'CHOSE_APP'] },
@@ -175,6 +175,7 @@ export const SIDE_LABELS: Record<SyncChangeKind, [string, string]> = {
   MAIN_OPTION_CHANGED: ['Principal anterior', 'Principal nueva'],
   COPIED_FROM_PRODUCT: ['', 'Fotos copiadas'],
   MOVED_FROM_PRODUCT: ['', 'Fotos pasadas'],
+  ARCHIVED: ['', ''],
 };
 
 function photoSummary(refs: PhotoRef[]): string {

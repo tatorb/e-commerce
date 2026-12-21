@@ -612,6 +612,10 @@ model Publication {
   closeLastTryAt    DateTime?
   closeLastError    String?
   closeManual       Boolean               @default(false)
+  // Nunca se publicó en el canal y ya no va, por ejemplo porque su medida se sacó de la ficha
+  // (src/lib/publication-archive.ts): queda fuera de su familia y no se pide nada de ella.
+  archivedAt        DateTime?
+  archivedWhy       String?
   // La principal nueva de un producto recreado en otra categoría: la principal vieja de la que salió.
   // Si el recreado se corta a mitad, con esto se retoma sin crear otra.
   recreatedFromId   String?
@@ -1734,6 +1738,8 @@ enum SyncChangeKind {
   COPIED_FROM_PRODUCT
   // Se pasaron a este producto fotos que estaban en otro por error.
   MOVED_FROM_PRODUCT
+  // Se archivó una publicación de la app que nunca se publicó en el canal.
+  ARCHIVED
 }
 
 // Un dato que cambió por la sincronización: lo que llegó del canal, lo que se

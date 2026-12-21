@@ -48,7 +48,7 @@ describe.skipIf(!url)('las medidas de las fotos de una familia, en la base', () 
   afterAll(() => db.$disconnect());
 
   beforeEach(async () => {
-    await db.$executeRawUnsafe('TRUNCATE listing_families, photo_step_runs, photo_edits, channel_copies, publications, stores, channels, products, accounts CASCADE');
+    await db.$executeRawUnsafe('TRUNCATE channel_sync_changes, listing_families, photo_step_runs, photo_edits, channel_copies, publications, stores, channels, products, accounts CASCADE');
     accountId = (await db.account.create({ data: { slug: 'prueba', name: 'Cuenta de prueba' } })).id;
     productId = (
       await db.product.create({
@@ -134,5 +134,50 @@ describe.skipIf(!url)('las medidas de las fotos de una familia, en la base', () 
     await expect(setPhotoMeasures(db, { accountId, productId, photos: [{ editId: edits['frente-std'], variantKey: 'medida:vieja' }] })).rejects.toThrow('no está en la ficha');
     await expect(setPhotoMeasures(db, { accountId, productId, photos: [{ editId: 'otra', variantKey: STD }] })).rejects.toThrow('ya no está en el producto');
     expect(variantKey({ sku: 'SP-1-60', measure: '0,60 mm' })).toBe(HALF);
+  });
+
+  it('archivar una publicación que nunca se publicó: sale de la familia y ya no se le pide medida; con código en el canal, se niega', async () => {
+    const { archivePlan, archiveUnpublished, danglingUnpublished } = await import('@/lib/publication-archive');
+    // Las medidas de las fotos y de las dos publicaciones quedan bien.
+    await db.photoEdit.updateMany({ where: { productId }, data: { variantKey: null, variantLabel: null } });
+    await db.publication.update({ where: { id: stdPub }, data: { variantKey: STD } });
+    await db.publication.update({ where: { id: halfPub }, data: { variantKey: HALF } });
+    // Una tercera, de una medida que se sacó de la ficha, y otra que quedó en la familia sin medida. Nunca se publicaron.
+    const family = await db.listingFamily.findFirstOrThrow({ where: { productId } });
+    const store = await db.store.findFirstOrThrow();
+    const gone = (await db.publication.create({ data: { productId, storeId: store.id, title: 'Subconjunto 0.30', variantKey: 'sku:SP-1-30 medida:0.30', familyId: family.id, channelStatus: 'UNPUBLISHED', pipelineStatus: 'UNTOUCHED' } })).id;
+    const loose = (await db.publication.create({ data: { productId, storeId: store.id, title: 'Subconjunto sin medida', familyId: family.id, channelStatus: 'UNPUBLISHED' } })).id;
+    expect((await measureCheck(db, productId)).hasIssues).toBe(true);
+    // Las colgadas: las dos sin publicar, no las que tienen su medida.
+    expect((await danglingUnpublished(db, productId)).map((d) => d.id).sort()).toEqual([gone, loose].sort());
+
+    // La vista previa no cambia nada.
+    expect(await archivePlan(db, { accountId, publicationId: gone })).toMatchObject({ measure: null, measureGone: true, inFamily: true, familyLead: false, blocked: null });
+    expect((await db.publication.findUniqueOrThrow({ where: { id: gone } })).familyId).toBe(family.id);
+    // Con código en el canal, se niega.
+    await db.publication.update({ where: { id: halfPub }, data: { externalId: 'MLA600' } });
+    expect((await archivePlan(db, { accountId, publicationId: halfPub })).blocked).toContain('Tiene código en el canal (MLA600)');
+    await expect(archiveUnpublished(db, { accountId, publicationId: halfPub, userId: null })).rejects.toThrow('Tiene código en el canal');
+
+    await archiveUnpublished(db, { accountId, publicationId: gone, why: 'Estaba duplicada y sin stock.', userId: null });
+    await archiveUnpublished(db, { accountId, publicationId: loose, userId: null });
+    const archived = await db.publication.findUniqueOrThrow({ where: { id: gone } });
+    expect(archived).toMatchObject({ familyId: null, pipelineStatus: 'DISCARDED', archivedWhy: 'Estaba duplicada y sin stock.' });
+    expect(archived.archivedAt).not.toBeNull();
+    // Queda en su historial.
+    expect(await db.channelSyncChange.findFirstOrThrow({ where: { publicationId: gone, kind: 'ARCHIVED' } })).toMatchObject({ message: 'Se archivó: nunca se publicó en el canal. Estaba duplicada y sin stock.' });
+    // La familia sigue con sus dos medidas, y ya no hay nada para revisar.
+    expect(await db.publication.count({ where: { familyId: family.id } })).toBe(2);
+    const check = await measureCheck(db, productId);
+    expect(check.hasIssues).toBe(false);
+    expect(check.members.map((m) => m.publicationId).sort()).toEqual([stdPub, halfPub].sort());
+    expect(await danglingUnpublished(db, productId)).toEqual([]);
+    await expect(archiveUnpublished(db, { accountId, publicationId: gone, userId: null })).rejects.toThrow('Ya está archivada');
+
+    // Si la archivada es la principal de la familia, la familia pasa a otra medida.
+    await db.publication.update({ where: { id: stdPub }, data: { externalId: null } });
+    expect((await archivePlan(db, { accountId, publicationId: stdPub })).familyLead).toBe(true);
+    await archiveUnpublished(db, { accountId, publicationId: stdPub, userId: null });
+    expect((await db.listingFamily.findUniqueOrThrow({ where: { id: family.id } })).leadId).toBe(halfPub);
   });
 });

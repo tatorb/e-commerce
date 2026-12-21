@@ -45,6 +45,7 @@ export const SYNC_CHANGE_LABEL = {
   MAIN_OPTION_CHANGED: 'cambió la opción principal',
   COPIED_FROM_PRODUCT: 'se copiaron de otro producto',
   MOVED_FROM_PRODUCT: 'se pasaron desde otro producto',
+  ARCHIVED: 'se archivó',
 } as const;
 
 export function isFaceField(value: string): value is FaceField {

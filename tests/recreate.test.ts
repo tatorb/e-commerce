@@ -180,10 +180,11 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     stillUnderReview.add(nine);
     const r = await applyRecreate(db, { accountId, publicationId: fresh, categoryId: 'MLA458878', allPlans: true, userId: 'u1' });
     const order = steps.filter((s) => !s.startsWith('leer'));
-    expect(order).toEqual(['crear principal MLA500 a 72631 recreando', 'crear opción 3 a 83868 recreando', 'crear opción 9 a 99861 recreando', 'finalizar MLA100', 'finalizar MLA103']);
+    expect(order).toEqual(['crear principal MLA500 a 72631 recreando', 'crear opción 3 a 83868 recreando', 'crear opción 9 a 99861 recreando', 'finalizar MLA100', 'finalizar MLA103', 'finalizar MLA109', 'eliminar MLA109']);
     expect(steps.filter((s) => s.startsWith('leer'))).toHaveLength(3);
     expect(r.closed).toEqual(['MLA100', 'MLA103']);
-    expect(r.pending).toEqual([{ externalId: 'MLA109', why: expect.stringContaining('en revisión') }]);
+    // A la que está en revisión también se le pidió al canal: como no dejó, queda pendiente con lo que respondió.
+    expect(r.pending).toEqual([{ externalId: 'MLA109', why: expect.stringContaining('item.status.not_modifiable') }]);
     // El trabajo del pipeline está en la nueva, con las notas.
     expect(await db.publication.findUniqueOrThrow({ where: { id: fresh } })).toMatchObject({ pipelineStatus: 'IN_PIPELINE', pipelineStep: 'PRICE', externalId: 'MLA500' });
     expect(await db.publicationNote.count({ where: { publicationId: fresh } })).toBe(1);
@@ -230,7 +231,7 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     stillUnderReview.add(nine);
     steps.length = 0;
     const r = await applyRecreate(db, { accountId, publicationId: there.id, categoryId: 'MLA458878', allPlans: true, userId: 'u1' });
-    expect(steps.filter((s) => !s.startsWith('leer'))).toEqual(['crear opción 3 a 83868 recreando', 'crear opción 9 a 99861 recreando', 'finalizar MLA100', 'finalizar MLA103']);
+    expect(steps.filter((s) => !s.startsWith('leer'))).toEqual(['crear opción 3 a 83868 recreando', 'crear opción 9 a 99861 recreando', 'finalizar MLA100', 'finalizar MLA103', 'finalizar MLA109', 'eliminar MLA109']);
     expect(r.newMainId).toBe(there.id);
     expect(r.closed).toEqual(['MLA100', 'MLA103']);
     // Pasa a ser la principal nueva, con sus opciones, y sigue viva.

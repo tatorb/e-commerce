@@ -611,9 +611,21 @@ const updateProductInfoTool = defineTool({
       });
     }
     const combo = await loadCombo(ctx.db, pub.productId);
+    // Al sacar una medida, las publicaciones sin publicar que la vendían quedan colgadas: se avisa y se ofrece archivarlas.
+    const { danglingUnpublished } = await import('@/lib/publication-archive');
+    const dangling = args.medidas ? await danglingUnpublished(ctx.db, pub.productId) : [];
     return {
       listo: true,
       mensaje: 'Guardado en la ficha.',
+      ...(dangling.length > 0
+        ? {
+            publicaciones_colgadas: {
+              aviso: `${dangling.length === 1 ? 'Quedó 1 publicación sin publicar' : `Quedaron ${dangling.length} publicaciones sin publicar`} que apuntaba${dangling.length === 1 ? '' : 'n'} a una medida que ya no está en la ficha. Mientras sigan en la familia, Organización de multimedia no deja guardar hasta elegirles medida.`,
+              publicaciones: dangling.map((d) => ({ publicacion: d.id, titulo: d.title, en_familia: d.inFamily, medida_que_tenia: d.measureWas })),
+              como_sigue: 'Si esas medidas ya no van, archivalas con archive_unpublished_publication (primero muestra la vista previa; con la confirmación de la persona, confirmar: true). Si la medida cambió de nombre, elegiles la medida nueva con set_publication_measure.',
+            },
+          }
+        : {}),
       ...(combo?.kind === 'COMBO'
         ? { productos_del_combo: combo.items.map((i) => ({ nombre: i.name, cantidad: i.quantity, numero_de_pieza: i.partNumber })) }
         : {}),

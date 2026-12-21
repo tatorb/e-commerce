@@ -49,7 +49,7 @@ const setPublicationStatusTool = defineTool({
       const marked = await markPendingClose(ctx.db, { accountId: account.id, publicationIds: [publicationId], why, userId: ctx.userId });
       const pass = await closePendingPass(ctx.db, { publicationIds: [publicationId] });
       const now = await ctx.db.publication.findUniqueOrThrow({ where: { id: publicationId }, select: { channelStatus: true, closeTries: true, closeLastError: true, closeManual: true, closeTaskId: true } });
-      if (pass.closed > 0) return { listo: true, estado: CHANNEL_STATUS_LABEL[now.channelStatus], como: 'El canal no dejó finalizarla con el pedido común, pero sí por el otro camino.' };
+      if (pass.closed > 0) return { listo: true, estado: CHANNEL_STATUS_LABEL[now.channelStatus], como: now.channelStatus === 'DELETED' ? 'El canal no dejó finalizarla en el estado en que estaba, pero sí eliminarla.' : 'Estaba en revisión o inactiva: se le pidió igual al canal, y la finalizó.' };
       return {
         listo: false,
         quedo_por_finalizar: true,
@@ -64,6 +64,46 @@ const setPublicationStatusTool = defineTool({
     }
     if (failed) throw new McpToolError(`No se pudo ${STATUS_ACTIONS[action].label.toLowerCase()}: ${failed.message}`);
     return { listo: true, estado: CHANNEL_STATUS_LABEL[STATUS_ACTIONS[action].to], publicacion: r.done[0]?.title ?? null };
+  },
+});
+
+const archiveTool = defineTool({
+  name: 'archive_unpublished_publication',
+  section: ['pipeline', 'productos'],
+  title: 'Archivar una publicación que nunca se publicó',
+  description:
+    'Archiva publicaciones de la app que nunca se publicaron en el canal y ya no van, por ejemplo las de una medida que se sacó de la ficha. La saca de su familia (si era la principal, la familia pasa a otra medida; si era la única, la familia se deshace), la saca del pipeline, queda como descartada y deja el motivo en su historial. Con eso Organización de multimedia y check_photo_measures dejan de pedirle medida. Se niega si la publicación tiene código en el canal: esa se finaliza con set_publication_status o se elimina con delete_publication_in_channel. Sin confirmar no cambia nada: devuelve la vista previa de cada una, con su medida, si la medida ya no está en la ficha, si está en una familia y por qué no se puede, si no se puede. Con confirmar, después de que la persona lo acepte, las archiva. No toca el canal.',
+  input: z.object({
+    cuenta: accountArg,
+    publicaciones: z.array(z.string().min(1)).min(1).max(30).describe('Las publicaciones a archivar: su id en la app.'),
+    motivo: z.string().max(300).optional().describe('Por qué se archivan, para el historial.'),
+    confirmar: z.preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() === 'true' : v), z.boolean().optional()),
+  }),
+  readOnly: false,
+  destructive: true,
+  run: async (ctx, args) => {
+    const account = await resolveAccount(ctx, args.cuenta);
+    const { archivePlan, archiveUnpublished, ArchiveError } = await import('@/lib/publication-archive');
+    const out = [];
+    for (const ref of [...new Set(args.publicaciones.map((r) => r.trim()))]) {
+      try {
+        const plan = args.confirmar ? await archiveUnpublished(ctx.db, { accountId: account.id, publicationId: ref, why: args.motivo, userId: ctx.userId }) : await archivePlan(ctx.db, { accountId: account.id, publicationId: ref });
+        out.push({
+          publicacion: plan.id,
+          titulo: plan.title,
+          producto: plan.product,
+          medida: plan.measure ?? (plan.measureGone ? 'una que ya no está en la ficha' : 'sin medida'),
+          en_familia: plan.inFamily,
+          ...(plan.familyLead ? { era_la_principal_de_la_familia: true } : {}),
+          ...(args.confirmar ? { archivada: true } : plan.blocked ? { se_puede: false, motivo: plan.blocked } : { se_puede: true }),
+        });
+      } catch (e) {
+        if (!(e instanceof ArchiveError)) throw e;
+        out.push({ publicacion: ref, ...(args.confirmar ? { archivada: false } : { se_puede: false }), motivo: e.message });
+      }
+    }
+    if (!args.confirmar) return { vista_previa: true, publicaciones: out, como_sigue: 'Mostrale esto a la persona y, con su confirmación, volvé a llamar con confirmar: true.' };
+    return { archivadas: out.filter((o) => 'archivada' in o && o.archivada === true).length, no_se_pudo: out.filter((o) => 'archivada' in o && o.archivada === false).length, publicaciones: out };
   },
 });
 
@@ -112,4 +152,4 @@ const deletePublicationTool = defineTool({
   },
 });
 
-export const STATUS_TOOLS = [setPublicationStatusTool, deletePublicationTool];
+export const STATUS_TOOLS = [setPublicationStatusTool, deletePublicationTool, archiveTool];
