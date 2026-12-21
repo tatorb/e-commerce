@@ -227,12 +227,23 @@ const getMediaTool = defineTool({
   section: ['pipeline', 'publicaciones'],
   title: 'Ver las fotos y los videos de una publicación',
   description:
-    'Muestra las fotos y los videos de una publicación como en Organización de multimedia: las fotos elegidas en orden (la primera es la portada) con sus medidas, las que hay para elegir (las que tiene en el canal, las corregidas en el paso Fotos y las demás del producto), la línea del paso Fotos, las medidas que se pueden marcar, y los videos del producto con cuáles son clips. En una familia muestra todas sus medidas juntas: en_el_canal trae las fotos que cada medida tiene hoy en el canal, con en_el_canal_en_la_medida. Cada foto tiene una clave en «foto» que se usa para elegirla con set_publication_media. De cada foto dice de dónde sale: el producto, el protocolo y el paso con que se sacó y el lugar de ese paso en multimedia (paso_del_protocolo), la medida para la que se sacó (medida) y, en las imágenes con texto, su lugar fijo (lugar_fijo_en_multimedia), que le gana al orden del protocolo. Con eso se puede ordenar como pide la persona.',
+    'Muestra las fotos y los videos de una publicación como en Organización de multimedia: las fotos elegidas en orden (la primera es la portada) con sus medidas, las que hay para elegir (las que tiene en el canal, las corregidas en el paso Fotos y las demás del producto), la línea del paso Fotos, las medidas que se pueden marcar, y los videos del producto con cuáles son clips. En una familia muestra todas sus medidas juntas: en_el_canal trae las fotos que cada medida tiene hoy en el canal, con en_el_canal_en_la_medida. Cada foto tiene una clave en «foto» que se usa para elegirla con set_publication_media. De cada foto dice de dónde sale: el producto, el protocolo y el paso con que se sacó y el lugar de ese paso en multimedia (paso_del_protocolo), la medida para la que se sacó (medida) y, en las imágenes con texto, su lugar fijo (lugar_fijo_en_multimedia), que le gana al orden del protocolo. Con eso se puede ordenar como pide la persona. Antes de mostrar lee la carpeta Fotos/Originales del producto en el Drive: los archivos que se copiaron ahí y no estaban registrados entran a la línea del paso Fotos (linea_del_paso_imagenes), con el paso del protocolo y la medida que diga su nombre («producto · medida · paso · fecha hora»); si entró alguno, lo dice en drive. Para sumar una foto ya editada por su id del Drive, con su paso y lista para usar tal cual, add_photo_from_drive.',
   input: z.object({ cuenta: accountArg, publicacion: publicationArg }),
   readOnly: true,
   async run(ctx, args) {
     const { account, id } = await target(ctx, args);
-    return { ...(await asToolError(() => loadOut(ctx, account.id, id))), link_app: appLink(ctx, account, id) };
+    // Antes de mostrar, se lee Originales del producto en el Drive: lo que se copió ahí entra a la línea, con el paso
+    // y la medida que diga su nombre. Si el Drive no responde, se muestra lo que ya había y se avisa.
+    let drive: string | null = null;
+    try {
+      const pub = await ctx.db.publication.findUniqueOrThrow({ where: { id }, select: { productId: true } });
+      const { syncOriginals } = await import('@/lib/photos');
+      const r = await syncOriginals(ctx.db, { accountId: account.id, productId: pub.productId });
+      if (r.added > 0) drive = `${r.added === 1 ? 'Entró 1 foto nueva' : `Entraron ${r.added} fotos nuevas`} de Originales del Drive a la línea del paso Fotos.`;
+    } catch (e) {
+      drive = `No se pudo leer Originales del Drive ahora: ${e instanceof Error ? e.message.slice(0, 200) : 'sin detalle'}. Se muestra lo que ya estaba.`;
+    }
+    return { ...(await asToolError(() => loadOut(ctx, account.id, id))), ...(drive ? { drive: drive } : {}), link_app: appLink(ctx, account, id) };
   },
 });
 

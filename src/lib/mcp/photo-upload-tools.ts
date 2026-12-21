@@ -76,4 +76,48 @@ const createPhotoUploadTool = defineTool({
   },
 });
 
-export const PHOTO_UPLOAD_TOOLS = [createPhotoUploadTool];
+const addPhotoFromDriveTool = defineTool({
+  name: 'add_photo_from_drive',
+  section: ['pipeline', 'productos'],
+  title: 'Sumar al paso Fotos una foto ya editada del Drive',
+  description:
+    'Suma a la línea del paso Fotos del producto una foto que ya viene editada y está en el Drive del estudio, por el id o el link del archivo (drive_file_id), y le marca el paso del protocolo (paso: su nombre o su id; sin paso, el que diga el nombre del archivo, o ninguno). Si el archivo no está en Fotos/Originales del producto, se copia ahí con el nombre del protocolo y el de origen no se toca. Con tal_cual true (así viene) se usa tal cual: no pasa por la Mac y al canal va ese mismo archivo, si el canal lo acepta así; si no, devuelve el motivo y no la suma. Con tal_cual false entra a la línea para corregirse en la Mac. Si ese paso ya tenía otra foto de la misma medida, la nueva pasa adelante: al ordenar como el protocolo (set_publication_media con ordenar_como_el_protocolo) va la nueva y la anterior queda sin elegir, no se borra; reemplaza_a las lista. Queda en get_publication_media, en linea_del_paso_imagenes y en para_elegir.corregidas_en_el_paso_imagenes, con su clave. No la pone sola en ninguna publicación ni sube nada al canal: después hay que ordenar y subir con push_media.',
+  input: z.object({
+    cuenta: accountArg,
+    publicacion: publicationArg.describe('Una publicación del producto.'),
+    drive_file_id: z.string().min(1).describe('El id del archivo en el Drive, o su link.'),
+    paso: z.string().optional().describe('El paso del protocolo de fotos: su nombre o su id.'),
+    tal_cual: z.preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() === 'true' : v), z.boolean().default(true)).describe('true = se usa tal cual, sin pasar por la Mac. false = entra a la línea para corregirse.'),
+  }),
+  readOnly: false,
+  destructive: false,
+  async run(ctx: McpContext, args) {
+    const account = await resolveAccount(ctx, args.cuenta);
+    const publicationId = await resolvePublication(ctx, account.id, args.publicacion);
+    const { addPhotoFromDrive } = await import('@/lib/photo-drive');
+    const { PhotoError } = await import('@/lib/photos');
+    const { storageError } = await import('@/lib/stored-files');
+    try {
+      const r = await addPhotoFromDrive(ctx.db, { accountId: account.id, publicationId, fileRef: args.drive_file_id, step: args.paso ?? null, asIs: args.tal_cual, userId: ctx.userId });
+      return {
+        listo: true,
+        foto: `corregida:${r.editId}`,
+        archivo: r.name,
+        paso: r.step,
+        tal_cual: r.asIs,
+        ...(r.already ? { ya_estaba_en_la_linea: true } : {}),
+        ...(r.copied ? { se_copio_a_originales: true } : {}),
+        ...(r.replaces.length > 0 ? { reemplaza_a: r.replaces.map((x) => ({ foto: `corregida:${x.editId}`, archivo: x.name })), aviso: 'Al ordenar como el protocolo va la nueva. Las anteriores quedan sin elegir, no se borran.' } : {}),
+        como_sigue: r.asIs ? 'Ya se puede elegir: set_publication_media con su clave, o con ordenar_como_el_protocolo. Después push_media.' : 'Entró a la línea para corregirse en la Mac. Cuando esté aprobada se puede elegir.',
+        link_app: appLink(ctx, account, publicationId),
+      };
+    } catch (e) {
+      if (e instanceof PhotoError) throw new McpToolError(e.message);
+      const storage = storageError(e);
+      if (storage) throw new McpToolError(storage);
+      throw e;
+    }
+  },
+});
+
+export const PHOTO_UPLOAD_TOOLS = [createPhotoUploadTool, addPhotoFromDriveTool];

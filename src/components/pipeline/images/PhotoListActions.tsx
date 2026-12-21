@@ -1,7 +1,8 @@
 'use client';
 
 import { useState } from 'react';
-import { Archive, Images, Lock, RefreshCcw, Wand2 } from 'lucide-react';
+import { Archive, FolderInput, Images, Lock, RefreshCcw, Wand2 } from 'lucide-react';
+import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
@@ -9,6 +10,8 @@ import { PHOTO_NOTE_MAX } from '@/domain/photo-steps';
 import { StatusText } from '@/components/pipeline/StatusText';
 import { useStepAction } from '@/components/pipeline/useStepAction';
 import {
+  addDrivePhotoAction,
+  photoStepsAction,
   addChannelPhotosAction,
   archivePhotoAction,
   redoPhotoFromScratchAction,
@@ -43,6 +46,77 @@ export function ChannelPhotosButton({
         {pending ? 'Bajando…' : `Usar las fotos publicadas${count ? ` (${count})` : ''}`}
       </Button>
       <StatusText status={status} />
+    </div>
+  );
+}
+
+// Sumar una foto que ya viene editada y está en el Drive: se elige el archivo, su paso del protocolo y si va tal cual.
+export function DrivePhotoButton({ accountSlug, publicationId }: { accountSlug: string; publicationId: string }) {
+  const { run, pending, status } = useStepAction();
+  const [open, setOpen] = useState(false);
+  const [steps, setSteps] = useState<{ id: string; title: string; protocol: string }[] | null>(null);
+  const [file, setFile] = useState('');
+  const [stepId, setStepId] = useState('');
+  const [asIs, setAsIs] = useState(true);
+  const toggle = async () => {
+    setOpen((v) => !v);
+    if (steps === null) {
+      const r = await photoStepsAction(accountSlug, publicationId).catch(() => null);
+      setSteps(r && r.ok ? r.steps : []);
+    }
+  };
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" onClick={toggle}>
+          <FolderInput className="h-4 w-4" />
+          Agregar foto ya editada desde el Drive
+        </Button>
+        <StatusText status={status} />
+      </div>
+      {open ? (
+        <div className="space-y-3 rounded-md border bg-muted/30 p-3">
+          <div className="space-y-1.5">
+            <Label htmlFor="drive-photo-file">Link o id del archivo en el Drive</Label>
+            <Input id="drive-photo-file" value={file} onChange={(e) => setFile(e.target.value)} placeholder="https://drive.google.com/file/d/…" />
+            <p className="text-xs text-muted-foreground">Si no está en Originales del producto, se copia ahí. El archivo de origen no se toca.</p>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="drive-photo-step">Paso del protocolo</Label>
+            <select
+              id="drive-photo-step"
+              className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              value={stepId}
+              onChange={(e) => setStepId(e.target.value)}
+            >
+              <option value="">{steps === null ? 'Cargando los pasos…' : 'Sin paso, o el que diga el nombre del archivo'}</option>
+              {(steps ?? []).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.protocol} · {s.title}
+                </option>
+              ))}
+            </select>
+          </div>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={asIs} onChange={(e) => setAsIs(e.target.checked)} />
+            Usarla tal cual, sin pasar por la Mac
+          </label>
+          <Button
+            size="sm"
+            pending={pending}
+            disabled={pending || !file.trim()}
+            onClick={() =>
+              run(async () => {
+                const r = await addDrivePhotoAction(accountSlug, publicationId, { file, stepId: stepId || null, asIs });
+                if (r.ok) setFile('');
+                return r;
+              })
+            }
+          >
+            Agregar
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }

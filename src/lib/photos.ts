@@ -148,6 +148,9 @@ export async function syncOriginals(
     );
     let added = 0;
     const skipped: string[] = [];
+    // Los pasos y las medidas del producto se leen una vez, y solo si hay algo nuevo.
+    let marksOf: ((name: string) => { shootStepId: string | null; variantKey: string | null; variantLabel: string | null }) | null = null;
+    const nameMarks = async () => (marksOf ??= await (await import('./photo-drive')).nameMarksFor(db, args));
     for (const f of files) {
       if (known.has(driveRef(f.id))) continue;
       const problem = originalProblem(f);
@@ -155,7 +158,12 @@ export async function syncOriginals(
         skipped.push(problem);
         continue;
       }
-      await addDriveOriginal(db, { productId: args.productId, file: f, userId: null });
+      const edit = await addDriveOriginal(db, { productId: args.productId, file: f, userId: null });
+      // El nombre que arma Registro de productos trae el paso del protocolo y la medida: se le marcan.
+      const marks = (await nameMarks())(f.name ?? '');
+      if (marks.shootStepId || marks.variantKey) {
+        await db.photoEdit.update({ where: { id: edit.id }, data: { ...(marks.shootStepId && !edit.shootStepId ? { shootStepId: marks.shootStepId } : {}), ...(marks.variantKey && !edit.variantKey ? { variantKey: marks.variantKey, variantLabel: marks.variantLabel } : {}) } });
+      }
       added++;
     }
     return { added, skipped, folderUrl: photos ? folderUrl(photos) : null };

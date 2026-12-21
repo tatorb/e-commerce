@@ -13,7 +13,7 @@ import { buildPhotoView } from './build-views';
 import { photosHref, toggledPhotos } from './open-photos';
 import { PhotoLine } from './PhotoLine';
 import { PhotoUploader } from './PhotoUploader';
-import { ArchivePhotoButton, AsIsButton, ChannelPhotosButton, RedoUnansweredButton } from './PhotoListActions';
+import { ArchivePhotoButton, AsIsButton, ChannelPhotosButton, DrivePhotoButton, RedoUnansweredButton } from './PhotoListActions';
 import { asIsProblem, photoSizeProblem, type ChannelPhotoRules } from '@/domain/media';
 import { missedByClaude, photoTone, type PhotoTone } from '@/domain/photo-steps';
 import { PHOTO_TONE as TONE } from './tone';
@@ -156,6 +156,7 @@ export function ImagesStep({
               />
               <PhotoUploader accountSlug={accountSlug} publicationId={publicationId} photoRules={photoRules} channelName={channelName} />
               <ChannelPhotosButton accountSlug={accountSlug} publicationId={publicationId} count={channelPhotos} channelName={channelName} />
+              <DrivePhotoButton accountSlug={accountSlug} publicationId={publicationId} />
             </div>
           )}
 

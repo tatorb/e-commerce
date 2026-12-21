@@ -162,6 +162,38 @@ export async function addChannelPhotosAction(accountSlug: string, publicationId:
   });
 }
 
+/** Los pasos de foto del protocolo del producto, para elegir a cuál corresponde una foto ya editada. */
+export async function photoStepsAction(accountSlug: string, publicationId: string): Promise<{ ok: true; steps: { id: string; title: string; protocol: string }[] } | { ok: false; error: string }> {
+  return act(accountSlug, { section: ['pipeline', 'productos'], level: 'read' }, async () => {
+    await requireUser();
+    const account = await getAccountBySlug(accountSlug);
+    const productId = await productOf(accountSlug, publicationId);
+    if (!account || !productId) return NOT_FOUND as { ok: false; error: string };
+    const { photoStepsFor } = await import('@/lib/photo-measures');
+    const steps = await photoStepsFor(prisma, { accountId: account.id, productId });
+    return { ok: true, steps: steps.map((s) => ({ id: s.id, title: s.title, protocol: s.protocol })) };
+  });
+}
+
+/** Suma a la línea una foto ya editada que está en el Drive, con su paso del protocolo. */
+export async function addDrivePhotoAction(accountSlug: string, publicationId: string, input: { file: string; stepId: string | null; asIs: boolean }): Promise<Result> {
+  return act(accountSlug, { section: ['pipeline', 'productos'], does: 'Sumó una foto ya editada desde el Drive', publicationId }, async () => {
+    const user = await requireUser();
+    const account = await getAccountBySlug(accountSlug);
+    if (!account || !(await productOf(accountSlug, publicationId))) return NOT_FOUND;
+    return guard(accountSlug, async () => {
+      const { addPhotoFromDrive } = await import('@/lib/photo-drive');
+      const r = await addPhotoFromDrive(prisma, { accountId: account.id, publicationId, fileRef: input.file, step: input.stepId, asIs: input.asIs, userId: user.id });
+      return [
+        r.already ? 'Esa foto ya estaba en la línea.' : r.copied ? 'Se copió a Originales del producto y entró a la línea.' : 'Entró a la línea.',
+        r.step ? `Paso: ${r.step}.` : 'Sin paso.',
+        r.asIs ? 'Se usa tal cual.' : 'Va a corregirse en la Mac.',
+        r.replaces.length > 0 ? `Al ordenar como el protocolo va esta, y ${r.replaces.length === 1 ? 'la que había' : `las ${r.replaces.length} que había`} en ese paso ${r.replaces.length === 1 ? 'queda' : 'quedan'} sin elegir.` : '',
+      ].filter(Boolean).join(' ');
+    });
+  });
+}
+
 export async function approvePhotoStepAction(accountSlug: string, runId: string): Promise<Result> {
   return act(accountSlug, { section: ['pipeline', 'productos'], does: 'Aprobó un paso de una foto' }, async () => {
     const user = await requireUser();

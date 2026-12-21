@@ -253,6 +253,59 @@ describe.skipIf(!url)('fotos y archivos en el Drive', () => {
     expect(edit.runs.map((x) => x.status)).toEqual(['QUEUED']);
   });
 
+  it('una foto ya editada del Drive entra a la línea con su paso: por el nombre al leer Originales, o por su id con la herramienta', async () => {
+    const { addPhotoFromDrive, marksFromName, driveFileId } = await import('@/lib/photo-drive');
+    const channel = await db.channel.upsert({ where: { kind: 'MERCADOLIBRE' }, update: {}, create: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
+    const store = await db.store.create({ data: { accountId, channelId: channel.id, name: 'Tienda' } });
+    const pub = (await db.publication.create({ data: { productId, storeId: store.id, title: 'Publicación', channelStatus: 'UNPUBLISHED' } })).id;
+    const protocol = await db.shootProtocol.create({ data: { accountId, name: 'Pistones', productType: 'Pistón' } });
+    const kit = (await db.shootStep.create({ data: { protocolId: protocol.id, title: 'Kit completo', position: 0, mediaPosition: 0 } })).id;
+    const side = (await db.shootStep.create({ data: { protocolId: protocol.id, title: 'De costado', position: 1, mediaPosition: 1 } })).id;
+    const steps = [{ id: kit, title: 'Kit completo' }, { id: side, title: 'De costado' }];
+    // El nombre que arma Registro de productos: producto, medida, paso y fecha.
+    expect(marksFromName('WKU-7008 · Kit completo · 2026-12-20 10.30.00.jpg', steps, []).step?.id).toBe(kit);
+    expect(marksFromName('WKU-7008 · STD · de costado · 2026-12-20 10.30.00.jpg', steps, [{ key: 'k-std', label: 'STD' }])).toMatchObject({ step: { id: side }, measure: { key: 'k-std' } });
+    // El producto no se toma como paso, y un nombre cualquiera no marca nada.
+    expect(marksFromName('Kit completo · 2026-12-20.jpg', steps, []).step).toBeNull();
+    expect(marksFromName('IMG_1234.jpg', steps, [])).toEqual({ step: null, measure: null });
+    expect(driveFileId('https://drive.google.com/file/d/12hbL2BAXL15fjEggaIQygzgtdfz2Y-wG/view?usp=sharing')).toBe('12hbL2BAXL15fjEggaIQygzgtdfz2Y-wG');
+    expect(driveFileId('12hbL2BAXL15fjEggaIQygzgtdfz2Y-wG')).toBe('12hbL2BAXL15fjEggaIQygzgtdfz2Y-wG');
+    expect(driveFileId('no es un id')).toBeNull();
+
+    // 1. Copiada a Originales con el nombre del protocolo: al leer la carpeta entra con su paso.
+    const originals = await folder('originales');
+    google.addFile({ name: 'Kit de pistones · Kit completo · 2026-12-20 10.30.00.jpg', mimeType: 'image/jpeg', parents: [originals], data: Buffer.alloc(80) });
+    google.addFile({ name: 'suelta.jpg', mimeType: 'image/jpeg', parents: [originals], data: Buffer.alloc(80) });
+    expect((await syncOriginals(db, { accountId, productId })).added).toBe(2);
+    const first = await db.photoEdit.findFirstOrThrow({ where: { originalName: { startsWith: 'Kit de pistones' } } });
+    expect(first).toMatchObject({ shootStepId: kit, asIs: false });
+    expect((await db.photoEdit.findFirstOrThrow({ where: { originalName: 'suelta.jpg' } })).shootStepId).toBeNull();
+
+    // 2. Un archivo que está en otra carpeta del Drive, por su id: se copia a Originales, queda tal cual y con su paso.
+    const elsewhere = google.addFile({ name: 'master final.jpg', mimeType: 'image/jpeg', parents: ['otra-carpeta'], data: Buffer.alloc(120) });
+    await expect(addPhotoFromDrive(db, { accountId, publicationId: pub, fileRef: elsewhere.id, step: 'No existe', asIs: true, userId })).rejects.toThrow('No hay un paso');
+    await expect(addPhotoFromDrive(db, { accountId, publicationId: pub, fileRef: 'archivo-que-no-existe-123', step: 'Kit completo', asIs: true, userId })).rejects.toThrow('No se encontró ese archivo');
+    const r = await addPhotoFromDrive(db, { accountId, publicationId: pub, fileRef: elsewhere.id, step: 'kit completo', asIs: true, userId, now: new Date('2026-12-21T15:00:00Z') });
+    expect(r).toMatchObject({ step: 'Kit completo', asIs: true, copied: true, already: false, name: 'Kit de pistones · Kit completo · 2026-12-21 15.00.00.jpg' });
+    // El archivo de origen sigue donde estaba.
+    expect(google.files.get(elsewhere.id)).toMatchObject({ trashed: false, parents: ['otra-carpeta'] });
+    expect(namesIn(originals)).toContain('Kit de pistones · Kit completo · 2026-12-21 15.00.00.jpg');
+    const added = await db.photoEdit.findUniqueOrThrow({ where: { id: r.editId } });
+    expect(added).toMatchObject({ productId, asIs: true, shootStepId: kit });
+    // Ese paso ya tenía una foto: la nueva pasa adelante, y la anterior sigue ahí.
+    expect(r.replaces).toEqual([{ editId: first.id, name: first.originalName }]);
+    const order = await db.photoEdit.findMany({ where: { productId, shootStepId: kit, archivedAt: null }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }], select: { id: true } });
+    expect(order.map((o) => o.id)).toEqual([added.id, first.id]);
+    // Lista para elegir en la publicación.
+    expect(JSON.stringify(await loadMediaSources(db, accountId, pub))).toContain(added.id);
+
+    // 3. Uno que ya está en Originales, sin paso en el nombre: se le marca el pedido, sin copiarlo, y no entra dos veces.
+    const loose = [...google.files.values()].find((f) => f.name === 'suelta.jpg')!;
+    const again = await addPhotoFromDrive(db, { accountId, publicationId: pub, fileRef: loose.id, step: side, asIs: false, userId });
+    expect(again).toMatchObject({ step: 'De costado', asIs: false, copied: false, already: true, replaces: [] });
+    expect(await db.photoEdit.count({ where: { productId } })).toBe(3);
+  });
+
   it('las fotos copiadas a Originales desde la Mac entran a la línea, una sola vez', async () => {
     const originals = await folder('originales');
     google.addFile({ name: 'desde la mac.HEIC', mimeType: 'image/heif', parents: [originals], data: Buffer.alloc(50) });
