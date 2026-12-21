@@ -76,7 +76,7 @@ export type RecreatePlan = {
   // La categoría destino no se pidió: se propone la que tiene la mayoría de las opciones activas.
   proposedCategory: string | null;
   // Si ya se había empezado y se cortó: la principal nueva ya creada y sus opciones. Se retoma desde ahí.
-  resume: { newMainId: string; externalId: string; existing: { id: string; plan: number; externalId: string }[] } | null;
+  resume: { newMainId: string; externalId: string; existing: { id: string; plan: number; externalId: string }[]; adopted?: boolean } | null;
 };
 
 async function load(db: Db, accountId: string, publicationId: string) {
@@ -190,12 +190,18 @@ export async function planRecreate(db: Db, args: RecreateArgs): Promise<Recreate
 
   const alive = all.filter((p) => p.externalId && !GONE.includes(p.channelCopy?.status ?? p.channelStatus) && !p.channelCopy?.missingSince);
   // Si una vuelta anterior se cortó: la principal nueva ya está en el canal. Las suyas no son viejas.
-  const resumed = await resumedMain(db, all, alive);
-  const fresh = resumed ? alive.filter((p) => p.id === resumed.id || p.mainOptionId === resumed.id) : [];
+  const marked = await resumedMain(db, all, alive);
+  // O ya hay una viva en la categoría destino, creada por otro camino, mientras las demás siguen en otra categoría:
+  // esa es la nueva. No se crea otra principal ni se la finaliza: se le suman las formas de cobro que le faltan.
+  const there = marked ? [] : alive.filter((p) => p.channelCopy?.categoryId === categoryId);
+  const elsewhere = alive.filter((p) => p.channelCopy?.categoryId !== categoryId);
+  const adopted = !marked && !joinRef && there.length > 0 && elsewhere.length > 0 ? (there.find((p) => (p.channelCopy?.installments ?? p.installments ?? NO_INSTALLMENTS) === NO_INSTALLMENTS) ?? there[0]) : null;
+  const resumed = marked ?? adopted;
+  const fresh = adopted ? there : resumed ? alive.filter((p) => p.id === resumed.id || p.mainOptionId === resumed.id) : [];
   const live = alive.filter((p) => !fresh.includes(p));
   if (live.length === 0 && !resumed) throw new RecreateError(`El producto no tiene publicaciones vivas en ${channelName}: no hay nada que recrear. Creala con create_in_channel.`);
   const figures = new Map((await listScoredPublications(args.accountId, { productId: pub.productId }, db)).map((r) => [r.id, r]));
-  const oldMainId = resumed?.recreatedFromId ?? live.find((p) => !p.mainOptionId)?.id ?? live[0]?.mainOptionId ?? live[0]?.id ?? resumed!.id;
+  const oldMainId = (adopted ? null : resumed?.recreatedFromId) ?? live.find((p) => !p.mainOptionId)?.id ?? live[0]?.mainOptionId ?? live[0]?.id ?? resumed!.id;
   const old: OldOption[] = live.map((p) => {
     const status = p.channelCopy?.status ?? p.channelStatus;
     const plan = p.channelCopy?.installments ?? p.installments ?? NO_INSTALLMENTS;
@@ -243,7 +249,11 @@ export async function planRecreate(db: Db, args: RecreateArgs): Promise<Recreate
   }
   // Sin fotos elegidas, al aplicar se le copian las de la principal vieja.
   const photosFromOld = !!chosen && !resumed && (parseMedia(chosen.media)?.length ?? 0) === 0;
-  if (resumed) {
+  if (adopted) {
+    notes.push(
+      `${adopted.externalId} ya está viva en ${category.name} (${category.id}): se toma como la nueva${measure ? ` de ${measure.label}` : ''}, no se crea otra principal ni se la finaliza. ${toCreate.length > 0 ? `Se le crean ${toCreate.map((t) => t.label.toLowerCase()).join(', ')}` : 'Ya tiene todas sus formas de cobro'}, y después se finalizan las viejas.`,
+    );
+  } else if (resumed) {
     notes.push(
       `Ya se había empezado: la nueva ${resumed.externalId} está en ${channelName}${existing.length > 1 ? ` con ${existing.length} formas de cobro` : ''}. Se retoma: ${toCreate.length > 0 ? `se crean ${toCreate.map((t) => t.label.toLowerCase()).join(', ')} y ` : ''}se finalizan las viejas que quedan, sin crear la nueva de nuevo.`,
     );
@@ -287,7 +297,7 @@ export async function planRecreate(db: Db, args: RecreateArgs): Promise<Recreate
     measure,
     untouched,
     proposedCategory: proposed ? category.id : null,
-    resume: resumed ? { newMainId: resumed.id, externalId: resumed.externalId!, existing } : null,
+    resume: resumed ? { newMainId: resumed.id, externalId: resumed.externalId!, existing, adopted: Boolean(adopted) } : null,
   };
 }
 
@@ -373,6 +383,15 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
     newMainId = plan.resume.newMainId;
     newCode = plan.resume.externalId;
     for (const e of plan.resume.existing) created.push({ plan: e.plan, label: planLabel(e.plan), externalId: e.externalId, confirmed: false, error: null });
+    if (plan.resume.adopted) {
+      // La que ya estaba en la categoría destino pasa a ser la principal nueva: deja de colgar de la vieja, y las
+      // otras que ya estén en esa categoría pasan a ser sus opciones.
+      const others = plan.resume.existing.filter((e) => e.id !== newMainId).map((e) => e.id);
+      await db.$transaction([
+        db.publication.update({ where: { id: newMainId }, data: { mainOptionId: null, recreatedFromId: oldMainId } }),
+        ...(others.length > 0 ? [db.publication.updateMany({ where: { id: { in: others } }, data: { mainOptionId: newMainId } })] : []),
+      ]);
+    }
   } else {
     // 1. La principal nueva en la app, en la categoría destino, con las fotos de la vieja si no tiene.
     newMainId = plan.newMain.id ?? (await copyAsNew(db, oldMainId));

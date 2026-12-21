@@ -211,6 +211,34 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     expect((await db.task.findFirstOrThrow()).status).toBe('DONE');
   });
 
+  it('si la medida ya tiene una viva en la categoría destino, esa es la nueva: no se crea otra principal ni se la finaliza, solo las formas de cobro que le faltan', async () => {
+    // Creada por otro camino: ya está en la categoría destino, sin cuotas, y en la app cuelga de la principal vieja.
+    const there = await db.publication.create({ data: { productId, storeId, externalId: 'MLA700', title: 'Combo viejo', installments: 0, price: 72631, channelStatus: 'ACTIVE', mainOptionId: oldMain } });
+    await db.channelCopy.create({ data: { publicationId: there.id, readAt: new Date(), status: 'ACTIVE', installments: 0, price: 72631, categoryId: 'MLA458878' } });
+    const plan = await planRecreate(db, { accountId, publicationId: there.id, categoryId: 'MLA458878', allPlans: true });
+    expect(plan.resume).toMatchObject({ newMainId: there.id, externalId: 'MLA700', adopted: true });
+    // No figura entre las viejas, y no se crea otra sin cuotas.
+    expect(plan.old.map((o) => o.externalId)).toEqual(['MLA100', 'MLA103', 'MLA109']);
+    expect(plan.toCreate).toEqual([
+      { plan: 3, label: '3 cuotas', price: 83868, main: false },
+      { plan: 9, label: '9 cuotas', price: 99861, main: false },
+    ]);
+    expect(plan.notes.join(' ')).toContain('MLA700 ya está viva en Kits de Juntas (MLA458878): se toma como la nueva');
+    // Pedida por una vieja, da el mismo plan.
+    expect((await planRecreate(db, { accountId, publicationId: oldMain, categoryId: 'MLA458878', allPlans: true })).resume).toMatchObject({ newMainId: there.id, adopted: true });
+
+    stillUnderReview.add(nine);
+    steps.length = 0;
+    const r = await applyRecreate(db, { accountId, publicationId: there.id, categoryId: 'MLA458878', allPlans: true, userId: 'u1' });
+    expect(steps.filter((s) => !s.startsWith('leer'))).toEqual(['crear opción 3 a 83868 recreando', 'crear opción 9 a 99861 recreando', 'finalizar MLA100', 'finalizar MLA103']);
+    expect(r.newMainId).toBe(there.id);
+    expect(r.closed).toEqual(['MLA100', 'MLA103']);
+    // Pasa a ser la principal nueva, con sus opciones, y sigue viva.
+    expect(await db.publication.findUniqueOrThrow({ where: { id: there.id } })).toMatchObject({ mainOptionId: null, recreatedFromId: oldMain, channelStatus: 'ACTIVE' });
+    expect(await db.publication.count({ where: { mainOptionId: there.id } })).toBe(2);
+    expect((await listPendingClose(db, accountId)).map((p) => p.externalId)).toEqual(['MLA109']);
+  });
+
   it('si el canal dice que no tres veces, deja de reintentar y la tarea pide hacerlo a mano; una falla pasajera no cuenta', async () => {
     stillUnderReview.add(nine);
     await applyRecreate(db, { accountId, publicationId: fresh, categoryId: 'MLA458878', allPlans: true, userId: 'u1' });
