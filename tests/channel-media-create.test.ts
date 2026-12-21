@@ -161,6 +161,7 @@ type Item = {
   variations?: Variation[];
   status?: 'active' | 'paused' | 'closed' | 'under_review' | 'inactive';
   deleted?: boolean;
+  frozen?: boolean;
   // Los motivos del estado, y si Mercado Libre deja eliminarla aunque no esté finalizada por la tienda.
   sub?: string[];
   deletable?: boolean;
@@ -289,6 +290,8 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
           if (it.status !== 'closed' && !it.deletable) return json(400, { message: 'Validation error', cause: [{ code: 'item.deleted.invalid', message: 'Only closed items can be deleted' }] });
           it.deleted = true;
         } else {
+          // Una en revisión que pide corregir datos: Mercado Libre no deja tocarle el estado.
+          if (it.frozen) return json(400, { message: 'Validation error', cause: [{ code: 'item.status.not_modifiable', message: 'Cannot update item in status under_review' }] });
           if (body.status === 'active' && it.quantity === 0) {
             return json(400, { message: 'Validation error', cause: [{ code: 'item.available_quantity.invalid', message: 'Item without stock cannot be activated' }] });
           }
@@ -1375,6 +1378,39 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       // La lectura trae el mismo estado.
       await readAll();
       expect((await db.publication.findUniqueOrThrow({ where: { id: pub.id } })).channelStatus).toBe('CLOSED');
+    });
+
+    it('sacar de la venta una en revisión: se le pide finalizar al canal y, si no deja, eliminar; lo que responde vuelve tal cual', async () => {
+      const { takeOffSale } = await import('@/lib/channel-status');
+      const pub = await db.publication.create({ data: { productId, storeId, externalId: 'MLA1', title: 'Kit Embrague Ford Ka' } });
+      Object.assign(items.MLA1, { status: 'under_review', sub: ['waiting_for_patch'], frozen: true });
+      await readAll();
+      expect((await db.publication.findUniqueOrThrow({ where: { id: pub.id } })).channelStatus).toBe('UNDER_REVIEW');
+      // El pedido común ni llega al canal: la app la frena por estar en revisión.
+      calls.length = 0;
+      const plain = await changeStatus(db, { accountId, publicationIds: [pub.id], action: 'close', userId: null });
+      expect(plain.failed[0].message).toBe('Está en revisión, no se puede finalizar.');
+      expect(calls.filter((c) => c.method === 'PUT')).toEqual([]);
+      // Este sí se lo pide: finalizar y, como no deja, eliminar. Tampoco deja: vuelven los dos errores del canal.
+      const no = await takeOffSale(db, { accountId, publicationId: pub.id, userId: null });
+      expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([{ status: 'closed' }, { deleted: 'true' }]);
+      expect(no).toMatchObject({ done: false, status: 'UNDER_REVIEW' });
+      expect(no.attempts.map((a) => [a.step, a.transient])).toEqual([['close', false], ['delete', false]]);
+      expect(no.attempts[0].error).toContain('under_review');
+      expect(no.attempts[1].error).toContain('Only closed items can be deleted');
+      expect(await db.channelSyncChange.count({ where: { publicationId: pub.id, kind: 'STATUS_FAILED' } })).toBe(2);
+      // Si el canal deja eliminarla sin finalizar, queda eliminada.
+      items.MLA1.deletable = true;
+      const yes = await takeOffSale(db, { accountId, publicationId: pub.id, userId: null });
+      expect(yes).toMatchObject({ done: true, status: 'DELETED' });
+      expect((await db.publication.findUniqueOrThrow({ where: { id: pub.id } })).channelStatus).toBe('DELETED');
+      // Y si deja finalizarla, alcanza con eso.
+      const other = await db.publication.create({ data: { productId, storeId, externalId: 'MLA2', title: 'Kit Embrague Ford Ka' } });
+      items.MLA2 = { ...items.MLA1, deleted: false, deletable: false, frozen: false, status: 'under_review', sub: ['waiting_for_patch'] };
+      await readAll();
+      calls.length = 0;
+      expect(await takeOffSale(db, { accountId, publicationId: other.id, userId: null })).toMatchObject({ done: true, status: 'CLOSED', attempts: [] });
+      expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([{ status: 'closed' }]);
     });
 
     it('solo se elimina una finalizada; queda archivada y ya no se lee', async () => {

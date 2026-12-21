@@ -123,6 +123,55 @@ export async function changeStatus(
   return result;
 }
 
+export type OffSaleAttempt = { step: 'close' | 'delete'; error: string; transient: boolean };
+
+// Una falla pasajera del canal o de la conexión: no dice nada sobre si el canal deja hacerlo.
+const PASSING = /\(código (5\d\d|429)\)|demasiados pedidos|no respondi|tard[oó] demasiado|fetch failed|timeout|volver a conectar|no est[aá] conectada/i;
+
+/**
+ * Sacar de la venta, para siempre, una publicación que ya fue reemplazada: se finaliza y, si el canal no deja
+ * finalizarla en el estado en que está (en revisión o inactiva porque pide corregir datos), se prueba eliminarla, que
+ * es lo que ofrece su panel. Cada camino se le pide al canal de verdad, con el estado de ese momento, y lo que
+ * responde vuelve tal cual. No decide por el estado que conoce la app: una en revisión también se intenta.
+ */
+export async function takeOffSale(db: Db, args: { accountId: string; publicationId: string; userId: string | null }): Promise<{ done: boolean; status: ChannelStatus; attempts: OffSaleAttempt[] }> {
+  let p = await load(db, args.accountId, args.publicationId);
+  try {
+    await readOne(db, { accountId: args.accountId, publicationId: args.publicationId });
+    p = await load(db, args.accountId, args.publicationId);
+  } catch (e) {
+    console.error('No se pudo leer el estado en el canal', e instanceof Error ? e.message : e);
+  }
+  if (p.channelStatus === 'CLOSED' || p.channelStatus === 'DELETED') return { done: true, status: p.channelStatus, attempts: [] };
+  const channelName = channelNameOf(p);
+  const publisher = getChannelPublisher(p.store.channel.kind);
+  const cannot = !p.externalId ? `Todavía no está publicada en ${channelName}.` : !publisher ? `Todavía no se puede cambiar el estado en ${channelName} desde la app.` : p.store.connection?.status !== 'ACTIVE' ? `La tienda no está conectada con ${channelName}, conectala en Conexión.` : null;
+  if (cannot || !publisher) return { done: false, status: p.channelStatus, attempts: [{ step: 'close', error: cannot ?? '', transient: true }] };
+  const attempts: OffSaleAttempt[] = [];
+  // Eliminar sin finalizar antes solo se prueba en las que el canal tiene frenadas: en una viva, finalizar tiene que andar.
+  const steps: ('close' | 'delete')[] = p.channelStatus === 'UNDER_REVIEW' || p.channelStatus === 'INACTIVE' ? ['close', 'delete'] : ['close'];
+  for (const step of steps) {
+    const to = STATUS_ACTIONS[step].to;
+    try {
+      await withAccessToken(db, p.store.id, async (token) => {
+        for (const target of listingTargets(p)) await publisher.setStatus(token, target, step, { exact: true });
+      });
+    } catch (e) {
+      if (!(e instanceof PublishError) && !(e instanceof ConnectError)) throw e;
+      attempts.push({ step, error: e.message, transient: e instanceof ConnectError || PASSING.test(e.message) });
+      await db.channelSyncChange.create({ data: { publicationId: p.id, field: 'status', kind: 'STATUS_FAILED', before: p.channelStatus, after: to, message: e.message, userId: args.userId } });
+      continue;
+    }
+    await db.$transaction([
+      db.publication.update({ where: { id: p.id }, data: { channelStatus: to } }),
+      db.channelCopy.updateMany({ where: { publicationId: p.id }, data: { status: to } }),
+      db.channelSyncChange.create({ data: { publicationId: p.id, field: 'status', kind: 'STATUS_CHANGED', before: p.channelStatus, after: to, userId: args.userId } }),
+    ]);
+    return { done: true, status: to, attempts };
+  }
+  return { done: false, status: p.channelStatus, attempts };
+}
+
 type RelistMeasure = VariantLike & { key: string; label: string; externalId: string | null };
 
 /** Las medidas de la publicación en el canal, para pedir la cantidad de cada una. Vacío si tiene una sola. */

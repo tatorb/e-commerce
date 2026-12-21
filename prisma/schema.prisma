@@ -606,6 +606,12 @@ model Publication {
   closeWantedAt     DateTime?
   closeWantedWhy    String?
   closeTaskId       String?
+  // Los intentos: cuántos van, cuándo fue el último y qué respondió el canal. closeManual: el canal no deja
+  // finalizarla ni eliminarla desde la app, no se reintenta más y hay que hacerlo a mano en su panel.
+  closeTries        Int                   @default(0)
+  closeLastTryAt    DateTime?
+  closeLastError    String?
+  closeManual       Boolean               @default(false)
   // La principal nueva de un producto recreado en otra categoría: la principal vieja de la que salió.
   // Si el recreado se corta a mitad, con esto se retoma sin crear otra.
   recreatedFromId   String?

@@ -254,7 +254,8 @@ export interface ChannelPublisher {
   /** Cambia esos datos de catálogo; los demás quedan como están. Lanza PublishError si el canal no lo acepta. */
   updateAttributes(accessToken: string, externalId: string, attributes: ChannelAttributeUpdate[]): Promise<void>;
   /** Pausa, reactiva, finaliza o elimina. Lanza PublishError si el canal no lo acepta. */
-  setStatus(accessToken: string, externalId: string, change: ChannelStatusChange): Promise<void>;
+  // exact: el error trae además la respuesta del canal tal cual, para dejarla anotada.
+  setStatus(accessToken: string, externalId: string, change: ChannelStatusChange, opts?: { exact?: boolean }): Promise<void>;
   /** Republica una finalizada: el canal crea otra con los mismos datos. Devuelve su código. */
   relist(accessToken: string, externalId: string, relist: ChannelRelist): Promise<{ externalId: string; url: string | null }>;
 }

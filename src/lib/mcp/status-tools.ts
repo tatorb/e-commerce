@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CHANNEL_STATUS_LABEL, channelStatusLabel, STATUS_ACTIONS } from '@/domain/channel-status';
+import { CHANNEL_STATUS_LABEL, channelStatusLabel, CLOSE_MAX_TRIES, STATUS_ACTIONS } from '@/domain/channel-status';
 import { changeStatus, deleteInChannel, deletePlan } from '@/lib/channel-status';
 import { McpToolError, accountArg, defineTool, publicationArg, resolveAccount, resolvePublication } from './tool';
 
@@ -15,12 +15,16 @@ const setPublicationStatusTool = defineTool({
   section: 'subir',
   title: 'Pausar, reactivar o finalizar una publicación en el canal',
   description:
-    'Pausa una publicación activa, reactiva una pausada o inactiva, o finaliza una activa, pausada o inactiva, en el canal. Pausada no se ve ni se vende. Finalizada tampoco, y no tiene vuelta atrás: para volver a venderla hay que republicarla, con otro código, y pierde sus visitas. Para finalizar, repetí el código de la publicación en confirmar_codigo. Una que se quedó sin stock conviene reactivarla después de cargar el stock del producto: si el canal no deja, devuelve el motivo. Si es una publicación vieja con varias medidas adentro, el cambio va a todas. Eliminar se hace en la app. Antes de cambiarlo, mostrale a la persona qué publicación vas a cambiar y esperá que confirme; para finalizar, que confirme el código.',
+    `Pausa una publicación activa, reactiva una pausada o inactiva, o finaliza una activa, pausada o inactiva, en el canal. Pausada no se ve ni se vende. Finalizada tampoco, y no tiene vuelta atrás: para volver a venderla hay que republicarla, con otro código, y pierde sus visitas. Para finalizar, repetí el código de la publicación en confirmar_codigo. Una que se quedó sin stock conviene reactivarla después de cargar el stock del producto: si el canal no deja, devuelve el motivo. Si es una publicación vieja con varias medidas adentro, el cambio va a todas. Eliminar se hace en la app. Con dejar_pendiente, si no se puede finalizar ahora (por ejemplo porque el canal la tiene en revisión y pide corregir datos), queda anotada por finalizar, con una tarea: la app se lo pide al canal en el momento y después cada hora, primero finalizar y, si el canal no deja, eliminar, que es lo que ofrece su panel. La respuesta trae lo que contestó el canal, tal cual. Si el canal dice que no ${CLOSE_MAX_TRIES} veces, la app deja de reintentar y la tarea pide eliminarla a mano en el panel del canal; se cierra sola cuando la lee finalizada o eliminada. Sirve para las viejas de un producto que se recreó en otra categoría. Antes de cambiarlo, mostrale a la persona qué publicación vas a cambiar y esperá que confirme; para finalizar, que confirme el código.`,
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
     accion: z.enum(['pausar', 'reactivar', 'finalizar']).describe('pausar = deja de verse y de venderse; reactivar = vuelve a la venta; finalizar = se cierra para siempre.'),
     confirmar_codigo: z.string().optional().describe('Para finalizar: el código de la publicación en el canal, por ejemplo MLA123456789, el mismo que confirmó la persona.'),
+    dejar_pendiente: z
+      .preprocess((v) => (typeof v === 'string' ? v.trim().toLowerCase() === 'true' : v), z.boolean().optional())
+      .describe('Para finalizar: true = si ahora no se puede, queda anotada por finalizar con una tarea, y la app lo intenta en el momento y después cada hora (finalizar y, si no, eliminar).'),
+    motivo: z.string().max(300).optional().describe('Con dejar_pendiente: por qué hay que finalizarla, para la tarea.'),
   }),
   readOnly: false,
   destructive: true,
@@ -37,6 +41,27 @@ const setPublicationStatusTool = defineTool({
     }
     const r = await changeStatus(ctx.db, { accountId: account.id, publicationIds: [publicationId], action, userId: ctx.userId });
     const failed = r.failed[0];
+    if (failed && action === 'close' && args.dejar_pendiente) {
+      // Queda anotada, y se le pide al canal ahora mismo por los dos caminos: finalizar y, si no deja, eliminar.
+      // Se carga recién acá: trae media base consigo, y este archivo lo usan pruebas que no la tienen.
+      const { closePendingPass, markPendingClose } = await import('@/lib/recreate');
+      const why = args.motivo?.trim() || 'Hay que sacarla de la venta: ya fue reemplazada.';
+      const marked = await markPendingClose(ctx.db, { accountId: account.id, publicationIds: [publicationId], why, userId: ctx.userId });
+      const pass = await closePendingPass(ctx.db, { publicationIds: [publicationId] });
+      const now = await ctx.db.publication.findUniqueOrThrow({ where: { id: publicationId }, select: { channelStatus: true, closeTries: true, closeLastError: true, closeManual: true, closeTaskId: true } });
+      if (pass.closed > 0) return { listo: true, estado: CHANNEL_STATUS_LABEL[now.channelStatus], como: 'El canal no dejó finalizarla con el pedido común, pero sí por el otro camino.' };
+      return {
+        listo: false,
+        quedo_por_finalizar: true,
+        ...(marked.taskId ? { tarea_nueva: marked.taskId } : { ya_estaba_anotada: true }),
+        estado: CHANNEL_STATUS_LABEL[now.channelStatus],
+        intentos: now.closeTries,
+        respuesta_del_canal: now.closeLastError ?? failed.message,
+        como_sigue: now.closeManual
+          ? 'El canal no deja finalizarla ni eliminarla desde la app: hay que eliminarla a mano en su panel. La app ya no reintenta, y cierra la tarea cuando la lea finalizada o eliminada.'
+          : `La app lo reintenta cada hora, hasta ${CLOSE_MAX_TRIES} veces. Si el canal sigue diciendo que no, la tarea pide eliminarla a mano en su panel.`,
+      };
+    }
     if (failed) throw new McpToolError(`No se pudo ${STATUS_ACTIONS[action].label.toLowerCase()}: ${failed.message}`);
     return { listo: true, estado: CHANNEL_STATUS_LABEL[STATUS_ACTIONS[action].to], publicacion: r.done[0]?.title ?? null };
   },

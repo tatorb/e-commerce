@@ -5,7 +5,7 @@ import { productChannelCategories } from '@/lib/channel-category';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import type { ChannelStatus } from '@/generated/prisma/enums';
 import { getChannelAdapter } from '@/channels';
-import { CHANNEL_STATUS_LABEL, STATUS_ACTIONS } from '@/domain/channel-status';
+import { CHANNEL_STATUS_LABEL, CLOSE_MAX_TRIES, STATUS_ACTIONS } from '@/domain/channel-status';
 import { CatalogError, normalizeText } from '@/domain/catalog-data';
 import { channelPhotos, parseMedia, type PhotoRef } from '@/domain/media';
 import { channelTextMarks } from '@/lib/text-images/channel-codes';
@@ -14,7 +14,7 @@ import { ensureChannelCategory } from '@/lib/catalog-categories';
 import { loadCatalogData, saveCatalogData } from '@/lib/catalog-data';
 import { parseNameValueList } from '@/domain/name-value';
 import { createChecks, createInChannel, sameChannelFamily } from '@/lib/channel-create';
-import { changeStatus } from '@/lib/channel-status';
+import { changeStatus, takeOffSale } from '@/lib/channel-status';
 import { readOne } from '@/lib/channel-sync';
 import { listScoredPublications } from '@/lib/queries/scoring';
 import { createSaleOption, SaleOptionCopyError } from '@/lib/sale-option-copy';
@@ -497,10 +497,46 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
   return { plan, newMainId, created, closed: plan.old.filter((o) => r.done.some((d) => d.id === o.id)).map((o) => o.externalId), pending, warnings, joined, keptOld: [], ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}) };
 }
 
-/** Deja anotado que hay que finalizarlas, con una tarea que lo avisa. */
-export async function markPendingClose(db: Db, args: { accountId: string; publicationIds: string[]; why: string; userId: string | null; now?: Date }): Promise<void> {
+// Después de tantos intentos en que el canal dijo que no, sin que fuera una falla pasajera, no se reintenta más:
+// hay que hacerlo a mano en su panel.
+export { CLOSE_MAX_TRIES };
+
+const HOW_BY_HAND =
+  'El canal no deja finalizarlas ni eliminarlas desde la app en el estado en que están. Hay que eliminarlas a mano en su panel (en Mercado Libre: Central de vendedores, Publicaciones, elegir la publicación, Eliminar). La app dejó de reintentar y cierra esta tarea sola cuando las lea finalizadas o eliminadas.';
+
+const stamp = (d: Date, timeZone: string) => new Intl.DateTimeFormat('es-AR', { timeZone, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
+
+/** La descripción de la tarea, con lo que respondió el canal en el último intento de cada publicación. */
+async function describeCloseTask(db: Db, taskId: string): Promise<void> {
+  const task = await db.task.findUnique({ where: { id: taskId }, select: { status: true, account: { select: { timezone: true } } } });
+  if (!task || task.status === 'DONE') return;
+  const rows = await db.publication.findMany({
+    where: { closeTaskId: taskId },
+    orderBy: { externalId: 'asc' },
+    select: { id: true, externalId: true, closeWantedWhy: true, closeTries: true, closeLastTryAt: true, closeLastError: true, closeManual: true },
+  });
+  if (rows.length === 0) return;
+  const lines = rows.map((r) => {
+    const code = r.externalId ?? r.id;
+    if (r.closeTries === 0 || !r.closeLastTryAt) return `- ${code}: todavía no se intentó.`;
+    return `- ${code}: ${r.closeTries} ${r.closeTries === 1 ? 'intento' : 'intentos'}, el último el ${stamp(r.closeLastTryAt, task.account.timezone)}. ${r.closeLastError ?? 'Sin respuesta del canal.'}${r.closeManual ? ' Ya no se reintenta.' : ''}`;
+  });
+  const manual = rows.filter((r) => r.closeManual).length;
+  const tail =
+    manual === rows.length
+      ? HOW_BY_HAND
+      : manual > 0
+        ? `${HOW_BY_HAND} Las demás se siguen reintentando cada hora.`
+        : `La app lo reintenta cada hora, hasta ${CLOSE_MAX_TRIES} veces por publicación: primero finalizar y, si el canal no deja, eliminar. Cierra esta tarea cuando lo logra.`;
+  const description = [`${rows[0].closeWantedWhy ?? ''} Quedan por finalizar en el canal:`.trim(), ...lines, tail].join('\n');
+  await db.task.update({ where: { id: taskId }, data: { description } });
+}
+
+/** Deja anotado que hay que finalizarlas, con una tarea que lo avisa. Las que ya estaban anotadas no se repiten. */
+export async function markPendingClose(db: Db, args: { accountId: string; publicationIds: string[]; why: string; userId: string | null; now?: Date }): Promise<{ taskId: string | null; added: string[] }> {
   const now = args.now ?? new Date();
-  const rows = await db.publication.findMany({ where: { id: { in: args.publicationIds } }, select: { id: true, externalId: true } });
+  const rows = await db.publication.findMany({ where: { id: { in: args.publicationIds }, closeWantedAt: null, product: { accountId: args.accountId } }, select: { id: true, externalId: true } });
+  if (rows.length === 0) return { taskId: null, added: [] };
   const codes = rows.map((r) => r.externalId ?? r.id);
   const task = await db.task.create({
     data: {
@@ -512,7 +548,8 @@ export async function markPendingClose(db: Db, args: { accountId: string; public
       publications: { create: rows.map((r) => ({ publicationId: r.id })) },
     },
   });
-  await db.publication.updateMany({ where: { id: { in: rows.map((r) => r.id) } }, data: { closeWantedAt: now, closeWantedWhy: args.why, closeTaskId: task.id } });
+  await db.publication.updateMany({ where: { id: { in: rows.map((r) => r.id) } }, data: { closeWantedAt: now, closeWantedWhy: args.why, closeTaskId: task.id, closeTries: 0, closeLastTryAt: null, closeLastError: null, closeManual: false } });
+  return { taskId: task.id, added: codes };
 }
 
 /** Las que quedan por finalizar de la cuenta, para Por subir. */
@@ -520,45 +557,72 @@ export async function listPendingClose(db: Db, accountId: string) {
   return db.publication.findMany({
     where: { closeWantedAt: { not: null }, product: { accountId } },
     orderBy: { closeWantedAt: 'asc' },
-    select: { id: true, externalId: true, title: true, channelStatus: true, closeWantedAt: true, closeWantedWhy: true },
+    select: { id: true, externalId: true, title: true, channelStatus: true, closeWantedAt: true, closeWantedWhy: true, closeTries: true, closeLastTryAt: true, closeLastError: true, closeManual: true },
   });
 }
 
+const STEP_LABEL = { close: 'Finalizar', delete: 'Eliminar' } as const;
+
 /**
- * En la tarea de cada hora: vuelve a intentar finalizar las que quedaron
- * pendientes. Las que ya están finalizadas o eliminadas salen de la lista, y la
- * tarea se cierra cuando no queda ninguna.
+ * En la tarea de cada hora: vuelve a intentar sacar de la venta las que quedaron pendientes. Se lo pide al canal de
+ * verdad, también a las que están en revisión: primero finalizar y, si no deja, eliminar. Lo que responde el canal
+ * queda en la tarea y en el registro de la publicación. Si el canal dice que no tres veces, deja de reintentar y la
+ * tarea pide hacerlo a mano. Las que ya están finalizadas o eliminadas salen de la lista, y la tarea se cierra cuando
+ * no queda ninguna.
  */
-export async function closePendingPass(db: Db, opts: { budgetMs?: number } = {}): Promise<{ closed: number; still: number }> {
+export async function closePendingPass(db: Db, opts: { budgetMs?: number; now?: Date; force?: boolean; publicationIds?: string[] } = {}): Promise<{ closed: number; still: number; manual: number }> {
   const started = Date.now();
+  const now = opts.now ?? new Date();
   const rows = await db.publication.findMany({
-    where: { closeWantedAt: { not: null } },
-    select: { id: true, channelStatus: true, closeTaskId: true, product: { select: { accountId: true } } },
+    where: { closeWantedAt: { not: null }, ...(opts.publicationIds ? { id: { in: opts.publicationIds } } : {}) },
+    orderBy: { closeLastTryAt: { sort: 'asc', nulls: 'first' } },
+    select: { id: true, channelStatus: true, closeTaskId: true, closeTries: true, closeManual: true, product: { select: { accountId: true } } },
   });
   let closed = 0;
   let still = 0;
-  const tasks = new Map<string, string>();
+  let manual = 0;
+  const finished = new Map<string, string>();
+  const touched = new Set<string>();
   for (const p of rows) {
     if (opts.budgetMs !== undefined && Date.now() - started > opts.budgetMs) break;
     let done = p.channelStatus === 'CLOSED' || p.channelStatus === 'DELETED';
-    if (!done) {
-      const r = await changeStatus(db, { accountId: p.product.accountId, publicationIds: [p.id], action: 'close', userId: null }).catch(() => null);
-      done = Boolean(r && r.done.length > 0);
-    }
-    if (!done) {
-      still++;
+    // Si el canal la sacó de revisión y volvió a estar a la venta, se intenta de nuevo.
+    if (!done && p.closeManual && !opts.force && p.channelStatus !== 'ACTIVE' && p.channelStatus !== 'PAUSED') {
+      // Ya no se le pide al canal: sale de la lista cuando la lectura la traiga finalizada o eliminada.
+      manual++;
       continue;
     }
+    if (!done) {
+      const r = await takeOffSale(db, { accountId: p.product.accountId, publicationId: p.id, userId: null }).catch((e) => ({ done: false, attempts: [{ step: 'close' as const, error: e instanceof Error ? e.message : 'No se pudo.', transient: true }] }));
+      done = r.done;
+      if (!done) {
+        // Una falla pasajera no cuenta como intento: no dice si el canal deja o no.
+        const real = r.attempts.filter((a) => !a.transient);
+        const tries = p.closeTries + (real.length > 0 ? 1 : 0);
+        const giveUp = real.length > 0 && tries >= CLOSE_MAX_TRIES;
+        const text = r.attempts.map((a) => `${STEP_LABEL[a.step]}: ${a.error}`).join(' ').slice(0, 1500);
+        await db.publication.update({ where: { id: p.id }, data: { closeTries: tries, closeLastTryAt: now, closeLastError: text || null, closeManual: giveUp } });
+        if (p.closeTaskId) touched.add(p.closeTaskId);
+        if (giveUp) manual++;
+        else still++;
+        continue;
+      }
+    }
     closed++;
-    await db.publication.update({ where: { id: p.id }, data: { closeWantedAt: null, closeWantedWhy: null, closeTaskId: null } });
-    if (p.closeTaskId) tasks.set(p.closeTaskId, p.product.accountId);
+    await db.publication.update({ where: { id: p.id }, data: { closeWantedAt: null, closeWantedWhy: null, closeTaskId: null, closeTries: 0, closeLastTryAt: null, closeLastError: null, closeManual: false } });
+    if (p.closeTaskId) {
+      finished.set(p.closeTaskId, p.product.accountId);
+      touched.add(p.closeTaskId);
+    }
   }
-  // La tarea se cierra cuando ninguna de sus publicaciones queda pendiente.
-  for (const [taskId, accountId] of tasks) {
+  // La tarea se cierra cuando ninguna de sus publicaciones queda pendiente; si quedan, cuenta lo que respondió el canal.
+  for (const taskId of touched) {
     const left = await db.publication.count({ where: { closeTaskId: taskId } });
-    if (left === 0) await setTaskStatus(db, { accountId, taskId, status: 'DONE' }).catch(() => undefined);
+    const accountId = finished.get(taskId);
+    if (left === 0 && accountId) await setTaskStatus(db, { accountId, taskId, status: 'DONE' }).catch(() => undefined);
+    else if (left > 0) await describeCloseTask(db, taskId).catch((e) => console.error('No se pudo actualizar la tarea de finalizar', e instanceof Error ? e.message : e));
   }
-  return { closed, still };
+  return { closed, still, manual };
 }
 
 // ───────────────────────────── Las fotos de la nueva ─────────────────────────────

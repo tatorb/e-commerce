@@ -251,13 +251,13 @@ const STATUS_KNOWN: { pattern: RegExp; message: string }[] = [
 ];
 
 /** Lo mismo que send, con los motivos de los cambios de estado. */
-async function sendStatus(method: 'PUT' | 'POST', path: string, token: string, body: unknown): Promise<unknown> {
+async function sendStatus(method: 'PUT' | 'POST', path: string, token: string, body: unknown, exact = false): Promise<unknown> {
   try {
     return await mlSend(method, path, token, body);
   } catch (e) {
     if (e instanceof MercadoLibreRequestError && !e.changeUnknown && ![401, 403, 404, 429].includes(e.status)) {
       const { known } = findKnown(e.body, STATUS_KNOWN);
-      if (known) throw new PublishError(known.message);
+      if (known) throw new PublishError(exact ? `${known.message} (código ${e.status})${fullBody(e.body)}` : known.message);
     }
     throw translated(e);
   }
@@ -580,8 +580,8 @@ export const mercadolibrePublisher: ChannelPublisher = {
     return out;
   },
 
-  async setStatus(accessToken, externalId, change) {
-    await sendStatus('PUT', `/items/${encodeURIComponent(externalId)}`, accessToken, STATUS_BODY[change]);
+  async setStatus(accessToken, externalId, change, opts) {
+    await sendStatus('PUT', `/items/${encodeURIComponent(externalId)}`, accessToken, STATUS_BODY[change], opts?.exact);
   },
 
   async relist(accessToken, externalId, r) {

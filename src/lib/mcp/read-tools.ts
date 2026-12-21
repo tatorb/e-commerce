@@ -753,6 +753,7 @@ const getPublication = defineTool({
       loadSaleOptions(ctx.db, id),
       ctx.db.channelCopy.findUnique({ where: { publicationId: id }, select: { status: true, statusReason: true, readAt: true } }),
     ]);
+    const closing = await ctx.db.publication.findUniqueOrThrow({ where: { id }, select: { closeWantedAt: true, closeWantedWhy: true, closeTries: true, closeLastTryAt: true, closeLastError: true, closeManual: true } });
     // La competencia: la de esta publicación o, si el tipo la comparte, la del producto.
     const competitorsOf = (await competitorOwner(ctx.db, id))!;
     const competitors = await loadCompetitors(ctx.db, competitorsOf, COMPETITOR_SELECT);
@@ -784,6 +785,19 @@ const getPublication = defineTool({
               estado: CHANNEL_STATUS_LABEL[copyState.status],
               motivo: copyState.statusReason ?? 'el canal no informa ninguno',
               leido: when(copyState.readAt, account),
+            },
+          }
+        : {}),
+      // Anotada por finalizar: cuántas veces se le pidió al canal y qué respondió.
+      ...(closing.closeWantedAt
+        ? {
+            por_finalizar: {
+              desde: when(closing.closeWantedAt, account),
+              por_que: closing.closeWantedWhy,
+              intentos: closing.closeTries,
+              ultimo_intento: closing.closeLastTryAt ? when(closing.closeLastTryAt, account) : null,
+              respuesta_del_canal: closing.closeLastError,
+              como_sigue: closing.closeManual ? 'El canal no deja finalizarla ni eliminarla desde la app: hay que eliminarla a mano en su panel. La app ya no reintenta.' : 'La app lo reintenta cada hora: finalizar y, si el canal no deja, eliminar.',
             },
           }
         : {}),

@@ -88,7 +88,29 @@ vi.mock('@/lib/channel-status', () => ({
     }
     return { done, failed };
   },
+  // Sacarla de la venta: finalizar y, si el canal no deja, eliminar. offSale dice qué responde el canal a cada paso.
+  takeOffSale: async (db: PrismaClient, args: { publicationId: string }) => {
+    const p = await db.publication.findUniqueOrThrow({ where: { id: args.publicationId } });
+    if (p.channelStatus === 'CLOSED' || p.channelStatus === 'DELETED') return { done: true, status: p.channelStatus, attempts: [] };
+    const attempts: { step: 'close' | 'delete'; error: string; transient: boolean }[] = [];
+    for (const step of ['close', 'delete'] as const) {
+      if (step === 'delete' && p.channelStatus !== 'UNDER_REVIEW' && p.channelStatus !== 'INACTIVE') break;
+      steps.push(`${step === 'close' ? 'finalizar' : 'eliminar'} ${p.externalId}`);
+      const answer = stillUnderReview.has(p.id) ? offSale(step) : null;
+      if (answer) {
+        attempts.push({ step, ...answer });
+        continue;
+      }
+      const to = step === 'close' ? 'CLOSED' : 'DELETED';
+      await db.publication.update({ where: { id: p.id }, data: { channelStatus: to } });
+      await db.channelCopy.updateMany({ where: { publicationId: p.id }, data: { status: to } });
+      return { done: true, status: to, attempts };
+    }
+    return { done: false, status: p.channelStatus, attempts };
+  },
 }));
+// Lo que responde el canal al finalizar y al eliminar una en revisión. Null: lo acepta.
+let offSale: (step: 'close' | 'delete') => { error: string; transient: boolean } | null = (step) => ({ error: step === 'close' ? 'Mercado Libre no deja este cambio por el estado de la publicación: item.status.not_modifiable' : 'Mercado Libre no deja eliminarla: solo se elimina una finalizada.', transient: false });
 
 const { planRecreate, applyRecreate, closePendingPass, listPendingClose, RecreateError, attributesForCategory } = await import('@/lib/recreate');
 const { categoryAlerts } = await import('@/lib/channel-category');
@@ -173,11 +195,59 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     expect(task.publications.map((t) => t.publicationId)).toEqual([nine]);
 
     // Cada hora se reintenta: mientras siga en revisión, queda; cuando se puede, se finaliza y la tarea se cierra.
-    expect(await closePendingPass(db)).toEqual({ closed: 0, still: 1 });
+    steps.length = 0;
+    expect(await closePendingPass(db)).toEqual({ closed: 0, still: 1, manual: 0 });
+    // Se le pidió al canal de verdad, aunque esté en revisión: finalizar y, como no dejó, eliminar.
+    expect(steps).toEqual(['finalizar MLA109', 'eliminar MLA109']);
+    // Lo que respondió el canal queda en la publicación y en la tarea.
+    expect(await db.publication.findUniqueOrThrow({ where: { id: nine } })).toMatchObject({ closeTries: 1, closeManual: false, closeLastError: expect.stringContaining('Finalizar: Mercado Libre no deja este cambio por el estado de la publicación: item.status.not_modifiable Eliminar: Mercado Libre no deja eliminarla') });
+    const described = (await db.task.findFirstOrThrow()).description;
+    expect(described).toContain('- MLA109: 1 intento, el último el');
+    expect(described).toContain('item.status.not_modifiable');
+    expect(described).toContain('La app lo reintenta cada hora');
     stillUnderReview.clear();
-    expect(await closePendingPass(db)).toEqual({ closed: 1, still: 0 });
+    expect(await closePendingPass(db)).toEqual({ closed: 1, still: 0, manual: 0 });
     expect(await listPendingClose(db, accountId)).toEqual([]);
     expect((await db.task.findFirstOrThrow()).status).toBe('DONE');
+  });
+
+  it('si el canal dice que no tres veces, deja de reintentar y la tarea pide hacerlo a mano; una falla pasajera no cuenta', async () => {
+    stillUnderReview.add(nine);
+    await applyRecreate(db, { accountId, publicationId: fresh, categoryId: 'MLA458878', allPlans: true, userId: 'u1' });
+    // Una falla pasajera del canal: no cuenta como intento.
+    const before = offSale;
+    offSale = () => ({ error: 'Mercado Libre no respondió (código 502)', transient: true });
+    expect(await closePendingPass(db)).toEqual({ closed: 0, still: 1, manual: 0 });
+    expect((await db.publication.findUniqueOrThrow({ where: { id: nine } })).closeTries).toBe(0);
+    offSale = before;
+    expect(await closePendingPass(db)).toEqual({ closed: 0, still: 1, manual: 0 });
+    expect(await closePendingPass(db)).toEqual({ closed: 0, still: 1, manual: 0 });
+    expect(await closePendingPass(db)).toEqual({ closed: 0, still: 0, manual: 1 });
+    expect(await db.publication.findUniqueOrThrow({ where: { id: nine } })).toMatchObject({ closeTries: 3, closeManual: true });
+    const task = await db.task.findFirstOrThrow();
+    expect(task.status).not.toBe('DONE');
+    expect(task.description).toContain('- MLA109: 3 intentos');
+    expect(task.description).toContain('Ya no se reintenta.');
+    expect(task.description).toContain('Hay que eliminarlas a mano en su panel');
+    // Ya no se le pide más al canal.
+    steps.length = 0;
+    expect(await closePendingPass(db)).toEqual({ closed: 0, still: 0, manual: 1 });
+    expect(steps).toEqual([]);
+    // Cuando alguien la elimina a mano y la lectura la trae eliminada, sale de la lista y la tarea se cierra.
+    await db.publication.update({ where: { id: nine }, data: { channelStatus: 'DELETED' } });
+    expect(await closePendingPass(db)).toEqual({ closed: 1, still: 0, manual: 0 });
+    expect(await listPendingClose(db, accountId)).toEqual([]);
+    expect((await db.task.findFirstOrThrow()).status).toBe('DONE');
+  });
+
+  it('anotar por finalizar una que no tenía tarea, sin repetir las que ya están anotadas', async () => {
+    const { markPendingClose } = await import('@/lib/recreate');
+    const first = await markPendingClose(db, { accountId, publicationIds: [nine, three], why: 'Ya fueron reemplazadas.', userId: 'u1' });
+    expect(first.added).toEqual(expect.arrayContaining(['MLA109', 'MLA103']));
+    expect(await db.task.count()).toBe(1);
+    const again = await markPendingClose(db, { accountId, publicationIds: [nine], why: 'Ya fueron reemplazadas.', userId: 'u1' });
+    expect(again).toEqual({ taskId: null, added: [] });
+    expect(await db.task.count()).toBe(1);
   });
 
   it('la nueva sin fotos toma las de la vieja en el mismo orden: 3 del canal tal cual y 3 imágenes con texto', async () => {

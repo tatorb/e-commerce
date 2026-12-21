@@ -179,6 +179,12 @@ export default async function PipelinePage({
                       <p className="text-xs text-muted-foreground">
                         {CHANNEL_STATUS_LABEL[p.channelStatus]}. {p.closeWantedWhy}
                       </p>
+                      {p.closeTries > 0 ? (
+                        <p className="text-xs text-muted-foreground">
+                          {p.closeTries} {p.closeTries === 1 ? 'intento' : 'intentos'}. {p.closeLastError}
+                        </p>
+                      ) : null}
+                      {p.closeManual ? <p className="text-xs font-medium text-destructive">El canal no deja finalizarla ni eliminarla desde la app: hay que eliminarla a mano en su panel.</p> : null}
                     </li>
                   ))}
                 </ul>

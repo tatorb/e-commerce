@@ -43,6 +43,9 @@ export function statusHelp(status: ChannelStatus, channelName: string, needsFix 
 /** Lo que se puede hacer con el estado de una publicación desde la app. */
 export type StatusAction = 'pause' | 'activate' | 'close' | 'delete' | 'relist';
 
+// Cuántas veces se le pide al canal finalizar una que quedó pendiente antes de pedir que se haga a mano.
+export const CLOSE_MAX_TRIES = 3;
+
 export const STATUS_ACTIONS: Record<StatusAction, { label: string; done: string; from: ChannelStatus[]; to: ChannelStatus }> = {
   pause: { label: 'Pausar', done: 'pausada', from: ['ACTIVE'], to: 'PAUSED' },
   activate: { label: 'Reactivar', done: 'reactivada', from: ['PAUSED', 'INACTIVE'], to: 'ACTIVE' },
