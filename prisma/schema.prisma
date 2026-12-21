@@ -3462,3 +3462,36 @@ model PromotionRun {
   @@index([accountId, startedAt])
   @@map("promotion_runs")
 }
+
+// Una subida de foto por link de un solo uso (src/lib/photo-upload.ts): quien
+// tiene el link manda una imagen con un PUT y queda como foto del producto.
+// Del link se guarda solo su huella. Vence a los 30 minutos y sirve una vez.
+model PhotoUpload {
+  id            String    @id @default(cuid())
+  tokenHash     String    @unique
+  accountId     String
+  productId     String
+  publicationId String
+  fileName      String
+  // El paso del protocolo que se le marca a la foto, si se pidió.
+  shootStepId   String?
+  createdById   String?
+  expiresAt     DateTime
+  // Si llega en partes: la subida abierta en el Drive, el total y lo recibido.
+  sessionUrl    String?
+  total         Int?
+  type          String?
+  width         Int?
+  height        Int?
+  received      Int       @default(0)
+  // Cuándo se empezó a usar y cuándo terminó: usada, no sirve más.
+  claimedAt     DateTime?
+  usedAt        DateTime?
+  photoEditId   String?
+  size          Int?
+  lastError     String?
+  createdAt     DateTime  @default(now())
+
+  @@index([accountId, createdAt])
+  @@map("photo_uploads")
+}

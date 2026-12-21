@@ -87,7 +87,7 @@ describe.skipIf(!url)('fotos y archivos en el Drive', () => {
 
   beforeEach(async () => {
     await db.$executeRawUnsafe(
-      'TRUNCATE drive_connections, drive_folders, photo_step_runs, photo_edits, product_files, image_workers, shoot_protocols, products, accounts, users CASCADE',
+      'TRUNCATE drive_connections, drive_folders, photo_step_runs, photo_edits, photo_uploads, product_files, image_workers, shoot_protocols, products, accounts, users CASCADE',
     );
     google.files.clear();
     blobs.clear();
@@ -118,6 +118,90 @@ describe.skipIf(!url)('fotos y archivos en el Drive', () => {
     }
     return withDriveToken(db, (token) => runOutputs(token, runId));
   }
+
+  // Una imagen JPG mínima, con su tamaño en el encabezado, y relleno hasta el peso pedido.
+  const jpg = (bytes: number, width = 1200, height = 900) => {
+    const head = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, height >> 8, height & 255, width >> 8, width & 255, 0x03]);
+    return Buffer.concat([head, Buffer.alloc(Math.max(0, bytes - head.length), 7)]);
+  };
+  const png = () => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 3, 32, 0, 0, 2, 88]), Buffer.alloc(100, 1)]);
+
+  it('subir una foto por un link de un solo uso: queda como foto del producto, lista para elegir, y el link no sirve dos veces', async () => {
+    const { createPhotoUpload, receivePhotoUpload, photoUploadState, discardUploadedPhoto, imageSize } = await import('@/lib/photo-upload');
+    const channel = await db.channel.upsert({ where: { kind: 'MERCADOLIBRE' }, update: {}, create: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
+    const store = await db.store.create({ data: { accountId, channelId: channel.id, name: 'Tienda' } });
+    const pub = (await db.publication.create({ data: { productId, storeId: store.id, title: 'Publicación', channelStatus: 'UNPUBLISHED' } })).id;
+    expect(imageSize(jpg(200))).toEqual({ width: 1200, height: 900, type: 'image/jpeg' });
+    expect(imageSize(png())).toEqual({ width: 800, height: 600, type: 'image/png' });
+    expect(imageSize(Buffer.from('no es una imagen'))).toBeNull();
+
+    await expect(createPhotoUpload(db, { accountId, publicationId: pub, fileName: 'catalogo.pdf', userId })).rejects.toThrow('.jpg, .jpeg o .png');
+    await expect(createPhotoUpload(db, { accountId, publicationId: pub, fileName: 'a.jpg', step: 'No existe', userId })).rejects.toThrow('No hay un paso');
+    const now = new Date();
+    const made = await createPhotoUpload(db, { accountId, publicationId: pub, fileName: 'Portada catálogo.jpg', userId, now });
+    expect(made.expiresAt.getTime() - now.getTime()).toBe(30 * 60_000);
+    // Del link se guarda solo su huella.
+    expect(JSON.stringify(await db.photoUpload.findMany())).not.toContain(made.token);
+    expect((await photoUploadState(db, { accountId, uploadId: made.id })).state).toBe('esperando');
+
+    // Lo que no es una imagen, o no es JPG ni PNG, no entra, y el link sigue sirviendo.
+    await expect(receivePhotoUpload(db, { token: made.token, type: 'application/pdf', range: null, data: jpg(200) })).rejects.toThrow('JPG o PNG');
+    await expect(receivePhotoUpload(db, { token: made.token, type: 'image/jpeg', range: null, data: Buffer.from('no es una imagen') })).rejects.toThrow('no es una imagen JPG o PNG válida');
+    await expect(receivePhotoUpload(db, { token: 'otro-link', type: 'image/jpeg', range: null, data: jpg(200) })).rejects.toThrow('no existe');
+
+    const r = await receivePhotoUpload(db, { token: made.token, type: 'image/jpeg', range: null, data: jpg(5000) });
+    expect(r).toMatchObject({ done: true, received: 5000, total: 5000, photo: { size: 5000, width: 1200, height: 900, step: false } });
+    const edit = await db.photoEdit.findUniqueOrThrow({ where: { id: r.photo!.id } });
+    expect(edit).toMatchObject({ productId, asIs: true, originalName: 'Portada catálogo.jpg', originalSize: 5000, shootStepId: null, width: 1200, height: 900 });
+    // Está en Originales del producto, en el Drive.
+    expect(namesIn(await folder('originales'))).toEqual(['Portada catálogo.jpg']);
+    // Y aparece entre las fotos listas para elegir en la publicación, con su clave.
+    const sources = await loadMediaSources(db, accountId, pub);
+    expect(JSON.stringify(sources)).toContain(edit.id);
+    expect(r.photo!.key).toBe(`corregida:${edit.id}`);
+    expect(await photoUploadState(db, { accountId, uploadId: made.id })).toMatchObject({ state: 'llegó', size: 5000, photoEditId: edit.id });
+    // Un solo uso.
+    await expect(receivePhotoUpload(db, { token: made.token, type: 'image/jpeg', range: null, data: jpg(200) })).rejects.toThrow('ya se usó');
+    expect(await db.photoEdit.count({ where: { productId } })).toBe(1);
+
+    // Vencido, no sirve.
+    const old = await createPhotoUpload(db, { accountId, publicationId: pub, fileName: 'tarde.png', userId, now: new Date(Date.now() - 31 * 60_000) });
+    await expect(receivePhotoUpload(db, { token: old.token, type: 'image/png', range: null, data: png() })).rejects.toThrow('venció');
+    expect((await photoUploadState(db, { accountId, uploadId: old.id })).state).toBe('vencida');
+
+    // La de prueba se saca: sale del producto y su archivo va a la papelera.
+    expect(await discardUploadedPhoto(db, { accountId, uploadId: made.id })).toEqual({ removed: true, key: `corregida:${edit.id}` });
+    expect((await db.photoEdit.findUniqueOrThrow({ where: { id: edit.id } })).archivedAt).not.toBeNull();
+    expect(namesIn(await folder('originales'))).toEqual([]);
+    expect(JSON.stringify(await loadMediaSources(db, accountId, pub))).not.toContain(edit.id);
+  });
+
+  it('una foto de más de 4 MB llega en partes, con su paso del protocolo marcado', async () => {
+    const { createPhotoUpload, receivePhotoUpload, photoUploadState, UPLOAD_PART_BYTES } = await import('@/lib/photo-upload');
+    const channel = await db.channel.upsert({ where: { kind: 'MERCADOLIBRE' }, update: {}, create: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
+    const store = await db.store.create({ data: { accountId, channelId: channel.id, name: 'Tienda' } });
+    const pub = (await db.publication.create({ data: { productId, storeId: store.id, title: 'Publicación', channelStatus: 'UNPUBLISHED' } })).id;
+    const protocol = await db.shootProtocol.create({ data: { accountId, name: 'Pistones', productType: 'Pistón' } });
+    const stepId = (await db.shootStep.create({ data: { protocolId: protocol.id, title: 'Portada', position: 0, mediaPosition: 0 } })).id;
+    const made = await createPhotoUpload(db, { accountId, publicationId: pub, fileName: 'grande.jpg', step: 'portada', userId });
+    expect(made.step).toBe('Portada');
+    const total = 6 * 1024 * 1024;
+    const data = jpg(total);
+    // Entera no entra: cada pedido trae hasta 4 MB.
+    await expect(receivePhotoUpload(db, { token: made.token, type: 'image/jpeg', range: null, data })).rejects.toThrow('hasta 4 MB');
+    await expect(receivePhotoUpload(db, { token: made.token, type: 'image/jpeg', range: `bytes 0-${UPLOAD_PART_BYTES - 1}/${11 * 1024 * 1024}`, data: data.subarray(0, UPLOAD_PART_BYTES) })).rejects.toThrow('más de 10 MB');
+    const first = await receivePhotoUpload(db, { token: made.token, type: 'image/jpeg', range: `bytes 0-${UPLOAD_PART_BYTES - 1}/${total}`, data: data.subarray(0, UPLOAD_PART_BYTES) });
+    expect(first).toEqual({ done: false, received: UPLOAD_PART_BYTES, total });
+    expect(await photoUploadState(db, { accountId, uploadId: made.id })).toMatchObject({ state: 'en_partes', received: UPLOAD_PART_BYTES, total });
+    // Una parte fuera de lugar no entra.
+    await expect(receivePhotoUpload(db, { token: made.token, type: 'image/jpeg', range: `bytes 0-9/${total}`, data: data.subarray(0, 10) })).rejects.toThrow('Se esperaba la parte');
+    const last = await receivePhotoUpload(db, { token: made.token, type: 'image/jpeg', range: `bytes ${UPLOAD_PART_BYTES}-${total - 1}/${total}`, data: data.subarray(UPLOAD_PART_BYTES) });
+    expect(last).toMatchObject({ done: true, photo: { size: total, step: true, width: 1200, height: 900 } });
+    expect(await db.photoEdit.findUniqueOrThrow({ where: { id: last.photo!.id } })).toMatchObject({ shootStepId: stepId, asIs: true, originalSize: total });
+    const file = [...google.files.values()].find((f) => f.name === 'grande.jpg')!;
+    expect(file.data.length).toBe(total);
+    expect(file.data.equals(data)).toBe(true);
+  });
 
   it('el trabajador sube al Drive sin la llave, y la app encuentra cada archivo de su intento', async () => {
     const edit = await addDriveOriginal(db, { productId, file: { id: 'orig1', name: 'IMG_1.HEIC', size: 10 }, userId });
