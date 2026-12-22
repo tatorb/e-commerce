@@ -133,7 +133,7 @@ describe.skipIf(!url)('search_channel_competitors', () => {
   });
 
   beforeEach(async () => {
-    await db.$executeRawUnsafe('TRUNCATE competitor_listings, channel_connections, publications, products, stores, channels, accounts, users CASCADE');
+    await db.$executeRawUnsafe('TRUNCATE competitor_reads, competitor_listings, channel_connections, publications, products, stores, channels, accounts, users CASCADE');
     seen.length = 0;
     waits.length = 0;
     apiItems = true;
@@ -255,6 +255,103 @@ describe.skipIf(!url)('search_channel_competitors', () => {
     expect(only.resultados.map((x: { marca: string; de_donde: string }) => [x.marca, x.de_donde])).toEqual([['Sabo', 'api'], ['Ciccarelli', 'api']]);
     expect(only.resultados[0].preguntas_de_donde).toBe('api');
     expect((await call({ busquedas: [{ publicacion: 'MLA1', publicaciones_del_canal: ['nada'] }] })).data.busquedas[0].error).toContain('ningún código');
+  });
+
+  it('por el navegador: queda pedida, la extensión abre cada página que le dice la app y el resultado sale con el mismo formato', async () => {
+    const { claimCompetitorRead, receiveCompetitorPage } = await import('@/lib/competitor-read');
+    const accountIds = [(await db.account.findFirstOrThrow()).id];
+    // El servidor de la app recibe la página anti robots: la respuesta dice cómo seguir.
+    robots = true;
+    const blockedRun = await call({ busquedas: [{ publicacion: 'MLA1' }] });
+    expect(blockedRun.data.por_el_navegador).toContain('por_el_navegador: true');
+    // Pedida por el navegador: no lee nada desde el servidor.
+    seen.length = 0;
+    const asked = await call({ busquedas: [{ publicacion: 'MLA1', marca: 'Sabó', numero_de_pieza: '74040' }, { publicacion: 'MLA404' }], por_busqueda: 3, con_preguntas: true, por_el_navegador: true });
+    expect(asked.data).toMatchObject({ estado: 'pedida', busquedas_pedidas: 1, no_se_pidieron: [expect.objectContaining({ publicacion: 'MLA404' })] });
+    expect(seen).toEqual([]);
+    const id = asked.data.lectura as string;
+    expect((await call({ lectura: id })).data).toMatchObject({ estado: 'pedida, todavía no la tomó la extensión', paginas_leidas: 0 });
+
+    // Lo que hace la extensión: toma la lectura, abre la página que le dicen (en el navegador no hay página anti robots) y manda el HTML.
+    robots = false;
+    const opened: string[] = [];
+    const job = await claimCompetitorRead(db, { accountIds });
+    expect(job).toMatchObject({ id, step: { kind: 'search' } });
+    let step = job!.step as { key: string; kind: string; url: string } | null;
+    let last = { done: false, stopped: null as string | null };
+    while (step) {
+      opened.push(`${step.kind} ${new URL(step.url).pathname}`);
+      const html = await (await fetch(step.url)).text();
+      const r = await receiveCompetitorPage(db, { accountIds, readId: id, key: step.key, html });
+      step = r.step;
+      last = r;
+    }
+    expect(last).toEqual({ step: null, done: true, stopped: null });
+    // Una página de resultados, el detalle de las que hizo falta mirar y las preguntas de las que quedaron.
+    expect(opened[0]).toMatch(/^search /);
+    expect(opened.filter((o) => o.startsWith('item ')).map((o) => o.split('/MLA-')[1])).toEqual(['10000010', '10000011', '10000012', '10000013', '10000014']);
+    expect(opened.filter((o) => o.startsWith('questions '))).toEqual(['questions /noindex/questions/MLA10000011']);
+
+    const done = await call({ lectura: id });
+    expect(done.data).toMatchObject({ estado: 'terminada', paginas_leidas: 7, leido_por: expect.stringContaining('extensión de Chrome') });
+    const row = done.data.busquedas[0];
+    // La publicidad y la de la tienda propia no están; las que no coinciden con los filtros, tampoco.
+    expect(row).toMatchObject({ publicacion: 'MLA1', encontrados_en_la_pagina: 5, publicidades_que_se_saltearon: 1, de_la_tienda_propia_que_se_sacaron: 1, descartados_por_no_coincidir: 3 });
+    expect(codes(row)).toEqual(['MLA10000011']);
+    // El mismo formato que la lectura del servidor.
+    expect(row.resultados[0]).toEqual({
+      titulo: 'Juego de juntas MLA10000011',
+      link: expect.stringContaining('/MLA-10000011'),
+      de_donde: 'navegador',
+      vendedor: 'VENDEDOR_20',
+      precio: 900,
+      precio_antes_del_descuento: 1200,
+      cuotas_sin_interes: null,
+      envio_gratis: null,
+      vendidos: 25,
+      marca: 'Sabo',
+      numero_de_pieza: '74.040',
+      codigo_oem: 'OEM-9',
+      origen: 'Argentina',
+      tornillos_de_tapa_incluidos: 'No',
+      coincide_marca: true,
+      coincide_numero_de_pieza: true,
+      preguntas_de_donde: 'navegador',
+      preguntas: [{ fecha: null, pregunta: '¿Viene completo?', respuesta: 'Sí, completo.', respondida: null }],
+    });
+    // Ya no hay nada para la extensión.
+    expect(await claimCompetitorRead(db, { accountIds })).toBeNull();
+    // Una lectura de otra cuenta no se puede tocar.
+    await expect(receiveCompetitorPage(db, { accountIds: ['otra'], readId: id, key: 'x', html: 'x' })).rejects.toThrow('no es de una cuenta que veas');
+  });
+
+  it('por el navegador: si aparece un captcha se frena y queda lo leído; una página que no abre no corta el resto', async () => {
+    const { claimCompetitorRead, receiveCompetitorPage } = await import('@/lib/competitor-read');
+    const accountIds = [(await db.account.findFirstOrThrow()).id];
+    const id = (await call({ busquedas: [{ publicacion: 'MLA1' }], por_busqueda: 2, por_el_navegador: true })).data.lectura as string;
+    const job = await claimCompetitorRead(db, { accountIds });
+    const first = await receiveCompetitorPage(db, { accountIds, readId: id, key: job!.step.key, html: await (await fetch(job!.step.url)).text() });
+    expect(first.step).toMatchObject({ kind: 'item' });
+    // Un paso repetido: se le vuelve a decir cuál toca, sin perder nada.
+    expect((await receiveCompetitorPage(db, { accountIds, readId: id, key: job!.step.key, html: 'viejo' })).step).toEqual(first.step);
+    // Esa publicación no abrió: sigue con la próxima.
+    const second = await receiveCompetitorPage(db, { accountIds, readId: id, key: first.step!.key, error: 'La página tardó más de un minuto.' });
+    expect(second.step).toMatchObject({ kind: 'item' });
+    expect(second.step!.key).not.toBe(first.step!.key);
+    // Captcha: se frena.
+    const stopped = await receiveCompetitorPage(db, { accountIds, readId: id, key: second.step!.key, captcha: true });
+    expect(stopped).toMatchObject({ step: null, done: false });
+    expect(stopped.stopped).toContain('captcha');
+    const seenAfter = await call({ lectura: id });
+    expect(seenAfter.data).toMatchObject({ estado: 'frenada', se_corto: expect.stringContaining('captcha') });
+    expect(seenAfter.data.busquedas[0]).toMatchObject({ encontrados_en_la_pagina: 5, incompleta: expect.stringContaining('captcha') });
+    expect(await claimCompetitorRead(db, { accountIds })).toBeNull();
+    // La página anti robots en vez de la publicación también frena.
+    const other = (await call({ busquedas: [{ publicacion: 'MLA1', publicaciones_del_canal: ['MLA10000011'] }], por_el_navegador: true })).data.lectura as string;
+    const j = await claimCompetitorRead(db, { accountIds });
+    expect(j).toMatchObject({ id: other, step: { kind: 'item' } });
+    const robot = await receiveCompetitorPage(db, { accountIds, readId: other, key: j!.step.key, html: '<html><body><div class="g-recaptcha"></div>No sos un robot</body></html>' });
+    expect(robot.stopped).toContain('página anti robots');
   });
 
   it('si la respuesta se pasa del largo, corta las preguntas y lo avisa', async () => {

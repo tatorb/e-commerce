@@ -123,7 +123,7 @@ function pageSign(html: string): string {
   return `Respondió una página de ${html.length.toLocaleString('es-AR')} caracteres, titulada «${title}»${why ? `, con la marca «${why}»` : ''}, con ${(html.match(/MLA-?\d{8,}/g) ?? []).length} códigos de publicación.`;
 }
 
-const itemLink = (code: string) => `${itemPageUrl()}/MLA-${code.replace(/^MLA-?/i, '')}`;
+export const itemLink = (code: string) => `${itemPageUrl()}/MLA-${code.replace(/^MLA-?/i, '')}`;
 
 const unescape = (s: string) =>
   s
@@ -148,6 +148,18 @@ export async function searchPublicListing(text: string): Promise<{ results: List
     if (e instanceof ResearchError && e.blocked) throw new BlockedError(`Mercado Libre no dejó leer la página de resultados (${e.message.replace(/^Mercado Libre /, '').replace(/\.$/, '')}).`);
     throw e;
   }
+  return listedFromHtml(html);
+}
+
+/** La dirección de la página pública de resultados de una búsqueda, y la de las preguntas de una publicación. */
+export const searchLink = (text: string) => listingPageUrl(text, 1);
+export const questionsLink = (code: string) => `${itemPageUrl()}/noindex/questions/${code.replace('-', '')}`;
+
+/** Si el HTML es la página anti robots de Mercado Libre, y qué página es, para decirlo. */
+export const robotPage = (html: string): string | null => (ANTI_ROBOT.test(html) ? pageSign(html) : null);
+
+/** Los resultados que trae el HTML de la página pública de resultados, en orden, sin las publicidades. */
+export function listedFromHtml(html: string): { results: ListedResult[]; ads: number } {
   const { results, blocked } = parseListingPage(html);
   if (blocked || (results.length === 0 && ANTI_ROBOT.test(html))) throw new BlockedError(`Mercado Libre mostró su página anti robots en vez de los resultados. ${pageSign(html)}`);
   const organic = results.filter((r) => r.sponsored !== true);

@@ -30,6 +30,18 @@ Para subir en lote, sin tocar cada clip:
 
 Hace falta dejar Chrome abierto, con la sesión de la app y la de Mercado Libre iniciadas. Con la cola apagada, nada se sube solo.
 
+## Leer la competencia
+
+Cuando Mercado Libre le muestra su página anti robots al servidor de la app, la app no puede leer la competencia. Este Chrome sí: es el navegador de una persona, con su sesión.
+
+1. Claude pide la lectura con `search_channel_competitors` y `por_el_navegador`. Queda pedida en la app.
+2. La extensión le pregunta a la app cada minuto, y también al abrir la app, si hay una lectura pedida. No hay nada que prender.
+3. Abre una ventana aparte, que no te saca el foco, y va a cada página que le dice la app: la de resultados, la de cada publicación y la de sus preguntas. Espera de 2 a 3 segundos entre una y otra.
+4. De cada página le manda a la app el HTML, tal cual. La app lo lee y arma el resultado, con el mismo formato de siempre.
+5. Al terminar cierra la ventana. Si aparece un captcha o Mercado Libre pide verificar la identidad, se frena, avisa a la app y deja la ventana abierta para que lo resuelvas. Después hay que pedir la lectura de nuevo.
+
+Solo abre páginas públicas de Mercado Libre, las que le dice la app, y solo las lee: no toca ni carga nada.
+
 ## Qué hace y qué no
 
 - Solo actúa en la pestaña que abrió ella para subir un clip. En tus otras pestañas de Mercado Libre no hace nada.

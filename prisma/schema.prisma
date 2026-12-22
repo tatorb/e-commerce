@@ -3504,3 +3504,24 @@ model PhotoUpload {
   @@index([accountId, createdAt])
   @@map("photo_uploads")
 }
+
+// Una lectura de competencia que hace la extensión de Chrome desde el
+// navegador de la persona (src/lib/competitor-read.ts): cuando Mercado Libre le
+// muestra su página anti robots al servidor de la app. status: PENDING,
+// RUNNING, DONE o STOPPED. state: qué buscar y lo leído hasta ahora.
+model CompetitorRead {
+  id          String    @id @default(cuid())
+  accountId   String
+  createdById String?
+  status      String    @default("PENDING")
+  state       Json
+  result      Json?
+  stoppedWhy  String?
+  pagesRead   Int       @default(0)
+  lastStepAt  DateTime?
+  finishedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([accountId, status, createdAt])
+  @@map("competitor_reads")
+}

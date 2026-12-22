@@ -90,6 +90,8 @@ chrome.runtime.onMessage.addListener((mensaje, sender, responder) => {
       if (!origen || !esDeLaApp(origen)) return { ok: false };
       // La app desde la que se usa, para preguntarle por la cola.
       await chrome.storage.local.set({ origenApp: origen });
+      // La lectura de competencia no espera al próximo minuto.
+      atenderLectura().catch(() => {});
       if (typeof mensaje.sola === 'boolean') {
         await chrome.storage.local.set({ sola: mensaje.sola, despuesDe: 0 });
         if (mensaje.sola) atenderCola().catch(() => {});
@@ -98,6 +100,12 @@ chrome.runtime.onMessage.addListener((mensaje, sender, responder) => {
     }
     const trabajo = sender.tab ? await leer(sender.tab.id) : null;
     if (mensaje?.tipo === 'trabajo') return trabajo;
+    // La página que leyó la ventana de la lectura de competencia.
+    if (mensaje?.tipo === 'pagina') {
+      if (trabajo?.tipo !== 'lectura') return { ok: false };
+      await mandarPagina(trabajo, { html: typeof mensaje.html === 'string' ? mensaje.html : null, captcha: mensaje.captcha === true });
+      return { ok: true };
+    }
     if (!trabajo) return { ok: false, error: 'Esta pestaña no tiene un clip para subir.' };
     if (mensaje?.tipo === 'pedazo') return pedazo(trabajo, Number(mensaje.desde) || 0);
     if (mensaje?.tipo === 'etapa') {
@@ -119,6 +127,11 @@ chrome.runtime.onMessage.addListener((mensaje, sender, responder) => {
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   const trabajo = await leer(tabId);
   if (!trabajo) return;
+  if (trabajo.tipo === 'lectura') {
+    // Se cerró la ventana de la lectura: la app la vuelve a dar en la próxima pregunta.
+    await chrome.storage.local.set({ lectura: null });
+    return borrar(tabId);
+  }
   if (trabajo.etapa !== 'cargado') avisar(trabajo, { texto: null, error: 'Se cerró la pestaña de Mercado Libre antes de terminar.' });
   await borrar(tabId);
 });
@@ -166,7 +179,98 @@ async function atenderCola() {
   }
 }
 
+// ───────────────────────── La lectura de competencia ─────────────────────────
+// Cuando Mercado Libre le muestra su página anti robots al servidor de la app,
+// la app deja pedida la lectura y la hace este Chrome. La app dice qué página
+// abrir en cada paso; la extensión la abre en una ventana aparte, que no toma el
+// foco, le manda el HTML y espera de 2 a 3 segundos antes de la siguiente. Si
+// aparece un captcha, se frena y deja la ventana abierta. Solo lee páginas
+// públicas: no toca nada de Mercado Libre.
+
+const azar = (min, max) => Math.round(min + Math.random() * (max - min));
+
+async function mandarPagina(trabajo, datos) {
+  let res = null;
+  try {
+    res = await fetch(`${trabajo.origen}/api/competencia/lectura`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lectura: trabajo.lectura, clave: trabajo.clave, html: datos.html ?? null, captcha: datos.captcha === true, error: datos.error ?? null }),
+    });
+  } catch {
+    res = null;
+  }
+  const r = res?.ok ? await res.json().catch(() => null) : null;
+  if (!r?.paso || !esDeMercadoLibre(r.paso.url)) {
+    // Terminó, se frenó o la app no respondió: no se abre nada más.
+    await borrar(trabajo.pestana);
+    await chrome.storage.local.set({ lectura: null });
+    // Con un captcha la ventana queda abierta, para que la persona lo resuelva.
+    if (!datos.captcha && !r?.frenada) chrome.tabs.remove(trabajo.pestana).catch(() => {});
+    return;
+  }
+  const pausa = r.pausa_ms ?? { min: 2000, max: 3000 };
+  await new Promise((listo) => setTimeout(listo, azar(pausa.min, pausa.max)));
+  await guardar({ ...trabajo, clave: r.paso.clave, url: r.paso.url, desde: Date.now() });
+  await chrome.storage.local.set({ lectura: { pestana: trabajo.pestana, desde: Date.now() } });
+  await chrome.tabs.update(trabajo.pestana, { url: r.paso.url }).catch(async () => {
+    await borrar(trabajo.pestana);
+    await chrome.storage.local.set({ lectura: null });
+  });
+}
+
+const esDeMercadoLibre = (url) => {
+  try {
+    return /(^|\.)mercadolibre\.com\.ar$/.test(new URL(url).hostname) && new URL(url).protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+// Dos avisos casi juntos no abren dos ventanas para la misma lectura.
+let buscandoLectura = false;
+async function atenderLectura() {
+  if (buscandoLectura) return;
+  buscandoLectura = true;
+  try {
+    await buscarLectura();
+  } finally {
+    buscandoLectura = false;
+  }
+}
+
+async function buscarLectura() {
+  const { lectura = null, origenApp } = await chrome.storage.local.get(['lectura', 'origenApp']);
+  if (lectura) {
+    const trabajo = await leer(lectura.pestana);
+    // Una página que no cargó en un minuto: se le dice a la app, que sigue con la próxima.
+    if (trabajo && Date.now() - (trabajo.desde ?? 0) > 60_000) await mandarPagina(trabajo, { error: 'La página tardó más de un minuto en cargar.' });
+    if (trabajo) return;
+    await chrome.storage.local.set({ lectura: null });
+  }
+  for (const origen of [...new Set([origenApp, ...ORIGENES].filter(Boolean))]) {
+    let res;
+    try {
+      res = await fetch(`${origen}/api/competencia/lectura?version=${encodeURIComponent(version)}`, { credentials: 'include', cache: 'no-store' });
+    } catch {
+      continue;
+    }
+    if (!res.ok) continue;
+    const r = await res.json().catch(() => null);
+    if (!r?.paso) continue;
+    // Solo páginas de Mercado Libre: la extensión no abre otra cosa aunque se lo pidan.
+    if (!esDeMercadoLibre(r.paso.url)) continue;
+    const pestana = (await chrome.windows.create({ url: r.paso.url, focused: false, type: 'normal', width: 1200, height: 850 })).tabs[0];
+    await guardar({ tipo: 'lectura', pestana: pestana.id, origen, lectura: r.lectura, clave: r.paso.clave, url: r.paso.url, desde: Date.now() });
+    await chrome.storage.local.set({ lectura: { pestana: pestana.id, desde: Date.now() } });
+    return;
+  }
+}
+
 chrome.alarms.create('cola', { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener((alarma) => {
-  if (alarma.name === 'cola') atenderCola().catch(() => {});
+  if (alarma.name !== 'cola') return;
+  atenderCola().catch(() => {});
+  atenderLectura().catch(() => {});
 });

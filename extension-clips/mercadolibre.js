@@ -7,7 +7,8 @@
   const pedir = (mensaje) => chrome.runtime.sendMessage(mensaje);
   const trabajo = await pedir({ tipo: 'trabajo' }).catch(() => null);
   // En cualquier otra pestaña de Mercado Libre, la extensión no hace nada.
-  if (!trabajo) return;
+  // La ventana de la lectura de competencia la atiende lectura.js.
+  if (!trabajo || trabajo.tipo === 'lectura') return;
 
   const cartel = document.createElement('div');
   cartel.id = 'mrb-clips-cartel';

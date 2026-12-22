@@ -936,7 +936,7 @@ describe.skipIf(!url)('subir al canal en la base', () => {
     await run('save_catalog_data', { publicacion: half.id, categoria: 'MLA373460' });
     await expect(
       run('save_catalog_data', { publicacion: half.id, por_medida: [{ medida: 'STD', valores: { CLUTCH_TYPE: 'Bidisco' } }, { medida: '1,00', valores: { CLUTCH_TYPE: 'Bidisco' } }] }),
-    ).rejects.toThrow('La familia no tiene la medida «1,00». Tiene STD, 0,50. No se guardó nada.');
+    ).rejects.toThrow('La ficha no tiene la medida «1,00». Tiene STD, 0,50. No se guardó nada.');
     expect(await clutch('MLA1')).toBe('Monodisco');
 
     // Pedido desde la 0,50, que no es la principal: guarda las dos medidas, cada una con lo suyo.

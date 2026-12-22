@@ -20,6 +20,9 @@ const PEDAZO = 4 * 1024 * 1024;
 const SUBIDA = 'https://www.mercadolibre.com.ar/video/creator/upload?item_id=MLA4188931774&user_product_id=MLAU1&origin=syi_dropdown';
 
 const cola = { pendientes: [], preguntas: [], resultados: [] };
+// La lectura de competencia que la app tiene pedida: sus pasos, y lo que le mandó la extensión.
+const lectura = { pedida: false, pasos: [], recibidos: [], preguntas: 0 };
+const relleno = '<!-- ' + 'x'.repeat(3000) + ' -->';
 const fila = (opcion = 'Crear video', href = SUBIDA) => `
   <div><button class="sll-list-row-secondary-actions-trigger" aria-label="Acciones secundarias" onclick="this.nextElementSibling.hidden=false"></button>
   <ul hidden><li><a class="sll-list-row-secondary-action__label--link" href="https://www.mercadolibre.com.ar/publicar/kit">Publicar en kit</a></li>
@@ -59,6 +62,26 @@ const app = createServer((req, res) => {
       addEventListener('message', (e) => { if (e.data?.origen === 'mrb-clips') window.avances.push(e.data); });
       window.subir = (codigo) => postMessage({ origen: 'mrb-app', tipo: 'subir', publicacion: 'pub123456', video: 'vid123456', codigo, nombre: 'clip · editado.mp4', tipoDeArchivo: 'video/mp4' }, location.origin);
     </script>`);
+  }
+  // La lectura de competencia: la app dice qué página abrir y recibe su HTML.
+  if (req.url.startsWith('/api/competencia/lectura')) {
+    if (!/sesion=1/.test(req.headers.cookie ?? '')) return res.writeHead(401).end();
+    const responder = (cuerpo) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(cuerpo));
+    const paso = (i) => ({ lectura: 'lec1', paso: lectura.pasos[i], pausa_ms: { min: 50, max: 80 } });
+    if (req.method === 'POST') {
+      let cuerpo = '';
+      req.on('data', (c) => (cuerpo += c));
+      req.on('end', () => {
+        const dato = JSON.parse(cuerpo);
+        lectura.recibidos.push(dato);
+        const i = lectura.pasos.findIndex((p) => p.clave === dato.clave);
+        if (dato.captcha) return responder({ lectura: 'lec1', paso: null, terminada: false, frenada: 'captcha' });
+        return responder(i + 1 < lectura.pasos.length ? paso(i + 1) : { lectura: 'lec1', paso: null, terminada: true, frenada: null });
+      });
+      return;
+    }
+    lectura.preguntas++;
+    return responder(lectura.pedida && lectura.recibidos.length === 0 ? paso(0) : { lectura: null });
   }
   // La cola de subida: un clip pedido, y lo que la extensión cuenta al terminar.
   if (req.url.startsWith('/api/clips/cola')) {
@@ -113,6 +136,11 @@ await contexto.route(/mercadolibre\.com\.ar/, (ruta) => {
   if (url.includes('www.mercadolibre.com.ar/publicaciones/listado')) return ruta.fulfill({ status: 302, headers: { location: url.replace('www.', 'vendedores.').replace('/publicaciones/listado', '/publicaciones') } });
   if (new URL(url).pathname === '/publicaciones') return ruta.fulfill({ contentType: 'text/html; charset=utf-8', body: listado });
   if (url.includes('/video/creator/upload')) return ruta.fulfill({ contentType: 'text/html; charset=utf-8', body: crear });
+  // Las páginas públicas que lee la lectura de competencia.
+  if (url.includes('listado.mercadolibre.com.ar/')) return ruta.fulfill({ contentType: 'text/html; charset=utf-8', body: `<html><body><h1>RESULTADOS</h1>${relleno}</body></html>` });
+  if (url.includes('articulo.mercadolibre.com.ar/noindex/questions/')) return ruta.fulfill({ contentType: 'text/html; charset=utf-8', body: `<html><body><h1>PREGUNTAS</h1>${relleno}</body></html>` });
+  if (url.includes('articulo.mercadolibre.com.ar/MLA-999')) return ruta.fulfill({ contentType: 'text/html; charset=utf-8', body: `<html><body><div id="captcha-box">No sos un robot</div>${relleno}</body></html>` });
+  if (url.includes('articulo.mercadolibre.com.ar/MLA-')) return ruta.fulfill({ contentType: 'text/html; charset=utf-8', body: `<html><body><h1>PUBLICACION</h1>${relleno}</body></html>` });
   return ruta.fulfill({ status: 404, body: '' });
 });
 
@@ -126,7 +154,7 @@ const pagina = await contexto.newPage();
 await pagina.goto(`${APP}/a/insur/clips-por-subir`);
 await pagina.evaluate(() => postMessage({ origen: 'mrb-app', tipo: 'hola' }, location.origin));
 await pagina.waitForFunction(() => window.avances.some((a) => a.tipo === 'hola'), null, { timeout: 10000 });
-comprobar('la app ve que la extensión está', (await pagina.evaluate(() => window.avances.find((a) => a.tipo === 'hola').version)) === '0.4.1');
+comprobar('la app ve que la extensión está', (await pagina.evaluate(() => window.avances.find((a) => a.tipo === 'hola').version)) === '0.5.0');
 
 async function correr(codigo) {
   await pagina.evaluate(() => (window.avances = []));
@@ -278,7 +306,7 @@ async function correr(codigo) {
   comprobar('toma el clip de la cola, lo sube y le cuenta a la app', cola.resultados.length === 1 && cola.resultados[0].ok === true && cola.resultados[0].publicacion === 'pub123456', JSON.stringify(cola.resultados));
   await pagina.waitForTimeout(1500);
   comprobar('y cierra la pestaña que abrió', contexto.pages().length === antes, String(contexto.pages().length - antes));
-  comprobar('pregunta con su versión', cola.preguntas.some((u) => u.includes('version=0.4.1')));
+  comprobar('pregunta con su versión', cola.preguntas.some((u) => u.includes('version=0.5.0')));
   // Uno que no se puede subir: se lo cuenta a la app con el motivo.
   listado = opcionDeVenta('MLA1000001', 'MLAU1') + opcionDeVenta('MLA1000009', 'MLAU2');
   cola.pendientes.push({ publicacion: 'pub123456', video: 'vid123456', codigo: 'MLA5550002', nombre: 'clip.mp4', tipoDeArchivo: 'video/mp4', todasLasVariantes: true });
@@ -286,6 +314,51 @@ async function correr(codigo) {
   for (let i = 0; i < 150 && cola.resultados.length === 1; i++) await pagina.waitForTimeout(200);
   comprobar('si no puede, le cuenta a la app por qué', cola.resultados[1]?.ok === false && /2 publicaciones/.test(cola.resultados[1]?.error ?? ''), JSON.stringify(cola.resultados[1]));
   await pagina.evaluate(() => postMessage({ origen: 'mrb-app', tipo: 'cola', sola: false }, location.origin));
+}
+
+// 8. La lectura de competencia: abre cada página que le dice la app, le manda el HTML y cierra la ventana al terminar.
+{
+  const antes = contexto.pages().length;
+  lectura.pasos = [
+    { clave: '0:search', tipo: 'search', url: 'https://listado.mercadolibre.com.ar/juego-de-juntas_NoIndex_True' },
+    { clave: '0:item:MLA10000011', tipo: 'item', url: 'https://articulo.mercadolibre.com.ar/MLA-10000011' },
+    { clave: '0:questions:MLA10000011', tipo: 'questions', url: 'https://articulo.mercadolibre.com.ar/noindex/questions/MLA10000011' },
+  ];
+  lectura.recibidos = [];
+  lectura.pedida = true;
+  await pagina.evaluate(() => postMessage({ origen: 'mrb-app', tipo: 'hola' }, location.origin));
+  for (let i = 0; i < 150 && lectura.recibidos.length < 3; i++) await pagina.waitForTimeout(200);
+  comprobar('lee las tres páginas, en el orden que dice la app', lectura.recibidos.map((r) => r.clave).join(' ') === '0:search 0:item:MLA10000011 0:questions:MLA10000011', JSON.stringify(lectura.recibidos.map((r) => r.clave)));
+  comprobar('manda el HTML de cada página, entero', /RESULTADOS/.test(lectura.recibidos[0]?.html ?? '') && /PUBLICACION/.test(lectura.recibidos[1]?.html ?? '') && /PREGUNTAS/.test(lectura.recibidos[2]?.html ?? '') && lectura.recibidos.every((r) => r.html.length > 3000));
+  comprobar('avisa de qué lectura es', lectura.recibidos.every((r) => r.lectura === 'lec1' && r.captcha === false));
+  await pagina.waitForTimeout(1500);
+  comprobar('y cierra la ventana que abrió', contexto.pages().length === antes, String(contexto.pages().length - antes));
+  comprobar('solo pidió las páginas que le dijeron', pedidosML.filter((p) => /listado\.|articulo\./.test(p)).every((p) => lectura.pasos.some((s) => p.endsWith(s.url))), JSON.stringify(pedidosML.filter((p) => /listado\.|articulo\./.test(p))));
+
+  // Con un captcha: lo avisa, no manda el HTML, no sigue con la página siguiente y deja la ventana abierta.
+  lectura.pasos = [
+    { clave: '0:item:MLA999', tipo: 'item', url: 'https://articulo.mercadolibre.com.ar/MLA-999' },
+    { clave: '0:item:MLA10000012', tipo: 'item', url: 'https://articulo.mercadolibre.com.ar/MLA-10000012' },
+  ];
+  lectura.recibidos = [];
+  await pagina.evaluate(() => postMessage({ origen: 'mrb-app', tipo: 'hola' }, location.origin));
+  for (let i = 0; i < 150 && lectura.recibidos.length < 1; i++) await pagina.waitForTimeout(200);
+  await pagina.waitForTimeout(1500);
+  comprobar('con un captcha, lo avisa y se frena', lectura.recibidos.length === 1 && lectura.recibidos[0].captcha === true && !lectura.recibidos[0].html, JSON.stringify(lectura.recibidos).slice(0, 300));
+  comprobar('no abre la página siguiente', !pedidosML.some((p) => p.includes('MLA-10000012')));
+  comprobar('y deja la ventana abierta para resolverlo', contexto.pages().length === antes + 1, String(contexto.pages().length - antes));
+  lectura.pedida = false;
+  // Una dirección que no es de Mercado Libre no se abre aunque la app la pida.
+  lectura.pasos = [{ clave: '0:search', tipo: 'search', url: 'https://otro-sitio.example/pagina' }];
+  lectura.recibidos = [];
+  lectura.pedida = true;
+  const paginas = contexto.pages().length;
+  for (const p of contexto.pages()) if (/MLA-999/.test(p.url())) await p.close();
+  await pagina.waitForTimeout(500);
+  await pagina.evaluate(() => postMessage({ origen: 'mrb-app', tipo: 'hola' }, location.origin));
+  await pagina.waitForTimeout(2000);
+  comprobar('no abre direcciones que no son de Mercado Libre', lectura.recibidos.length === 0 && contexto.pages().length === paginas - 1, `${lectura.recibidos.length} ${contexto.pages().length - paginas}`);
+  lectura.pedida = false;
 }
 
 await contexto.close();
