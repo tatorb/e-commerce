@@ -183,6 +183,8 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
   let server: http.Server;
   const calls: { method: string; path: string; body: unknown }[] = [];
   let items: Record<string, Item> = {};
+  // El máximo de fotos que informa la categoría. Null: no informa ninguno.
+  let maxPictures: number | null = null;
   let descriptions: Record<string, string> = {};
   let uploads = 0;
   const uploadedFiles: string[] = [];
@@ -369,7 +371,8 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
         );
       }
       if (u.pathname === '/items/visits') return json(200, (u.searchParams.get('ids') ?? '').split(',').map((id) => ({ item_id: id, total_visits: 1 })));
-      if (u.pathname.startsWith('/categories/')) return json(200, { name: 'Otra' });
+      // La categoría, con el máximo de fotos que acepta si la prueba lo pone.
+      if (u.pathname.startsWith('/categories/')) return json(200, { name: 'Otra', settings: maxPictures === null ? {} : { max_pictures_per_item: maxPictures } });
       return json(404, {});
     });
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -393,6 +396,7 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
     separate = false;
     created = 0;
     descriptions = {};
+    maxPictures = null;
     items = {
       MLA1: {
         title: 'Kit Embrague Ford Ka',
@@ -1032,6 +1036,51 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
     await readAll();
     await expect(saveMedia(db, { accountId, publicationId: pub.id, refs: [{ kind: 'asset', url: 'https://de-otro/foto.jpg' }] })).rejects.toThrow(MediaError);
     await expect(saveMedia(db, { accountId, publicationId: pub.id, refs: [] })).rejects.toThrow('al menos una foto');
+  });
+
+  it('más fotos que las que acepta la categoría en el canal: no se puede crear, se avisa al elegirlas y no se suben', async () => {
+    const { maxPicturesFromCategory } = await import('@/channels/mercadolibre/catalog');
+    const { forgetCategoryLimits, maxPicturesOf, overPictureLimit, picturesOverLimit } = await import('@/lib/category-limits');
+    expect(maxPicturesFromCategory({ settings: { max_pictures_per_item: 12 } })).toBe(12);
+    expect(maxPicturesFromCategory({ settings: {} })).toBeNull();
+    expect(maxPicturesFromCategory(null)).toBeNull();
+    expect(overPictureLimit(12, 14)).toBe('La categoría acepta 12 fotos y tiene 14');
+    expect(overPictureLimit(12, 12)).toBeNull();
+    expect(overPictureLimit(null, 40)).toBeNull();
+
+    await db.channelCategoryLimit.deleteMany({});
+    forgetCategoryLimits();
+    maxPictures = 12;
+    await db.asset.createMany({ data: Array.from({ length: 14 }, (_, i) => ({ productId, kind: 'PHOTO' as const, url: `https://otra/muchas-${i}.jpg`, position: i + 1 })) });
+    const refs = Array.from({ length: 14 }, (_, i) => ({ kind: 'asset' as const, url: `https://otra/muchas-${i}.jpg` }));
+    const pub = await db.publication.create({ data: { productId, storeId, title: 'Kit Embrague Ford Ka 1.6', channelStatus: 'UNPUBLISHED' } });
+    await saveMedia(db, { accountId, publicationId: pub.id, refs });
+    // Con 14 elegidas: el renglón Fotos no está listo, y dice cuántas acepta y cuántas tiene.
+    const info = await createChecks(db, { accountId, publicationId: pub.id });
+    const photos = info.checks.find((c) => c.label === 'Fotos')!;
+    expect(photos).toMatchObject({ ok: false, blocking: true });
+    expect(photos.detail).toContain('La categoría acepta 12 fotos y tiene 14');
+    expect(info.ready).toBe(false);
+    // El máximo se leyó de la categoría en el canal y quedó guardado: no se vuelve a pedir.
+    const categoryId = info.categoryId!;
+    expect(await db.channelCategoryLimit.findFirstOrThrow({ where: { categoryId } })).toMatchObject({ maxPictures: 12 });
+    maxPictures = 5;
+    expect((await createChecks(db, { accountId, publicationId: pub.id })).checks.find((c) => c.label === 'Fotos')!.detail).toContain('acepta 12 fotos');
+    maxPictures = 12;
+    // La lista de las que se pasan, para avisar al ordenar y para no subirlas.
+    const over = await picturesOverLimit(db, [pub.id]);
+    expect(over.get(pub.id)).toMatchObject({ max: 12, count: 14, text: 'La categoría acepta 12 fotos y tiene 14' });
+    // Con 12, entra.
+    await saveMedia(db, { accountId, publicationId: pub.id, refs: refs.slice(0, 12) });
+    expect((await createChecks(db, { accountId, publicationId: pub.id })).checks.find((c) => c.label === 'Fotos')).toMatchObject({ ok: true, detail: '12 fotos.' });
+    expect((await picturesOverLimit(db, [pub.id])).size).toBe(0);
+    // Si el canal no informa un máximo para la categoría, no frena nada.
+    expect(await maxPicturesOf(db, { storeId, kind: 'MERCADOLIBRE', categoryId: null })).toBeNull();
+    maxPictures = null;
+    await db.channelCategoryLimit.deleteMany({});
+    forgetCategoryLimits();
+    await saveMedia(db, { accountId, publicationId: pub.id, refs });
+    expect((await createChecks(db, { accountId, publicationId: pub.id })).checks.find((c) => c.label === 'Fotos')).toMatchObject({ ok: true, detail: '14 fotos.' });
   });
 
   it('dice qué falta para crear una publicación nueva', async () => {

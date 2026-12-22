@@ -60,6 +60,8 @@ export interface ChannelCatalog {
    * leaf: si se puede publicar en ella (no tiene subcategorías).
    */
   fetchCategory?(id: string, accessToken: string): Promise<(CatalogCategory & { path: string | null; leaf: boolean }) | null>;
+  /** Cuántas fotos acepta el canal en una publicación de esa categoría. Null: no pone un máximo, o la categoría no existe. */
+  fetchPictureLimit?(id: string, accessToken: string): Promise<number | null>;
   /** El código de campo del canal de lo que sale de la ficha (marca, número de pieza, origen), sea cual sea la categoría. */
   productFieldIds?: Record<ProductSourceField, string>;
 }

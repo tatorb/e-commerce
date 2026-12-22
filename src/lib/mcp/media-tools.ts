@@ -16,6 +16,7 @@ import { PhotoQueueError, redoFromScratch, unansweredPhotosOfAccount } from '@/l
 import { storageError } from '@/lib/stored-files';
 import { VideoError } from '@/lib/videos';
 import { appLink, McpToolError, accountArg, defineTool, publicationArg, resolveAccount, resolvePublication, type McpContext } from './tool';
+import { picturesOverLimit } from '@/lib/category-limits';
 
 // Las fotos y los videos de una publicación desde Claude, con las mismas
 // reglas que el paso Organización de multimedia: ver qué hay, elegir y
@@ -324,6 +325,21 @@ async function arrangeByProtocol(ctx: McpContext, accountId: string, id: string)
   return { producto: sources.publication.externalId, galerias: galleries, ...(without.length > 0 && family ? { medidas_que_conservan_las_del_canal: without.map((x) => x.label) } : {}), ...(warnings.length > 0 ? { avisos: warnings } : {}) };
 }
 
+/**
+ * Las galerías de la publicación, o de las medidas de su familia, que tienen más fotos que las que acepta su categoría
+ * en el canal: con más, el canal rechaza la creación y la subida.
+ */
+async function photoLimitNotes(ctx: McpContext, id: string): Promise<{ publicacion: string; maximo_de_la_categoria: number; tiene: number; aviso: string }[]> {
+  const own = await ctx.db.publication.findUnique({ where: { id }, select: { id: true, externalId: true, familyId: true } });
+  if (!own) return [];
+  const members = own.familyId ? await ctx.db.publication.findMany({ where: { familyId: own.familyId, archivedAt: null }, orderBy: { createdAt: 'asc' }, select: { id: true, externalId: true } }) : [own];
+  const over = await picturesOverLimit(ctx.db, members.map((m) => m.id)).catch(() => new Map<string, { max: number; count: number; categoryId: string; text: string }>());
+  return members.flatMap((m) => {
+    const o = over.get(m.id);
+    return o ? [{ publicacion: m.externalId ?? m.id, maximo_de_la_categoria: o.max, tiene: o.count, aviso: `${o.text}: el canal no la va a aceptar así. Sacá ${o.count - o.max === 1 ? '1 foto' : `${o.count - o.max} fotos`} antes de crearla o subirla.` }] : [];
+  });
+}
+
 const setMediaTool = defineTool({
   name: 'set_publication_media',
   section: ['pipeline', 'publicaciones'],
@@ -350,7 +366,7 @@ const setMediaTool = defineTool({
     ordenar_como_el_protocolo: z
       .boolean()
       .optional()
-      .describe('true: las fotos corregidas en el orden del protocolo, cada una en su medida. Reemplaza la lista entera, como «fotos».'),
+      .describe('true: las fotos corregidas en el orden del protocolo, cada una en su medida. Reemplaza la lista entera, como «fotos». Si la galería que queda tiene más fotos que las que acepta la categoría en el canal, lo avisa en supera_el_maximo_de_fotos.'),
     clips: z.array(z.string()).max(20).optional().describe('Los videos que van como clip, en orden, por su clave «video». Una lista vacía saca todos.'),
     medidas_de_los_videos: z
       .array(z.object({ video: z.string().min(1), medidas: z.array(z.string()) }))
@@ -387,7 +403,8 @@ const setMediaTool = defineTool({
     const { account, id } = await target(ctx, { cuenta: args.cuenta, publicacion: args.publicacion });
     if (args.ordenar_como_el_protocolo && !args.fotos && !args.usar_las_del_canal && !args.clips && !args.medidas_de_los_videos) {
       const r = await asToolError(() => arrangeByProtocol(ctx, account.id, id));
-      return { listo: true, nota: 'Quedó en el borrador: para que llegue al canal, se sube desde la app con Subir.', ...r, link_app: appLink(ctx, account, id) };
+      const over = await photoLimitNotes(ctx, id);
+      return { listo: true, nota: 'Quedó en el borrador: para que llegue al canal, se sube desde la app con Subir.', ...r, ...(over.length > 0 ? { supera_el_maximo_de_fotos: over } : {}), link_app: appLink(ctx, account, id) };
     }
     if ([args.fotos, args.usar_las_del_canal, args.ordenar_como_el_protocolo].filter(Boolean).length > 1) {
       throw new McpToolError('Mandá una sola de estas: fotos, usar_las_del_canal u ordenar_como_el_protocolo.');
@@ -431,6 +448,7 @@ const setMediaTool = defineTool({
       const out = await loadOut(ctx, account.id, id);
       // En una familia, cómo quedó cada medida: lo que va a subir cada publicación.
       const perMeasure = familySources ? await familyResult(ctx, account.id, id) : null;
+      const overLimit = refs ? await photoLimitNotes(ctx, id) : [];
       // Ninguna foto pedida se pierde sin decirlo.
       if (refs && args.fotos) {
         const saved = new Set(perMeasure ? perMeasure.flatMap((m) => m.fotos.map((f) => f.foto)) : out.elegidas.map((e) => e.foto));
@@ -443,6 +461,7 @@ const setMediaTool = defineTool({
         listo: true,
         nota: 'Quedó en el borrador: para que llegue al canal, se sube desde la app con Subir.',
         ...(perMeasure ? { por_medida: perMeasure } : {}),
+        ...(overLimit.length > 0 ? { supera_el_maximo_de_fotos: overLimit } : {}),
         elegidas: out.elegidas,
         sigue_a_las_del_canal: out.sigue_a_las_del_canal,
         clips: out.videos.filter((v) => v.es_clip).map((v) => v.nombre),

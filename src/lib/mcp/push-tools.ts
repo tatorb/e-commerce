@@ -14,6 +14,7 @@ import { PUSH_BUDGET_MS } from './price-tools';
 import { runInGroups } from '@/lib/pool';
 import { parseWarranty, warrantyLabel } from '@/domain/warranty';
 import { accountArg, defineTool, findPublications, resolveAccount } from './tool';
+import { picturesOverLimit } from '@/lib/category-limits';
 
 // Subir al canal un solo dato que quedó en Por subir, el título, la
 // descripción, la garantía o las fotos, como el botón de subir de Por subir pero solo eso. Son de la
@@ -78,7 +79,7 @@ const TEXTS: Record<Field, { name: string; title: string; the: string; it: strin
     from: 'set_publication_media u Organización de multimedia',
     show: 'qué fotos se van a mandar, en qué orden y a cuáles',
     more:
-      'Sube exactamente las elegidas de get_publication_media, en ese orden: la primera es la portada. Van también las imágenes con texto, las generadas y las del Drive. En una familia, cada medida lleva sus fotos según las medidas marcadas. Las fotos que ya están en el canal se reusan por su código, sin volver a subirlas. Los clips no se tocan: se suben a mano desde el paso Videos. Después de subir vuelve a leer las fotos del canal: confirmado_en_el_canal es true solo si quedaron las mismas y en el mismo orden. Las formas de cobro de una medida comparten las fotos en el canal: se sube una vez por medida, desde la principal, y las demás figuran subidas con el aviso de con cuál las comparten. Antes de confirmar lee las fotos de cada forma de cobro; si alguna todavía muestra las de antes, espera unos segundos y la vuelve a leer hasta tres veces, y recién si sigue atrasada da confirmado_en_el_canal false con el aviso de cuáles. Las que ya tienen en el canal las mismas fotos que otra ya subida vuelven en ya_las_tienen: no son un conflicto. Con muchas familias la tanda se parte sola: lo que no entra vuelve en quedan.',
+      'Sube exactamente las elegidas de get_publication_media, en ese orden: la primera es la portada. Si una publicación tiene más fotos elegidas que las que acepta su categoría en el canal (por ejemplo 12 en Kits de Filtros), no la manda: va en salteadas con «La categoría acepta X fotos y tiene Y». Van también las imágenes con texto, las generadas y las del Drive. En una familia, cada medida lleva sus fotos según las medidas marcadas. Las fotos que ya están en el canal se reusan por su código, sin volver a subirlas. Los clips no se tocan: se suben a mano desde el paso Videos. Después de subir vuelve a leer las fotos del canal: confirmado_en_el_canal es true solo si quedaron las mismas y en el mismo orden. Las formas de cobro de una medida comparten las fotos en el canal: se sube una vez por medida, desde la principal, y las demás figuran subidas con el aviso de con cuál las comparten. Antes de confirmar lee las fotos de cada forma de cobro; si alguna todavía muestra las de antes, espera unos segundos y la vuelve a leer hasta tres veces, y recién si sigue atrasada da confirmado_en_el_canal false con el aviso de cuáles. Las que ya tienen en el canal las mismas fotos que otra ya subida vuelven en ya_las_tienen: no son un conflicto. Con muchas familias la tanda se parte sola: lo que no entra vuelve en quedan.',
   },
   attributes: {
     name: 'push_catalog_data',
@@ -182,6 +183,18 @@ function pushFieldTool(field: Field) {
           })
         ).map((p) => [p.id, p]),
       );
+
+      // Las que tienen más fotos que las que acepta su categoría en el canal: el canal las rechaza. No se mandan.
+      if (field === 'photos' && ids.length > 0) {
+        const over = await picturesOverLimit(ctx.db, ids).catch(() => new Map<string, { max: number; count: number; text: string }>());
+        if (over.size > 0) {
+          for (const [id, o] of over) {
+            const p = pubs.get(id);
+            salteadas.push({ publicacion: p?.externalId ?? id, motivo: `${o.text}: el canal no la acepta así. Sacá ${o.count - o.max === 1 ? '1 foto' : `${o.count - o.max} fotos`} con set_publication_media y volvé a subir.` });
+          }
+          ids = ids.filter((id) => !over.has(id));
+        }
+      }
 
       // La garantía puesta en la app manda. Las pedidas que figuran sin nada por subir se vuelven a leer
       // del canal: si allá hay otra, quedan por subir. Pasa cuando el canal la cambia por su cuenta.

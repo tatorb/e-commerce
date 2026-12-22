@@ -43,6 +43,14 @@ for (const [family, id] of Object.entries(FAMILY_CATEGORY)) familiesOf.set(id, [
 /** Para buscar palabras enteras: "subconjunto" no tiene que dar "conjunto". */
 const words = (s: string) => ` ${normalizeText(s).replace(/[^a-z0-9]+/g, ' ').trim()} `;
 
+/** Cuántas fotos acepta una publicación de la categoría, de lo que devuelve la API de categorías (settings.max_pictures_per_item). */
+export function maxPicturesFromCategory(info: unknown): number | null {
+  const settings = info && typeof info === 'object' ? (info as { settings?: unknown }).settings : null;
+  const raw = settings && typeof settings === 'object' ? (settings as { max_pictures_per_item?: unknown }).max_pictures_per_item : null;
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
 export const mercadolibreCatalog: ChannelCatalog = {
   get categories() {
     return [...ML_CATEGORIES, ...[...extra.values()].filter((c) => !byId.has(c.id))].map((c) => ({ id: c.id, name: c.name }));
@@ -87,5 +95,16 @@ export const mercadolibreCatalog: ChannelCatalog = {
     }
     const attributes = await mlGet(`/categories/${encodeURIComponent(code)}/attributes`, accessToken);
     return categoryFromApi(code, info, attributes);
+  },
+  async fetchPictureLimit(id, accessToken) {
+    if (!isMlaCategoryId(id)) return null;
+    let info: unknown;
+    try {
+      info = await mlGet(`/categories/${encodeURIComponent(id.trim().toUpperCase())}`, accessToken);
+    } catch (e) {
+      if (e instanceof MercadoLibreRequestError && (e.status === 404 || e.status === 400)) return null;
+      throw e;
+    }
+    return maxPicturesFromCategory(info);
   },
 };

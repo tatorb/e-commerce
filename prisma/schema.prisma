@@ -3525,3 +3525,17 @@ model CompetitorRead {
   @@index([accountId, status, createdAt])
   @@map("competitor_reads")
 }
+
+// Los límites de una categoría del canal que no son parte de su formulario
+// (src/lib/category-limits.ts): cuántas fotos acepta una publicación. Va aparte
+// de ChannelCategory porque también vale para las categorías de la lista fija.
+model ChannelCategoryLimit {
+  kind        ChannelKind
+  categoryId  String
+  // Null: el canal no lo informa para esa categoría.
+  maxPictures Int?
+  fetchedAt   DateTime    @default(now())
+
+  @@id([kind, categoryId])
+  @@map("channel_category_limits")
+}

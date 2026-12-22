@@ -14,6 +14,7 @@ import { channelPhotos, measureText, parseMedia, type PhotoRef } from '@/domain/
 import { parseNameValueList } from '@/domain/name-value';
 import { checkTitle } from '@/domain/titles';
 import { applyPendingCatalog, loadCatalogData } from '@/lib/catalog-data';
+import { maxPicturesOf, overPictureLimit } from '@/lib/category-limits';
 import { readOne } from '@/lib/channel-sync';
 import { withAccessToken } from '@/lib/connections';
 import { familyByMeasure, fillFamilyCode } from '@/lib/families';
@@ -392,16 +393,25 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
   // Para crear hace falta al menos una foto en cada medida.
   const short = targets.filter((t) => t.media.length < minPhotos);
   const shortText = (t: Target) => (t.media.length ? `${t.label} tiene ${fotos(t.media.length)}` : `${t.label} no tiene ninguna`);
+  // Y no más de las que acepta la categoría en el canal: con más, el canal rechaza la creación.
+  const maxPhotos = category ? await maxPicturesOf(db, { storeId: p.store.id, kind: p.store.channel.kind, categoryId: category.id }) : null;
+  const over = targets.filter((t) => overPictureLimit(maxPhotos, t.media.length) !== null);
+  const overText = !byMeasure
+    ? `${overPictureLimit(maxPhotos, targets[0]?.media.length ?? 0)}: sacá ${fotos((targets[0]?.media.length ?? 0) - (maxPhotos ?? 0))} en Organización de multimedia.`
+    : `La categoría acepta ${fotos(maxPhotos ?? 0)} y ${names(over.map((t) => `${t.label} tiene ${t.media.length}`))}: sacá las que sobran en Organización de multimedia.`;
   checks.push({
     label: 'Fotos',
-    ok: targets.length > 0 && short.length === 0,
-    detail: !byMeasure
-      ? (targets[0]?.media.length ?? 0) >= minPhotos
-        ? `${fotos(targets[0].media.length)}.`
-        : 'Hace falta al menos una foto: elegila en Organización de multimedia.'
-      : short.length > 0
-        ? `Hace falta al menos una foto en cada medida: ${names(short.map(shortText))}. Elegilas en Organización de multimedia.`
-        : `${names(targets.map((t) => `${t.label} con ${fotos(t.media.length)}`))}.`,
+    ok: targets.length > 0 && short.length === 0 && over.length === 0,
+    detail:
+      over.length > 0
+        ? overText
+        : !byMeasure
+          ? (targets[0]?.media.length ?? 0) >= minPhotos
+            ? `${fotos(targets[0].media.length)}.`
+            : 'Hace falta al menos una foto: elegila en Organización de multimedia.'
+          : short.length > 0
+            ? `Hace falta al menos una foto en cada medida: ${names(short.map(shortText))}. Elegilas en Organización de multimedia.`
+            : `${names(targets.map((t) => `${t.label} con ${fotos(t.media.length)}`))}.`,
     blocking: true,
   });
 
