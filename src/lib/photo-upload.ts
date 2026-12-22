@@ -53,7 +53,8 @@ export function imageSize(data: Uint8Array): { width: number; height: number; ty
 /** Abre una subida: devuelve el link, que no se guarda en ningún lado, y cuándo vence. */
 export async function createPhotoUpload(
   db: Db,
-  args: { accountId: string; publicationId: string; fileName: string; step?: string | null; userId: string | null; now?: Date },
+  // dryRun: revisa el nombre y el paso y no abre nada.
+  args: { accountId: string; publicationId: string; fileName: string; step?: string | null; userId: string | null; now?: Date; dryRun?: boolean },
 ): Promise<{ id: string; token: string; expiresAt: Date; fileName: string; step: string | null }> {
   const now = args.now ?? new Date();
   const pub = await db.publication.findFirst({ where: { id: args.publicationId, product: { accountId: args.accountId } }, select: { id: true, productId: true } });
@@ -69,6 +70,7 @@ export async function createPhotoUpload(
     if (found.length > 1) throw new PhotoUploadError(`Hay ${found.length} pasos que se llaman «${args.step}»: mandá el id del paso.`);
     step = found[0];
   }
+  if (args.dryRun) return { id: '', token: '', expiresAt: new Date(now.getTime() + UPLOAD_TTL_MS), fileName, step: step?.title ?? null };
   const token = randomBytes(32).toString('base64url');
   const row = await db.photoUpload.create({
     data: { tokenHash: hashOf(token), accountId: args.accountId, productId: pub.productId, publicationId: pub.id, fileName, shootStepId: step?.id ?? null, createdById: args.userId, expiresAt: new Date(now.getTime() + UPLOAD_TTL_MS) },

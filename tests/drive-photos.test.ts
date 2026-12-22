@@ -176,6 +176,60 @@ describe.skipIf(!url)('fotos y archivos en el Drive', () => {
     expect(JSON.stringify(await loadMediaSources(db, accountId, pub))).not.toContain(edit.id);
   });
 
+  it('create_photo_upload con varias fotos: un link por foto, respuesta corta, el estado de todas y descartarlas juntas', async () => {
+    process.env.DATABASE_URL ??= url;
+    const { PHOTO_UPLOAD_TOOLS } = await import('@/lib/mcp/photo-upload-tools');
+    const { receivePhotoUpload } = await import('@/lib/photo-upload');
+    const tool = PHOTO_UPLOAD_TOOLS.find((t) => t.name === 'create_photo_upload')!;
+    const ctx = { db, userId, access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const run = async (args: Record<string, unknown>): Promise<any> => tool.run(ctx as never, tool.input.parse(args));
+    const channel = await db.channel.upsert({ where: { kind: 'MERCADOLIBRE' }, update: {}, create: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
+    const store = await db.store.create({ data: { accountId, channelId: channel.id, name: 'Tienda' } });
+    const pub = (await db.publication.create({ data: { productId, storeId: store.id, title: 'Publicación', channelStatus: 'UNPUBLISHED' } })).id;
+
+    // Si un nombre está mal, no se pide ninguno.
+    await expect(run({ cuenta: 'prueba', publicacion: pub, fotos: [{ nombre: 'uno.jpg' }, { nombre: 'dos.pdf' }] })).rejects.toThrow('.jpg, .jpeg o .png');
+    expect(await db.photoUpload.count()).toBe(0);
+    await expect(run({ cuenta: 'prueba', publicacion: pub, nombre: 'a.jpg', fotos: [{ nombre: 'b.jpg' }] })).rejects.toThrow('no los dos');
+
+    const asked = await run({ cuenta: 'prueba', publicacion: pub, fotos: [{ nombre: 'prueba 1.jpg' }, { nombre: 'prueba 2.jpg' }, { nombre: 'prueba 3.png' }] });
+    expect(asked.fotos.map((f: { nombre: string }) => f.nombre)).toEqual(['prueba 1.jpg', 'prueba 2.jpg', 'prueba 3.png']);
+    for (const f of asked.fotos) {
+      expect(f.url_de_subida).toMatch(/^https:\/\/app\.ejemplo\.com\/api\/fotos\/subida\/[\w-]{40,}$/);
+      expect(f.subida).toBeTruthy();
+    }
+    // Corta: sin el texto para la consola, salvo que se pida. También con una sola foto.
+    expect(JSON.stringify(asked)).not.toContain('para_pegar_en_la_consola');
+    expect(JSON.stringify(asked).length).toBeLessThan(1500);
+    const single = await run({ cuenta: 'prueba', publicacion: pub, nombre: 'sola.jpg' });
+    expect(single).not.toHaveProperty('para_pegar_en_la_consola');
+    expect((await run({ cuenta: 'prueba', publicacion: pub, nombre: 'con script.jpg', con_script: true })).para_pegar_en_la_consola).toContain("method: 'PUT'");
+    expect((await run({ cuenta: 'prueba', publicacion: pub, fotos: [{ nombre: 'x.jpg' }], con_script: 'true' })).fotos[0].para_pegar_en_la_consola).toContain('fetch(url');
+
+    // Llegan dos de las tres.
+    const ids = asked.fotos.map((f: { subida: string }) => f.subida) as string[];
+    const token = (f: { url_de_subida: string }) => f.url_de_subida.split('/').pop()!;
+    await receivePhotoUpload(db, { token: token(asked.fotos[0]), type: 'image/jpeg', range: null, data: jpg(3000) });
+    await receivePhotoUpload(db, { token: token(asked.fotos[2]), type: 'image/png', range: null, data: png() });
+    const seen = await run({ cuenta: 'prueba', subidas: [...ids, 'no-existe'] });
+    expect(seen).toMatchObject({ llegaron: 2, de: 4 });
+    expect(seen.subidas.map((r: { estado: string }) => r.estado)).toEqual(['llegó', 'esperando', 'llegó', 'no existe']);
+    expect(seen.subidas[0]).toMatchObject({ nombre: 'prueba 1.jpg', llego: true, tamano_bytes: 3000, clave: expect.stringMatching(/^corregida:/) });
+    // La lista también puede llegar escrita como texto.
+    expect((await run({ cuenta: 'prueba', subidas: JSON.stringify(ids) })).de).toBe(3);
+
+    // Descartar las de prueba: primero la vista previa, después con confirmar.
+    const preview = await run({ cuenta: 'prueba', subidas: ids, descartar: true });
+    expect(preview).toMatchObject({ vista_previa: true, sin_foto_para_sacar: 1 });
+    expect(preview.se_sacan).toHaveLength(2);
+    expect(await db.photoEdit.count({ where: { productId, archivedAt: null } })).toBe(2);
+    const gone = await run({ cuenta: 'prueba', subidas: ids, descartar: true, confirmar: true });
+    expect(gone).toMatchObject({ descartadas: 2, de: 3 });
+    expect(await db.photoEdit.count({ where: { productId, archivedAt: null } })).toBe(0);
+    expect(namesIn(await folder('originales'))).toEqual([]);
+  });
+
   it('una foto de más de 4 MB llega en partes, con su paso del protocolo marcado', async () => {
     const { createPhotoUpload, receivePhotoUpload, photoUploadState, UPLOAD_PART_BYTES } = await import('@/lib/photo-upload');
     const channel = await db.channel.upsert({ where: { kind: 'MERCADOLIBRE' }, update: {}, create: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
