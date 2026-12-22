@@ -152,3 +152,66 @@ export function proximaHora(hora, ahora) {
   if (d.getTime() <= ahora) d.setDate(d.getDate() + 1);
   return d.getTime();
 }
+
+// ───────────────────────── El stock de Insur, por marca ─────────────────────────
+// Todos los artículos de Insur con stock en Córdoba o Santa Fe, estén o no en la
+// app, contados por marca. De cada marca sale cuántos artículos, cuántos
+// productos y el código de cada producto. Nada más: ni precios, ni costos, ni
+// márgenes, ni cantidades.
+
+const SIN_MARCA = 'Sin marca';
+
+/**
+ * El código del producto de un artículo: su precodigo si lo trae; si no, el
+ * código sin la medida del final ("R47310000 050" es "R47310000").
+ */
+export function codigoDeProducto(articulo) {
+  return normalizar(texto(articulo?.precodigo) ?? codigoSinMedida(articulo?.codigo, articulo?.medidaNombre));
+}
+
+/** Suma un artículo al resumen si tiene stock en Córdoba o Santa Fe. resumen es un Map por marca. */
+export function sumarAlStock(resumen, articulo) {
+  if (!texto(articulo?.codigo)) return;
+  const stock = stockDe(articulo);
+  if (stock.cordoba + stock.santaFe <= 0) return;
+  const codigo = codigoDeProducto(articulo);
+  if (!codigo) return;
+  const marca = texto(articulo.marcaNombre) ?? SIN_MARCA;
+  const fila = resumen.get(marca) ?? { marca, articulos: 0, codigos: new Set() };
+  fila.articulos++;
+  fila.codigos.add(codigo);
+  resumen.set(marca, fila);
+}
+
+/** El resumen listo para mandar: por marca, cuántos artículos, cuántos productos y sus códigos. */
+export function stockPorMarca(resumen) {
+  const marcas = [...resumen.values()]
+    .map((f) => ({ marca: f.marca, articulos: f.articulos, productos: f.codigos.size, codigos: [...f.codigos].sort() }))
+    .sort((a, b) => b.productos - a.productos || a.marca.localeCompare(b.marca));
+  return { marcas, articulos: marcas.reduce((n, m) => n + m.articulos, 0), productos: marcas.reduce((n, m) => n + m.productos, 0) };
+}
+
+/**
+ * Parte las marcas en pedidos de hasta tope códigos. Una marca con más códigos
+ * que el tope va en varias partes: los artículos y los productos van en la primera.
+ */
+export function partesDelStock(marcas, tope) {
+  const out = [];
+  let parte = [];
+  let lleva = 0;
+  const cerrar = () => {
+    if (parte.length > 0) out.push(parte);
+    parte = [];
+    lleva = 0;
+  };
+  for (const m of marcas) {
+    for (let i = 0; i === 0 || i < m.codigos.length; i += tope) {
+      const codigos = m.codigos.slice(i, i + tope);
+      if (lleva + codigos.length > tope) cerrar();
+      parte.push({ marca: m.marca, articulos: i === 0 ? m.articulos : 0, productos: i === 0 ? m.productos : 0, codigos });
+      lleva += codigos.length;
+    }
+  }
+  cerrar();
+  return out;
+}

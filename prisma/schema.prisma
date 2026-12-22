@@ -257,6 +257,7 @@ model Account {
   insurLinks          InsurArticleLink[]
   insurLinkRequests InsurLinkRequest[]
   insurRuns           InsurSyncRun[]
+  insurStockBrands    InsurStockBrand[]
 
   @@map("accounts")
 }
@@ -3172,9 +3173,34 @@ model InsurSyncRun {
   errors       Json      @default("[]")
   // Las listas de la corrida (src/lib/insur.ts).
   summary      Json      @default("{}")
+  stockBrands  InsurStockBrand[]
 
   @@index([accountId, startedAt])
   @@map("insur_sync_runs")
+}
+
+// El stock de Insur por marca, como lo leyó la extensión en una corrida: todos
+// los artículos con stock en Córdoba o Santa Fe, estén o no en la app. De cada
+// marca, cuántos artículos, cuántos productos y el código de cada producto, ya
+// normalizado. Sin precios, costos ni cantidades. Vale el de la última corrida
+// que lo trajo completo.
+model InsurStockBrand {
+  id        String       @id @default(cuid())
+  accountId String
+  account   Account      @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  runId     String
+  run       InsurSyncRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  brand     String
+  // La marca para comparar: sin mayúsculas ni acentos.
+  brandKey  String
+  articles  Int          @default(0)
+  products  Int          @default(0)
+  codes     Json         @default("[]")
+  readAt    DateTime     @default(now())
+
+  @@unique([runId, brandKey])
+  @@index([accountId, readAt])
+  @@map("insur_stock_brands")
 }
 
 // ───────────────────────────── Promociones ─────────────────────────────

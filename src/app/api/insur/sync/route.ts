@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { closeRun, failRun, InsurError, openRun, parseArticles, receiveArticles, receiveUnmatched } from '@/lib/insur';
 import { insurCaller } from '@/lib/insur-access';
+import { InsurStockError, keepLatestStockBrands, parseStockBrands, receiveStockBrands } from '@/lib/insur-stock';
 
 // Recibe la corrida de la extensión "Insur → E-commerce", con la sesión de la
 // persona. La extensión primero lee todo Insur y recién después manda, en
@@ -43,7 +44,13 @@ export async function POST(req: Request) {
         await receiveUnmatched(prisma, { accountId, runId, total: number(body.total) ?? 0, articles: parseArticles(body.articulos) });
         return NextResponse.json({ ok: true }, { headers });
       }
+      case 'stock_por_marca': {
+        // El stock de Insur por marca: solo marcas, cantidades y códigos de producto. Cualquier otro dato se descarta al leerlo.
+        const r = await receiveStockBrands(prisma, { accountId, runId, brands: parseStockBrands(body.marcas) });
+        return NextResponse.json({ ok: true, marcas: r.brands }, { headers });
+      }
       case 'cerrar': {
+        await keepLatestStockBrands(prisma, { accountId, runId }).catch((e) => console.error('No se pudo ordenar el stock de Insur por marca', e instanceof Error ? e.message : e));
         const r = await closeRun(prisma, { accountId, runId, userId, durationMs: number(body.duracion_ms), pendingFichas: number(body.fichas_pendientes), fichaFields: body.campos_de_la_ficha, listFields: body.campos_del_listado, errors: body.errores });
         return NextResponse.json(
           {
@@ -68,7 +75,7 @@ export async function POST(req: Request) {
         return fail(400, 'Pedido inválido.');
     }
   } catch (e) {
-    if (e instanceof InsurError) return fail(409, e.message);
+    if (e instanceof InsurError || e instanceof InsurStockError) return fail(409, e.message);
     throw e;
   }
 }

@@ -158,7 +158,15 @@ async function correr(soloMostrar = false) {
   // El 3 ya tiene su ficha leída esta semana y el mismo detalle.
   comprobar('pide la ficha solo de los candidatos que la necesitan', fichas.join(' ') === 'GET /api/articulos/2 GET /api/articulos/1', fichas.join(' '));
   const acciones = app.recibido.map((b) => b.accion).join(' ');
-  comprobar('manda abrir, artículos, sin producto y cerrar', acciones === 'abrir articulos sin_producto cerrar', acciones);
+  comprobar('manda abrir, artículos, sin producto, el stock por marca y cerrar', acciones === 'abrir articulos sin_producto stock_por_marca cerrar', acciones);
+  // El stock de Insur por marca: todo lo que tiene stock en Córdoba o Santa Fe, esté o no en la app, también en solo mostrar.
+  const porMarca = app.recibido.filter((b) => b.accion === 'stock_por_marca');
+  const marcasDeStock = porMarca.flatMap((b) => b.marcas);
+  const conStockEsperado = articulos.filter((a) => (a.stock ?? []).some((d) => /c[oó]rdoba|santa fe/i.test(d.depositoNombre) && d.stockReal > 0));
+  comprobar('el stock por marca cuenta todos los artículos con stock en Córdoba o Santa Fe', porMarca[0].total_articulos === conStockEsperado.length && marcasDeStock.reduce((n, m) => n + m.articulos, 0) === conStockEsperado.length, `${porMarca[0].total_articulos} de ${conStockEsperado.length}`);
+  comprobar('por marca, con el código de cada producto sin la medida', marcasDeStock.some((m) => m.marca === 'Marca Uno' && m.codigos.includes('SP169')) && marcasDeStock.every((m) => m.productos <= m.articulos || m.articulos === 0), JSON.stringify(marcasDeStock.map((m) => [m.marca, m.articulos, m.productos])).slice(0, 300));
+  comprobar('y los totales de marcas y productos', porMarca[0].total_marcas === new Set(marcasDeStock.map((m) => m.marca)).size && porMarca[0].total_productos === marcasDeStock.reduce((n, m) => n + m.codigos.length, 0), JSON.stringify([porMarca[0].total_marcas, porMarca[0].total_productos]));
+  comprobar('en el stock por marca no viaja ningún precio, costo ni cantidad de stock', !/8181|9191|9292|9393|9494|9595|9696|precio|costo|margen|factor|stock_|stockReal/i.test(JSON.stringify(porMarca.map((b) => b.marcas))), JSON.stringify(porMarca[0].marcas).slice(0, 200));
   const abrir = app.recibido[0];
   comprobar('abre la corrida con lo leído y el pedido de solo mostrar', abrir.leidos === 1203 && abrir.solo_mostrar === true && abrir.origen === 'boton', JSON.stringify(abrir));
   const enviados = app.recibido.find((b) => b.accion === 'articulos').articulos;

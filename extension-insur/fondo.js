@@ -4,7 +4,7 @@
 // Solo hace pedidos GET a Insur. Los precios viven en la memoria mientras dura
 // la corrida y se descartan: no se guardan en chrome.storage ni en ningún lado.
 
-import { camposDe, clasificar, faltaFicha, fichaPermitida, paraLaApp, proximaHora, tandas } from './lectura.js';
+import { camposDe, clasificar, faltaFicha, fichaPermitida, paraLaApp, partesDelStock, proximaHora, stockPorMarca, sumarAlStock, tandas } from './lectura.js';
 
 const INSUR = 'https://insurmotor.com.ar';
 const version = chrome.runtime.getManifest().version;
@@ -115,6 +115,8 @@ async function origenDeLaApp() {
 async function leerListado(catalogo) {
   const candidatos = [];
   const sinProducto = [];
+  // El stock de Insur por marca: todo lo que tiene stock en Córdoba o Santa Fe, esté o no en la app. Sin precios.
+  const conStock = new Map();
   let leidos = 0;
   // Los nombres de los campos del primer artículo, sin sus valores.
   let campos = [];
@@ -132,6 +134,7 @@ async function leerListado(catalogo) {
     if (campos.length === 0 && d.content[0] && typeof d.content[0] === 'object') campos = Object.keys(d.content[0]).slice(0, 80);
     for (const articulo of d.content) {
       leidos++;
+      sumarAlStock(conStock, articulo);
       const que = clasificar(articulo, catalogo);
       if (que === 'candidato') candidatos.push(paraLaApp(articulo, true));
       else if (que === 'sin_producto') sinProducto.push(paraLaApp(articulo, false));
@@ -141,7 +144,7 @@ async function leerListado(catalogo) {
   }
   // Una lectura a la que le falta una parte no se manda.
   if (total > 0 && leidos < total * 0.98) throw new Corte(`La lectura de Insur quedó incompleta: ${leidos} de ${total} artículos.`);
-  return { candidatos, sinProducto, leidos, campos };
+  return { candidatos, sinProducto, leidos, campos, stock: stockPorMarca(conStock) };
 }
 
 /** Las fichas que tocan, de a una y con pausa, hasta donde dé el tiempo. Lo que no entra queda para la próxima corrida. */
@@ -183,6 +186,27 @@ async function mandar(origen, corrida, lectura, fichas, opciones, catalogo) {
   for (let i = 0; i < sinProducto.length; i += catalogo.porPedido) {
     await pedirApp(origen, '/api/insur/sync', { accion: 'sin_producto', corrida: corrida.id, total: lectura.sinProducto.length, articulos: sinProducto.slice(i, i + catalogo.porPedido) });
   }
+  // El stock de Insur por marca, también en una corrida de solo mostrar: es una lectura, no cambia nada.
+  // Si no se puede guardar, la corrida sigue y queda anotado: el stock y los costos no dependen de esto.
+  const errores = [];
+  const partes_stock = partesDelStock(lectura.stock.marcas, 4000);
+  try {
+    for (const [i, marcas] of partes_stock.entries()) {
+      await avance('enviando', `Stock por marca, parte ${i + 1} de ${partes_stock.length}`);
+      await pedirApp(origen, '/api/insur/sync', {
+        accion: 'stock_por_marca',
+        corrida: corrida.id,
+        parte: i + 1,
+        de: partes_stock.length,
+        total_articulos: lectura.stock.articulos,
+        total_productos: lectura.stock.productos,
+        total_marcas: lectura.stock.marcas.length,
+        marcas,
+      });
+    }
+  } catch (e) {
+    errores.push(`No se pudo guardar el stock de Insur por marca: ${e instanceof Corte ? e.message : String(e?.message ?? e)}`);
+  }
   await avance('enviando', 'Cerrando la corrida');
   return pedirApp(origen, '/api/insur/sync', {
     accion: 'cerrar',
@@ -191,7 +215,7 @@ async function mandar(origen, corrida, lectura, fichas, opciones, catalogo) {
     fichas_pendientes: fichas.pendientes,
     campos_de_la_ficha: fichas.campos,
     campos_del_listado: lectura.campos,
-    errores: [],
+    errores,
   });
 }
 

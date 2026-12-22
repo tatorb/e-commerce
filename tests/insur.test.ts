@@ -22,7 +22,7 @@ import {
 import { stockSlots } from '@/domain/stock';
 import type { ChannelOrder } from '@/channels/sales';
 // La parte de la extensión que decide qué sale de Chrome.
-import { clasificar, codigoSinMedida, costoDe, faltaFicha, fichaPermitida, normalizar, paraLaApp, proximaHora, stockDe, tandas } from '../extension-insur/lectura.js';
+import { clasificar, codigoDeProducto, codigoSinMedida, costoDe, faltaFicha, fichaPermitida, normalizar, paraLaApp, partesDelStock, proximaHora, stockDe, stockPorMarca, sumarAlStock, tandas } from '../extension-insur/lectura.js';
 
 // El sistema de Insur: el cruce de cada artículo con una medida de la app, el
 // stock con la fecha de corte y los controles del costo. Los códigos son los
@@ -313,6 +313,66 @@ describe('la extensión, sin Chrome', () => {
     const now = new Date(2026, 10, 21, 7, 0).getTime();
     expect(new Date(proximaHora('06:40', now)).getDate()).toBe(22);
     expect(new Date(proximaHora('08:15', now)).getHours()).toBe(8);
+  });
+});
+
+describe('el stock de Insur por marca, sin Chrome ni la base', () => {
+  const art = (codigo: string, medida: string, marca: string | null, cba: number, sf: number, extra: Record<string, unknown> = {}) => ({
+    id: 1,
+    codigo,
+    medidaNombre: medida,
+    marcaNombre: marca,
+    stock: [
+      { depositoNombre: 'Córdoba', stockReal: cba },
+      { depositoNombre: 'Santa Fe', stockReal: sf },
+      { depositoNombre: 'Rosario', stockReal: 99 },
+    ],
+    precioCosto: 8181,
+    precioLista: 9292,
+    ...extra,
+  });
+
+  it('cuenta los artículos con stock en Córdoba o Santa Fe, y los productos por su código sin la medida', () => {
+    const resumen = new Map();
+    for (const a of [
+      art('R47310000 050', '050', 'RIK', 1, 0),
+      art('R47310000 STD', 'STD', 'RIK', 0, 2),
+      // Solo en Rosario, que cerró: no cuenta.
+      art('R999 STD', 'STD', 'RIK', 0, 0),
+      art('X-1', '-', 'Sabo', 3, 0),
+      // Con precodigo, el producto es el precodigo. Sin marca, va en "Sin marca".
+      art('Y 030', '030', null, 1, 0, { precodigo: 'PRE-9' }),
+    ])
+      sumarAlStock(resumen, a);
+    const r = stockPorMarca(resumen);
+    expect(r).toMatchObject({ articulos: 4, productos: 3 });
+    expect(r.marcas).toEqual([
+      { marca: 'RIK', articulos: 2, productos: 1, codigos: ['R47310000'] },
+      { marca: 'Sabo', articulos: 1, productos: 1, codigos: ['X1'] },
+      { marca: 'Sin marca', articulos: 1, productos: 1, codigos: ['PRE9'] },
+    ]);
+    expect(codigoDeProducto(art('R47310000 050', '050', 'RIK', 1, 0))).toBe('R47310000');
+    // No sale ningún precio, costo ni cantidad de stock.
+    expect(JSON.stringify(r)).not.toMatch(/8181|9292|precio|costo|stock/i);
+    // En partes: una marca con más códigos que el tope va partida, con sus cantidades solo en la primera.
+    const big = { marca: 'Grande', articulos: 9, productos: 5, codigos: ['A', 'B', 'C', 'D', 'E'] };
+    const parts = partesDelStock([big, { marca: 'Chica', articulos: 1, productos: 1, codigos: ['Z'] }], 2);
+    expect(parts.map((p) => p.map((m) => `${m.marca}:${m.codigos.join('')}:${m.articulos}`))).toEqual([['Grande:AB:9'], ['Grande:CD:0'], ['Grande:E:0', 'Chica:Z:1']]);
+  });
+
+  it('las marcas se cruzan sin mayúsculas ni acentos, y por su comienzo si hay una sola', async () => {
+    const { matchBrand, parseStockBrands } = await import('@/lib/insur-stock');
+    const { optionKey } = await import('@/domain/product-options');
+    const app = ['Sabó', 'LuK', 'Dexco', 'TIK', 'KS'].map(optionKey);
+    expect(matchBrand(optionKey('Sabo'), app)).toBe(optionKey('Sabó'));
+    expect(matchBrand(optionKey('LUK'), app)).toBe(optionKey('LuK'));
+    expect(matchBrand(optionKey('DEXCO'), app)).toBe(optionKey('Dexco'));
+    expect(matchBrand(optionKey('TIK Asia'), app)).toBe(optionKey('TIK'));
+    expect(matchBrand(optionKey('Valeo'), app)).toBeNull();
+    // Una que empieza igual pero no es palabra entera no cruza.
+    expect(matchBrand(optionKey('KSX'), app)).toBeNull();
+    // Lo que llega de la extensión: solo marca, cantidades y códigos; un precio que viniera de más se descarta.
+    expect(parseStockBrands([{ marca: ' RIK ', articulos: 2, productos: 1, codigos: ['r-47310000', 'R47310000', 5], precio: 9999 }, { articulos: 1 }, 'x'])).toEqual([{ brand: 'RIK', articles: 2, products: 1, codes: ['R47310000'] }]);
   });
 });
 
@@ -721,6 +781,53 @@ describe.skipIf(!url)('el sistema de Insur en la base', () => {
     expect((await insurProductData(db, { accountId, productId: p.id }))!.warnings[0]).toBe('El número de pieza de la ficha (SP-170) no coincide con el precodigo de Insur (SP-169).');
     // Nada de Insur se copió a la ficha del producto.
     expect(await db.product.findUniqueOrThrow({ where: { id: p.id }, select: { specs: true, notes: true, kitContents: true } })).toEqual(before);
+  });
+
+  it('el universo «stock de Insur» de brand_optimization_summary: por marca, lo que Insur tiene con stock y qué pasa con eso en la app', async () => {
+    const { TOOLS } = await import('@/lib/mcp/server');
+    const { receiveStockBrands, keepLatestStockBrands, parseStockBrands, latestStockBrands } = await import('@/lib/insur-stock');
+    const ctx = { db, userId, access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+    const tool = TOOLS.find((t) => t.name === 'brand_optimization_summary')!;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- lo que devuelve la herramienta
+    const call = async () => (await tool.run(ctx, tool.input.parse({ cuenta: 'insur', universo: 'stock de Insur' }))) as Record<string, any>;
+    // Sin ninguna lectura, lo dice.
+    await expect(call()).rejects.toThrow('Todavía no hay una lectura del stock de Insur');
+
+    // En la app: uno optimizado, uno sin optimizar y uno que solo se encuentra por el SKU de su medida.
+    const done = await sp169();
+    await db.publication.create({ data: { productId: done.id, storeId, externalId: 'MLA1', title: 'Subconjunto', pipelineStatus: 'CORRECTED' } });
+    const plain = await product('Aro R-1', 'R-1', [{ sku: 'R-1', measure: null }]);
+    await db.publication.create({ data: { productId: plain.id, storeId, externalId: 'MLA2', title: 'Aro', pipelineStatus: 'UNTOUCHED' } });
+    await product('Camisa', 'CAM-A', [{ sku: 'K77 STD', measure: 'STD' }]);
+
+    // Una corrida de solo mostrar trae el resumen, en dos partes.
+    const opened = await openRun(db, { accountId, userId, origin: 'boton', preview: true, read: 100, now });
+    await receiveStockBrands(db, { accountId, runId: opened.runId, brands: parseStockBrands([{ marca: 'MARCA UNO', articulos: 7, productos: 4, codigos: ['SP169', 'R1'] }]), now });
+    await receiveStockBrands(db, { accountId, runId: opened.runId, brands: parseStockBrands([{ marca: 'MARCA UNO', articulos: 0, productos: 0, codigos: ['K77', 'NOESTA1'] }, { marca: 'Otra Marca', articulos: 3, productos: 2, codigos: ['Z1', 'Z2'] }]), now });
+    // Mientras la corrida no cerró, no vale.
+    expect(await latestStockBrands(db, accountId)).toBeNull();
+    await keepLatestStockBrands(db, { accountId, runId: opened.runId });
+    await closeRun(db, { accountId, runId: opened.runId, userId, durationMs: 1000, pendingFichas: 0, now });
+    // Una corrida cerrada no recibe más.
+    await expect(receiveStockBrands(db, { accountId, runId: opened.runId, brands: [], now })).rejects.toThrow('ya se cerró');
+
+    const r = await call();
+    expect(r).toMatchObject({ universo: 'stock de Insur', la_lectura_fue: 'de una corrida de solo mostrar' });
+    expect(r.ultima_lectura_de_insur).toBeTruthy();
+    expect(r.marcas).toEqual([
+      { marca: 'MARCA UNO', marca_en_la_app: 'Marca Uno', articulos_de_insur_con_stock: 7, total: 4, en_la_app: 3, optimizados_importados_del_canal: 1, optimizados_creados_en_la_app: 0, sin_optimizar: 2, no_cargados_en_la_app: 1 },
+      { marca: 'Otra Marca', marca_en_la_app: null, articulos_de_insur_con_stock: 3, total: 2, en_la_app: 0, optimizados_importados_del_canal: 0, optimizados_creados_en_la_app: 0, sin_optimizar: 0, no_cargados_en_la_app: 2 },
+    ]);
+    expect(r.total).toEqual({ marcas: 2, articulos_de_insur_con_stock: 10, productos: 6, en_la_app: 3, optimizados_importados_del_canal: 1, optimizados_creados_en_la_app: 0, sin_optimizar: 2, no_cargados_en_la_app: 3 });
+
+    // La corrida siguiente reemplaza el resumen: queda solo el último.
+    const next = await openRun(db, { accountId, userId, origin: 'diaria', preview: false, read: 100, now: later(60) });
+    await receiveStockBrands(db, { accountId, runId: next.runId, brands: parseStockBrands([{ marca: 'Marca Uno', articulos: 1, productos: 1, codigos: ['SP169'] }]), now: later(60) });
+    await keepLatestStockBrands(db, { accountId, runId: next.runId });
+    await closeRun(db, { accountId, runId: next.runId, userId, durationMs: 1000, pendingFichas: 0, now: later(60) });
+    expect(await db.insurStockBrand.count()).toBe(1);
+    const again = await call();
+    expect(again.total).toMatchObject({ marcas: 1, productos: 1, en_la_app: 1 });
   });
 
   it('desde Claude: la última corrida con sus listas, los datos de Insur de la publicación y confirmar un dudoso, sin precios', async () => {

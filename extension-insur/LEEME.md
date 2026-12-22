@@ -34,6 +34,7 @@ No muevas ni borres la carpeta después: Chrome la lee de ahí. Para actualizarl
 - A la app le manda solo los artículos que coinciden con un producto de la app, y un listado informativo de los que tienen stock y son de una marca que la app ya tiene.
 - De cada artículo manda el código, la medida, la marca, el rubro, el detalle, el stock de Córdoba, el stock de Santa Fe y el costo de reposición. El depósito Rosario no se suma.
 - No manda ni mira el precio del proveedor, el precio de lista ni el precio final. Si un costo se carga solo o espera aprobación lo decide la app, comparándolo con el costo que ya tiene.
+- Además manda el stock de Insur por marca: de todos los artículos con stock en Córdoba o Santa Fe, estén o no en la app, cuántos artículos y cuántos productos tiene cada marca, y el código de cada producto. Un producto es el precodigo del artículo o, si no lo trae, su código sin la medida del final. Va también en una corrida de **Solo mostrar**, porque es una lectura y no cambia nada. No lleva precios, costos, márgenes ni cantidades de stock. Con eso la app puede contar cuánto de lo que Insur tiene con stock está cargado y optimizado (`brand_optimization_summary`, universo "stock de Insur").
 - Los precios viven en la memoria mientras dura la corrida y se descartan. No se guardan en Chrome.
 
 ## Probarla sin Insur

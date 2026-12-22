@@ -38,6 +38,7 @@ import {
 import { listBoard, listPipelineMovements } from '@/lib/queries/pipeline';
 import { listScoredPublications, type ScoredPublication } from '@/lib/queries/scoring';
 import { matchTypes, optionKey } from '@/domain/product-options';
+import { appProductsByInsurCode, latestStockBrands, matchBrand } from '@/lib/insur-stock';
 import { PLAN_SELECT, productStockOf, productStockUnits } from '@/lib/stock-plan';
 import { PRODUCT_ORIGINS, productOrigins } from '@/lib/product-origin';
 import { parseRemovedAttributes, returnedAttributes } from '@/domain/removed-attributes';
@@ -485,16 +486,67 @@ const brandOptimizationSummary = defineTool({
   section: ['publicaciones', 'pipeline'],
   title: 'Ver la optimización por marca',
   description:
-    'El avance de la optimización de una cuenta, marca por marca, contando productos (no publicaciones ni medidas: un producto con publicaciones en el canal y también Sin publicar cuenta una vez). universo "publicados": los productos con alguna publicación Activa, Pausada, En revisión o Inactiva. universo "con stock": los productos con stock en alguna de sus medidas, estén publicados o tengan solo publicaciones Sin publicar. Por cada marca: total de productos, optimizados importados del canal, optimizados creados en la app, sin optimizar y cuántos están solo Sin publicar. Optimizado = alguna de sus publicaciones está Corregida o en el paso Publicación, igual que producto_optimizado de search_catalog. El origen es origen_del_producto de search_catalog. Los productos sin marca en la ficha o con "Sin marca" escrito como marca van en la fila "Sin marca", con su lista para corregirlos (update_product_info), así la suma por marca coincide con el total. Las marcas escritas distinto solo en mayúsculas, acentos o espacios cuentan como una.',
+    'El avance de la optimización de una cuenta, marca por marca, contando productos (no publicaciones ni medidas: un producto con publicaciones en el canal y también Sin publicar cuenta una vez). universo "publicados": los productos con alguna publicación Activa, Pausada, En revisión o Inactiva. universo "con stock": los productos con stock en alguna de sus medidas, estén publicados o tengan solo publicaciones Sin publicar. Por cada marca: total de productos, optimizados importados del canal, optimizados creados en la app, sin optimizar y cuántos están solo Sin publicar. Optimizado = alguna de sus publicaciones está Corregida o en el paso Publicación, igual que producto_optimizado de search_catalog. El origen es origen_del_producto de search_catalog. Los productos sin marca en la ficha o con "Sin marca" escrito como marca van en la fila "Sin marca", con su lista para corregirlos (update_product_info), así la suma por marca coincide con el total. Las marcas escritas distinto solo en mayúsculas, acentos o espacios cuentan como una. universo "stock de Insur": todos los productos que Insur tiene con stock en Córdoba o Santa Fe (Rosario no cuenta), estén o no en la app, de la última lectura de la extensión de Chrome «Insur → E-commerce», que arma ese resumen en cada corrida, también en las de solo mostrar; devuelve ultima_lectura_de_insur con su fecha. Por marca de Insur: total de productos con stock, en_la_app, optimizados_importados_del_canal, optimizados_creados_en_la_app, sin_optimizar (están en la app y no están optimizados) y no_cargados_en_la_app; total = en_la_app + no_cargados_en_la_app. Un producto de Insur es el precodigo del artículo o, si no lo trae, su código sin la medida del final. Las marcas se cruzan sin importar mayúsculas ni acentos (Sabo = Sabó, LUK = LuK, DEXCO = Dexco) y por su comienzo cuando hay una sola posible (TIK Asia = TIK): marca_en_la_app dice con cuál cruzó, o null. Un producto de Insur está en la app si su código coincide con el número de pieza de un producto, con el SKU de una medida, o tiene un cruce hecho en Sistema de Insur. No hay precios ni cantidades de stock.',
   input: z.object({
     cuenta: accountArg,
-    universo: z.enum(['publicados', 'con stock']).describe('publicados = productos con alguna publicación Activa, Pausada, En revisión o Inactiva. con stock = productos con stock, publicados o solo Sin publicar.'),
+    universo: z
+      .enum(['publicados', 'con stock', 'stock de Insur'])
+      .describe('publicados = productos con alguna publicación Activa, Pausada, En revisión o Inactiva. con stock = productos con stock, publicados o solo Sin publicar. stock de Insur = todos los productos que Insur tiene con stock en Córdoba o Santa Fe, estén o no en la app, de la última lectura de la extensión.'),
   }),
   readOnly: true,
   async run(ctx, args) {
     const account = await resolveAccount(ctx, args.cuenta);
     const [all, origins] = await Promise.all([listScoredPublications(account.id, {}, ctx.db), productOrigins(ctx.db, account.id)]);
     const optimized = new Set(all.filter((p) => p.pipelineStatus === 'CORRECTED' || (p.pipelineStatus === 'IN_PIPELINE' && p.pipelineStep === 'PUBLISH')).map((p) => p.productId));
+    if (args.universo === 'stock de Insur') {
+      const read = await latestStockBrands(ctx.db, account.id);
+      if (!read) {
+        throw new McpToolError('Todavía no hay una lectura del stock de Insur por marca. La arma la extensión de Chrome «Insur → E-commerce» (versión 0.2.0 o más nueva) en cada corrida, también en las de solo mostrar: pedile a la persona que toque Actualizar ahora.');
+      }
+      const byCode = await appProductsByInsurCode(ctx.db, account.id);
+      const appBrands = new Map<string, string>();
+      for (const b of await ctx.db.product.findMany({ where: { accountId: account.id, brand: { not: null } }, distinct: ['brand'], select: { brand: true } })) {
+        const name = b.brand?.trim();
+        if (name && !appBrands.has(optionKey(name))) appBrands.set(optionKey(name), name);
+      }
+      const keys = [...appBrands.keys()];
+      type InsurRow = { marca: string; marca_en_la_app: string | null; articulos_de_insur_con_stock: number; total: number; en_la_app: number; optimizados_importados_del_canal: number; optimizados_creados_en_la_app: number; sin_optimizar: number; no_cargados_en_la_app: number };
+      const out: InsurRow[] = read.brands.map((b) => {
+        const match = matchBrand(b.brandKey, keys);
+        const row: InsurRow = { marca: b.brand, marca_en_la_app: match ? appBrands.get(match)! : null, articulos_de_insur_con_stock: b.articles, total: b.codes.length, en_la_app: 0, optimizados_importados_del_canal: 0, optimizados_creados_en_la_app: 0, sin_optimizar: 0, no_cargados_en_la_app: 0 };
+        for (const code of b.codes) {
+          const productId = byCode.get(code);
+          if (!productId) {
+            row.no_cargados_en_la_app++;
+            continue;
+          }
+          row.en_la_app++;
+          if (!optimized.has(productId)) row.sin_optimizar++;
+          else if ((origins.get(productId) ?? 'creado en la app') === 'importado del canal') row.optimizados_importados_del_canal++;
+          else row.optimizados_creados_en_la_app++;
+        }
+        return row;
+      });
+      const sum = (pick: (r: InsurRow) => number) => out.reduce((s, r) => s + pick(r), 0);
+      return {
+        cuenta: account.slug,
+        universo: args.universo,
+        ultima_lectura_de_insur: when(read.readAt, account),
+        ...(read.preview ? { la_lectura_fue: 'de una corrida de solo mostrar' } : {}),
+        que_cuenta: 'Productos de Insur con stock en Córdoba o Santa Fe. Rosario no cuenta. Un producto es el precodigo del artículo o, si no lo trae, su código sin la medida del final.',
+        total: {
+          marcas: out.length,
+          articulos_de_insur_con_stock: sum((r) => r.articulos_de_insur_con_stock),
+          productos: sum((r) => r.total),
+          en_la_app: sum((r) => r.en_la_app),
+          optimizados_importados_del_canal: sum((r) => r.optimizados_importados_del_canal),
+          optimizados_creados_en_la_app: sum((r) => r.optimizados_creados_en_la_app),
+          sin_optimizar: sum((r) => r.sin_optimizar),
+          no_cargados_en_la_app: sum((r) => r.no_cargados_en_la_app),
+        },
+        marcas: out,
+      };
+    }
     // Las publicaciones que cuentan: las que están en el canal y las Sin publicar. Las finalizadas y las eliminadas no.
     const live = all.filter((p) => LIVE_IN_CHANNEL.includes(p.channelStatus) || p.channelStatus === 'UNPUBLISHED');
     const published = new Set(live.filter((p) => p.channelStatus !== 'UNPUBLISHED').map((p) => p.productId));
