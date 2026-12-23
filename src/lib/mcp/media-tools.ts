@@ -729,36 +729,30 @@ const findCorrectedTool = defineTool({
     'Compara las fotos que cada publicación tiene en el canal con las fotos corregidas del paso Fotos de su producto, y guarda el código del canal de cada corregida que reconoce: desde ahí media_audit y get_publication_media la muestran como «en el canal», sin volver a compararla. Sirve para las que se subieron por otro camino; las que sube la app ya se saben. Mira todas las publicaciones del producto de cada una que se pida. Una foto del canal se reconoce si es igual a una sola corregida y esa corregida es de la medida de la publicación (o de todas): una foto de otra medida no se reconoce, y lo dice. La app lo hace sola en cada sincronización; esto lo hace ya. Con solo_mostrar no guarda nada. No cambia nada en el canal. Tarda unos segundos por producto; si no llegó, quedan_por_comparar lo dice y se vuelve a llamar.',
   input: z.object({
     cuenta: accountArg,
-    publicaciones: z.preprocess(oneOrMany, z.array(z.string().min(1)).min(1).max(20)).describe('Una publicación de cada producto: su id, su código en el canal o su link.'),
+    publicaciones: z.preprocess(oneOrMany, z.array(z.string().min(1)).max(100).optional()).describe('Una publicación de cada producto: su id, su código en el canal o su link. Hasta 20, salvo con imagenes_con_texto.'),
+    imagenes_con_texto: z.preprocess((v) => (v === 'true' ? true : v === 'false' ? false : v), z.boolean().default(false)).describe('true: en vez de las corregidas, reconoce las imágenes con texto, como find_text_images_in_channel. Acepta también marca y desde.'),
+    marca: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Solo con imagenes_con_texto: la marca a recorrer entera.'),
+    desde: z.string().min(1).max(60).optional().describe('Solo con imagenes_con_texto: el valor de seguir_desde de la vuelta anterior.'),
     solo_mostrar: z.preprocess((v) => (v === 'true' ? true : v === 'false' ? false : v), z.boolean().default(false)).describe('true: dice qué reconocería, sin guardar.'),
     detalle: z.preprocess((v) => (v === 'true' ? true : v === 'false' ? false : v), z.boolean().default(false)).describe('true: también cada foto del canal que no reconoció, con su diferencia.'),
   }),
   readOnly: false,
   async run(ctx, args) {
     const account = await resolveAccount(ctx, args.cuenta);
-    const asked = [...new Set(await Promise.all(args.publicaciones.map((code) => resolvePublication(ctx, account.id, code))))];
+    if (args.imagenes_con_texto) return textImagesPass(ctx, args);
+    const codes = args.publicaciones ?? [];
+    if (codes.length === 0 || codes.length > 20) throw new McpToolError('Pasá entre 1 y 20 publicaciones.');
+    const asked = [...new Set(await Promise.all(codes.map((code) => resolvePublication(ctx, account.id, code))))];
     return recognizeCorrected(ctx.db, asked, { dryRun: args.solo_mostrar, budgetMs: 45_000, detail: args.detalle });
   },
 });
 
 const yesNo = (v: unknown) => (v === 'true' ? true : v === 'false' ? false : v);
 
-const findTextImagesTool = defineTool({
-  name: 'find_text_images_in_channel',
-  section: ['pipeline', 'publicaciones'],
-  title: 'Reconocer las imágenes con texto que ya están en el canal',
-  description:
-    'Recorre una marca entera, o unas publicaciones, y reconoce entre las fotos que cada publicación tiene en el canal sus imágenes con texto y tablas que todavía no tienen código guardado: compara cada foto del canal con el PNG de ahora y, si el producto tiene una sola imagen con texto armada en la app, también con sus versiones anteriores (las del Drive que ya no son la de ahora, también las de la papelera). Guarda el código de las que reconoce: desde ahí get_publication_media las lista en imagenes_con_texto_en_el_canal, brand_checklist las cuenta y generate_text_image_png reemplaza esa foto en vez de sumar otra. La que se reconoce por una versión anterior queda como «con un PNG anterior al de ahora». De las que no reconoce dice el motivo, la foto más parecida y cuánto difiere (de 256; hasta 28 es la misma imagen). Vuelve a comparar aunque ya se hubiera comparado. Con solo_mostrar no guarda nada. No cambia nada en el canal. Si no llegó a todas, quedan lo dice: se vuelve a llamar con desde, el valor de seguir_desde.',
-  input: z.object({
-    cuenta: accountArg,
-    marca: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Marca del producto, de la ficha. Sin importar mayúsculas.'),
-    publicaciones: z.preprocess(oneOrMany, z.array(z.string().min(1)).max(100).optional()).describe('Una publicación de cada producto: su id, su código en el canal o su link. Se miran todas las del producto.'),
-    solo_mostrar: z.preprocess(yesNo, z.boolean().default(false)).describe('true: dice qué reconocería, sin guardar.'),
-    detalle: z.preprocess(yesNo, z.boolean().default(false)).describe('true: también cada una que no reconoció, con el motivo y la diferencia.'),
-    desde: z.string().min(1).max(60).optional().describe('Para seguir donde quedó: el valor de seguir_desde de la vuelta anterior.'),
-  }),
-  readOnly: false,
-  async run(ctx, args) {
+type TextPassArgs = { cuenta?: string; marca?: string[]; publicaciones?: string[]; solo_mostrar: boolean; detalle: boolean; desde?: string };
+
+/** La pasada que reconoce las imágenes con texto en el canal, para una marca o unas publicaciones. */
+async function textImagesPass(ctx: McpContext, args: TextPassArgs) {
     const account = await resolveAccount(ctx, args.cuenta);
     const brands = (args.marca ?? []).map((b) => b.trim()).filter(Boolean);
     const codes = args.publicaciones ?? [];
@@ -827,7 +821,24 @@ const findTextImagesTool = defineTool({
         : {}),
       ...(r.left.length > 0 ? { quedan: r.left.length, seguir_desde: r.left[0], como_seguir: 'Volvé a llamar igual, con desde: el valor de seguir_desde.' } : {}),
     };
-  },
+}
+
+const findTextImagesTool = defineTool({
+  name: 'find_text_images_in_channel',
+  section: ['pipeline', 'publicaciones'],
+  title: 'Reconocer las imágenes con texto que ya están en el canal',
+  description:
+    'Recorre una marca entera, o unas publicaciones, y reconoce entre las fotos que cada publicación tiene en el canal sus imágenes con texto y tablas que todavía no tienen código guardado: compara cada foto del canal con el PNG de ahora y, si el producto tiene una sola imagen con texto armada en la app, también con sus versiones anteriores (las del Drive que ya no son la de ahora, también las de la papelera). Guarda el código de las que reconoce: desde ahí get_publication_media las lista en imagenes_con_texto_en_el_canal, brand_checklist las cuenta y generate_text_image_png reemplaza esa foto en vez de sumar otra. La que se reconoce por una versión anterior queda como «con un PNG anterior al de ahora». De las que no reconoce dice el motivo, la foto más parecida y cuánto difiere (de 256; hasta 28 es la misma imagen). Vuelve a comparar aunque ya se hubiera comparado. Con solo_mostrar no guarda nada. No cambia nada en el canal. Si no llegó a todas, quedan lo dice: se vuelve a llamar con desde, el valor de seguir_desde.',
+  input: z.object({
+    cuenta: accountArg,
+    marca: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Marca del producto, de la ficha. Sin importar mayúsculas.'),
+    publicaciones: z.preprocess(oneOrMany, z.array(z.string().min(1)).max(100).optional()).describe('Una publicación de cada producto: su id, su código en el canal o su link. Se miran todas las del producto.'),
+    solo_mostrar: z.preprocess(yesNo, z.boolean().default(false)).describe('true: dice qué reconocería, sin guardar.'),
+    detalle: z.preprocess(yesNo, z.boolean().default(false)).describe('true: también cada una que no reconoció, con el motivo y la diferencia.'),
+    desde: z.string().min(1).max(60).optional().describe('Para seguir donde quedó: el valor de seguir_desde de la vuelta anterior.'),
+  }),
+  readOnly: false,
+  run: (ctx, args) => textImagesPass(ctx, args),
 });
 
 export const MEDIA_TOOLS = [getMediaTool, setMediaTool, addChannelPhotosTool, setAsIsTool, redoWithoutAiTool, auditTool, findCorrectedTool, findTextImagesTool];
