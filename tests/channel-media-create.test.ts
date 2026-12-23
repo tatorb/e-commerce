@@ -1818,6 +1818,47 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       expect(later.published).toEqual([{ label: 'STD', externalId: 'MLA900' }]);
     });
 
+    it('crea de a una medida por vuelta y dice las que quedan; al volver a llamar no repite las creadas', async () => {
+      process.env.DATABASE_URL ??= url;
+      const { CREATE_TOOLS, createBudget } = await import('@/lib/mcp/create-tools');
+      const tool = (name: string) => CREATE_TOOLS.find((t) => t.name === name)!;
+      await db.user.create({ data: { id: 'u-vueltas', name: 'Persona', email: 'vueltas@example.com' } });
+      const ctx: McpContext = { db, userId: 'u-vueltas', access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const run = async (name: string, args: Record<string, unknown>): Promise<any> => tool(name).run(ctx, tool(name).input.parse(args));
+      const cuenta = (await db.account.findUniqueOrThrow({ where: { id: accountId } })).slug;
+      const pub = await db.publication.create({ data: { productId, storeId, title: 'Subconjunto Peugeot 1.6 SP-413', description: 'Pistones y aros.', channelStatus: 'UNPUBLISHED' } });
+      await withPackage(pub.id);
+      await saveMedia(db, { accountId, publicationId: pub.id, refs: [{ kind: 'asset', url: 'https://otra/foto.jpg' }] });
+      const args = { cuenta, publicacion: pub.id, tipo: 'clasica', precio: 80000, cantidades: [{ medida: 'STD', cantidad: 2 }, { medida: '0,50', cantidad: 5 }] };
+      // Sin tiempo para más de una por vuelta.
+      createBudget.ms = -1;
+      try {
+        const first = await run('create_in_channel', args);
+        expect(first).toMatchObject({ creada: true, publicaciones: [{ medida: 'STD', publicacion: 'MLA900' }], quedan: ['0,50'] });
+        expect(calls.filter((c) => c.path === '/items')).toHaveLength(1);
+        // La misma llamada de nuevo crea solo la que falta.
+        const second = await run('create_in_channel', args);
+        expect(second).toMatchObject({ creada: true, publicaciones: [{ medida: '0,50', publicacion: 'MLA901' }] });
+        expect(second).not.toHaveProperty('quedan');
+        expect(calls.filter((c) => c.path === '/items')).toHaveLength(2);
+        await expect(run('create_in_channel', args)).rejects.toThrow('Todas las medidas ya están publicadas');
+        expect(calls.filter((c) => c.path === '/items')).toHaveLength(2);
+      } finally {
+        createBudget.ms = 12_000;
+      }
+      // La lista de medidas también se lee si llega como texto.
+      expect(tool('get_create_step').input.parse({ publicacion: pub.id, medidas: '["STD"]' })).toMatchObject({ medidas: ['STD'] });
+    });
+
+    it('con todas las medidas publicadas, no revisa fotos ni medidas por crear', async () => {
+      const { pub } = await createFamily();
+      const info = await createChecks(db, { accountId, publicationId: pub.id });
+      expect(info.blocked).toBe('Todas las medidas ya están publicadas en Mercado Libre.');
+      expect(info.checks.find((c) => c.label === 'Fotos')).toMatchObject({ ok: true, detail: expect.stringContaining('No queda ninguna medida por crear') });
+      expect(info.checks.find((c) => c.label === 'Medidas')).toMatchObject({ ok: true, detail: 'No falta crear ninguna: STD y 0,50 ya están publicadas.' });
+    });
+
     it('si una medida no se crea, queda sin publicar en la familia y se crea después', async () => {
       // La segunda medida tiene un SKU que el canal rechaza.
       await db.productVariant.updateMany({ where: { productId, measure: '0,50' }, data: { sku: 'RECHAZAR' } });

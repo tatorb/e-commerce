@@ -444,11 +444,14 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
   const overText = !byMeasure
     ? `${overPictureLimit(maxPhotos, targets[0]?.media.length ?? 0)}: sacá ${fotos((targets[0]?.media.length ?? 0) - (maxPhotos ?? 0))} en Organización de multimedia.`
     : `La categoría acepta ${fotos(maxPhotos ?? 0)} y ${names(over.map((t) => `${t.label} tiene ${t.media.length}`))}: sacá las que sobran en Organización de multimedia.`;
+  // Con todas las medidas ya publicadas no queda nada por crear: no hay fotos ni medidas que revisar.
+  const allPublished = byMeasure && allTargets.length === 0 && published.length > 0;
   checks.push({
     label: 'Fotos',
-    ok: targets.length > 0 && short.length === 0 && over.length === 0,
-    detail:
-      over.length > 0
+    ok: allPublished || (targets.length > 0 && short.length === 0 && over.length === 0),
+    detail: allPublished
+      ? 'No queda ninguna medida por crear: las fotos de las publicadas se ven y se cambian en Organización de multimedia.'
+      : over.length > 0
         ? overText
         : !byMeasure
           ? (targets[0]?.media.length ?? 0) >= minPhotos
@@ -461,7 +464,13 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
   });
 
   const measures = measuresOf(p.product.variants);
-  checks.push(byMeasure ? measuresCheck(measures, targets, published, unknown) : { label: 'Medidas', ok: true, detail: 'Una sola.', blocking: true });
+  checks.push(
+    allPublished
+      ? { label: 'Medidas', ok: true, detail: `No falta crear ninguna: ${names(published.map((x) => x.label))} ya ${published.length === 1 ? 'está publicada' : 'están publicadas'}.`, blocking: true }
+      : byMeasure
+        ? measuresCheck(measures, targets, published, unknown)
+        : { label: 'Medidas', ok: true, detail: 'Una sola.', blocking: true },
+  );
 
   checks.push({
     label: 'Descripción',

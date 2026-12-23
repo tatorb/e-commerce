@@ -43,10 +43,23 @@ const shapeOut = (info: CreateInfo) => {
   };
 };
 
+// El conector a veces manda la lista como texto: se lee igual.
+const asList = (v: unknown) => {
+  if (typeof v !== 'string') return v;
+  try {
+    const parsed: unknown = JSON.parse(v);
+    return Array.isArray(parsed) ? parsed : [v];
+  } catch {
+    return v.includes(';') ? v.split(';').map((x) => x.trim()).filter(Boolean) : [v];
+  }
+};
+
+// Cuánto puede llevar una vuelta de create_in_channel antes de dejar el resto para la próxima llamada: crear una
+// medida, leerla del canal y subirle las compatibilidades lleva varios segundos, y con varias la llamada se cortaba.
+export const createBudget = { ms: 12_000 };
+
 const measuresArg = z
-  .array(z.string().min(1).max(200))
-  .min(1)
-  .max(50)
+  .preprocess(asList, z.array(z.string().min(1).max(200)).min(1).max(50))
   .optional()
   .describe('Con varias medidas: las que se crean, por su nombre en get_create_step, por ejemplo ["STD"] o ["+0,50"]. Las demás quedan en la app sin publicar, sin archivar, para crearlas después en la misma familia. Sin mandarlo, todas.');
 
@@ -119,7 +132,7 @@ const createInChannelTool = defineTool({
   section: 'subir',
   title: 'Crear la publicación en el canal',
   description:
-    'Crea en el canal una publicación que todavía no está publicada, como el botón "Crear en el canal" del paso Publicación: con el título, la descripción, la categoría, los datos de catálogo y las fotos que tiene en la app. Si el producto tiene varias medidas, crea una publicación por medida, todas en la misma familia, cada una con su SKU, su cantidad y sus fotos; la que tiene precio propio va con el suyo. Alcanza con una foto en cada medida. Antes, mirá con get_create_step que no falte nada. El precio, sin mandarlo, es el guardado en el paso Precio. La cantidad, sin mandarla, es el stock del producto (de cada medida); si el producto no lleva stock en la app, pasala. Al crearla, la app carga el código del canal de cada medida y sube el stock. En una familia que ya tiene medidas publicadas usa el mismo nombre de característica de variante, el mismo family_name y el mismo formato de valor que ellas (lo muestra get_create_step), y después de crear vuelve a leer el canal: familia_en_el_canal dice si quedó con las otras medidas, y si no, avisos lo dice. Devuelve el código y el link de cada una, o el motivo exacto si el canal no la aceptó. Crea la publicación de verdad en el canal: antes, mostrale a la persona el título, las medidas, el precio, la cantidad de cada medida y el tipo de publicación, y esperá que confirme. Con tipo premium, forma_de_cobro dice cuántas cuotas sin interés lleva: se ponen al crearla y el precio, sin mandarlo, es el de esas cuotas. Con medidas crea solo esas: las demás quedan en la app sin publicar, sin archivar, y se crean después en la misma familia llamando de nuevo; el resultado las lista en medidas_sin_crear con el motivo. Regla de los productos nuevos: no se sube la medida sin stock para una unidad de venta ni la que no tiene fotos propias. Con solo_mostrar no crea nada y muestra qué se crearía.',
+    'Crea en el canal una publicación que todavía no está publicada, como el botón "Crear en el canal" del paso Publicación: con el título, la descripción, la categoría, los datos de catálogo y las fotos que tiene en la app. Si el producto tiene varias medidas, crea una publicación por medida, todas en la misma familia, cada una con su SKU, su cantidad y sus fotos; la que tiene precio propio va con el suyo. Alcanza con una foto en cada medida. Antes, mirá con get_create_step que no falte nada. El precio, sin mandarlo, es el guardado en el paso Precio. La cantidad, sin mandarla, es el stock del producto (de cada medida); si el producto no lleva stock en la app, pasala. Al crearla, la app carga el código del canal de cada medida y sube el stock. En una familia que ya tiene medidas publicadas usa el mismo nombre de característica de variante, el mismo family_name y el mismo formato de valor que ellas (lo muestra get_create_step), y después de crear vuelve a leer el canal: familia_en_el_canal dice si quedó con las otras medidas, y si no, avisos lo dice. Devuelve el código y el link de cada una, o el motivo exacto si el canal no la aceptó. Crea la publicación de verdad en el canal: antes, mostrale a la persona el título, las medidas, el precio, la cantidad de cada medida y el tipo de publicación, y esperá que confirme. Con tipo premium, forma_de_cobro dice cuántas cuotas sin interés lleva: se ponen al crearla y el precio, sin mandarlo, es el de esas cuotas. Con medidas crea solo esas: las demás quedan en la app sin publicar, sin archivar, y se crean después en la misma familia llamando de nuevo; el resultado las lista en medidas_sin_crear con el motivo. Regla de los productos nuevos: no se sube la medida sin stock para una unidad de venta ni la que no tiene fotos propias. Con solo_mostrar no crea nada y muestra qué se crearía. Con varias medidas crea de a una por vuelta, para que la llamada no se corte por tiempo: devuelve las creadas en publicaciones y las que faltan en quedan. Mientras venga quedan, volvé a llamar con los mismos datos: una medida ya creada no se crea dos veces. Si alguna vez la llamada se corta igual, antes de repetir mirá get_create_step: ya_publicadas dice cuáles se crearon.',
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
@@ -178,7 +191,9 @@ const createInChannelTool = defineTool({
         if (quantity === undefined) throw new McpToolError(info.stock ? 'El producto no tiene stock: pasá la cantidad o cargá el stock con set_product_stock.' : 'Pasá la cantidad.');
       } else {
         const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, ' ');
-        const unknown = (args.cantidades ?? []).filter((c) => !info.measures.some((m) => norm(m.label) === norm(c.medida)));
+        // La cantidad de una medida ya publicada, o de una que queda afuera, no molesta: así la misma llamada se puede repetir.
+        const others = [...info.published.map((x) => x.label), ...info.skipped.map((x) => x.label)];
+        const unknown = (args.cantidades ?? []).filter((c) => !info.measures.some((m) => norm(m.label) === norm(c.medida)) && !others.some((l) => norm(l) === norm(c.medida)));
         if (unknown.length > 0) {
           throw new McpToolError(`No hay una medida ${unknown.map((c) => `«${c.medida}»`).join(', ')} para crear. Las medidas son ${info.measures.map((m) => m.label).join(', ')}.`);
         }
@@ -193,7 +208,7 @@ const createInChannelTool = defineTool({
         if (short.length > 0) throw new McpToolError(`Falta la cantidad de ${short.join(', ')}${info.stock ? ', que no tiene stock' : ''}: pasala en cantidades.`);
       }
 
-      const left = info.skipped.map((m) => ({ medida: m.label, motivo: m.notReady.join(' ') || 'No se pidió en medidas.', queda: 'En la app sin publicar, para crearla después en la misma familia.' }));
+      const leftOut = info.skipped.map((m) => ({ medida: m.label, motivo: m.notReady.join(' ') || 'No se pidió en medidas.', queda: 'En la app sin publicar, para crearla después en la misma familia.' }));
       if (args.solo_mostrar === true) {
         return {
           solo_mostrar: true,
@@ -204,51 +219,84 @@ const createInChannelTool = defineTool({
             info.measures.length > 0
               ? info.measures.map((m) => ({ medida: m.label, cantidad: quantities![m.key], precio: m.price ?? price, ...(m.notReady.length > 0 ? { ojo: m.notReady.join(' ') } : {}) }))
               : [{ cantidad: quantity, precio: price }],
-          ...(left.length > 0 ? { medidas_sin_crear: left } : {}),
+          ...(leftOut.length > 0 ? { medidas_sin_crear: leftOut } : {}),
           ...shapeOut(info),
         };
       }
-      const created = await createInChannel(ctx.db, { accountId: account.id, publicationId: id, price, quantity, quantities, listingType: type.value, plan, userId: ctx.userId, measures: args.medidas });
+      // Con varias medidas se crea de a una: la llamada no se corta por tiempo, y lo que no entra en esta vuelta
+      // queda para la próxima. Una medida ya creada no se vuelve a crear: deja de estar entre las que faltan.
+      const started = Date.now();
+      const batches: (string[] | null | undefined)[] = info.measures.length > 1 ? info.measures.map((m) => [m.label]) : [args.medidas];
+      const results: Awaited<ReturnType<typeof createInChannel>>[] = [];
+      const left: string[] = [];
+      let stopped: string | null = null;
+      for (const [i, measures] of batches.entries()) {
+        if (stopped || (i > 0 && Date.now() - started > createBudget.ms)) {
+          left.push(info.measures[i].label);
+          continue;
+        }
+        try {
+          results.push(await createInChannel(ctx.db, { accountId: account.id, publicationId: id, price, quantity, quantities, listingType: type.value, plan, userId: ctx.userId, measures }));
+        } catch (e) {
+          // La primera que falla sin haber creado nada es el error de siempre; después de crear alguna, se cuenta lo hecho.
+          if (!(e instanceof CreateError) || results.length === 0) throw e;
+          stopped = `${info.measures[i].label} no se creó: ${e.message}`;
+          left.push(info.measures[i].label);
+        }
+      }
+      const done = results.flatMap((r) => (r.created.length > 0 ? r.created : [{ label: '', externalId: r.externalId }]));
+      const families = results.flatMap((r) => (r.family ? [r.family] : []));
+      const joinedAll = families.length === 0 ? null : families.some((f) => f.joined === false) ? false : families.every((f) => f.joined === true) ? true : null;
+      const loaded = results.flatMap((r) => (r.compatibilities ? [r.compatibilities] : []));
+      const warnings = [...new Set([...results.flatMap((r) => r.warnings), ...(stopped ? [stopped] : [])])];
       // Como el botón: si el producto lleva stock en la app, queda con ese, en cada medida de la familia.
       const members = await familyMemberIds(ctx.db, id);
       await syncStock(ctx.db, { publicationIds: members, userId: ctx.userId, note: 'Al crearla, con el stock del producto.' }).catch((e) =>
         console.error('No se pudo subir el stock', e instanceof Error ? e.message : e),
       );
-      const codes = created.created.length > 0 ? created.created.map((c) => c.externalId) : [created.externalId];
+      const codes = done.map((c) => c.externalId);
       const rows = await ctx.db.publication.findMany({ where: { id: { in: members }, externalId: { in: codes } }, select: { externalId: true, url: true } });
       const link = new Map(rows.map((r) => [r.externalId, r.url]));
-      const items =
-        created.created.length > 0
-          ? created.created.map((c) => ({ medida: c.label, publicacion: c.externalId, link: link.get(c.externalId) ?? null }))
-          : [{ publicacion: created.externalId, link: link.get(created.externalId) ?? created.url }];
-      const notCreated = info.measures.filter((m) => !created.created.some((c) => c.label === m.label)).map((m) => m.label);
+      const items = done.map((c) => ({ ...(c.label ? { medida: c.label } : {}), publicacion: c.externalId, link: link.get(c.externalId) ?? results[0].url }));
+      const skipped = leftOut;
       return {
         creada: true,
         tipo: type.label,
         precio: price,
         publicaciones: items,
-        ...(info.measures.length > 0 && notCreated.length > 0 ? { no_se_crearon: notCreated } : {}),
-        ...(created.skipped.length > 0 ? { medidas_sin_crear: created.skipped.map((m) => ({ medida: m.label, motivo: m.why === 'No se pidió crearla.' ? 'No se pidió en medidas.' : m.why, queda: 'En la app sin publicar, para crearla después en la misma familia.' })) } : {}),
-        confirmado_en_el_canal: created.confirmed,
-        ...(created.family
+        ...(left.length > 0
+          ? {
+              quedan: left,
+              como_seguir: stopped
+                ? 'Una medida no se creó (el motivo está en avisos). Corregilo y volvé a llamar: las ya creadas no se repiten.'
+                : 'Se crea de a una medida por vuelta para que la llamada no se corte. Volvé a llamar con los mismos datos hasta que quedan no venga: las ya creadas no se repiten.',
+            }
+          : {}),
+        ...(skipped.length > 0 ? { medidas_sin_crear: skipped } : {}),
+        confirmado_en_el_canal: results.every((r) => r.confirmed),
+        ...(families.length > 0
           ? {
               familia_en_el_canal: {
-                caracteristica_de_variante: created.family.variantName,
-                family_name: created.family.familyName,
-                quedo_con_las_otras_medidas: created.family.joined === null ? (created.family.source === 'nueva' ? 'Es una familia nueva.' : 'No se pudo confirmar.') : created.family.joined,
-                creadas: created.family.members.map((m) => ({ medida: m.label, publicacion: m.externalId, producto_en_el_canal: m.channelProductId, familia_en_el_canal: m.familyId })),
+                caracteristica_de_variante: families[0].variantName,
+                family_name: families[0].familyName,
+                quedo_con_las_otras_medidas: joinedAll === null ? (families.every((f) => f.source === 'nueva') ? 'Es una familia nueva.' : 'No se pudo confirmar.') : joinedAll,
+                creadas: families.flatMap((f) => f.members).map((m) => ({ medida: m.label, publicacion: m.externalId, producto_en_el_canal: m.channelProductId, familia_en_el_canal: m.familyId })),
               },
             }
           : {}),
         // Las compatibilidades de la ficha se suben al crear: cuántos vehículos quedaron cargados.
-        ...(created.compatibilities ? { compatibilidades: {
-            lineas_en_la_ficha: created.compatibilities.fichaLines,
-            vehiculos_cargados: created.compatibilities.loaded.map((l) => ({ publicacion: l.externalId, vehiculos: l.vehicles ?? 'sin leer' })),
-            subidas: created.compatibilities.done,
-            ...(created.compatibilities.toReview > 0 ? { lineas_a_revisar: created.compatibilities.toReview } : {}),
-            nota: created.compatibilities.note,
-          } } : {}),
-        ...(created.warnings.length > 0 ? { avisos: created.warnings } : {}),
+        ...(loaded.length > 0
+          ? {
+              compatibilidades: {
+                lineas_en_la_ficha: loaded[0].fichaLines,
+                vehiculos_cargados: loaded.flatMap((c) => c.loaded).map((l) => ({ publicacion: l.externalId, vehiculos: l.vehicles ?? 'sin leer' })),
+                subidas: loaded.every((c) => c.done),
+                ...(Math.max(...loaded.map((c) => c.toReview)) > 0 ? { lineas_a_revisar: Math.max(...loaded.map((c) => c.toReview)) } : {}),
+                nota: loaded[loaded.length - 1].note,
+              },
+            }
+          : {}),
+        ...(warnings.length > 0 ? { avisos: warnings } : {}),
       };
     } catch (e) {
       if (e instanceof CreateError) throw new McpToolError(e.message);
