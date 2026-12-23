@@ -21,6 +21,11 @@ export const SECTIONS = {
     levels: ['read', 'write'],
     hint: 'Sacar y subir las fotos y los videos de cada producto desde el celular, siguiendo un protocolo. Con "Ve" solo mira lo que se registró.',
   },
+  lista_fotos: {
+    label: 'Armar la lista de fotos',
+    levels: ['write'],
+    hint: 'En Registro de productos: agregar productos a la lista de fotos, sacarlos y cambiar el orden. Sin este permiso la lista se ve y se usa para registrar, pero no se edita.',
+  },
   publicaciones: { label: 'Publicaciones', levels: ['read', 'write'], hint: 'La lista y la página de cada publicación.' },
   promociones: {
     label: 'Promociones',
@@ -160,11 +165,12 @@ export function sectionLabel(section: string | null): string {
 }
 
 // La dirección de cada sección dentro de una cuenta. Subir y Entrenar al bot no tienen pantalla propia.
-const WITHOUT_SCREEN: readonly Section[] = ['subir', 'entrenar'];
+const WITHOUT_SCREEN: readonly Section[] = ['subir', 'entrenar', 'lista_fotos'];
 export const SECTION_PATH: Record<Section, string> = {
   pipeline: 'pipeline',
   productos: 'productos',
   captura: 'registro-productos',
+  lista_fotos: 'registro-productos',
   publicaciones: 'publicaciones',
   promociones: 'promociones',
   ventas: 'ventas',

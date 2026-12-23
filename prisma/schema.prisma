@@ -98,6 +98,8 @@ model User {
   pushSubscriptions  PushSubscription[]
   stockMoves         StockMovement[]
   shootProtocols     ShootProtocol[]      @relation("ShootProtocolCreatedBy")
+  photoListAdded     PhotoListItem[]      @relation("PhotoListAddedBy")
+  photoListFinished  PhotoListItem[]      @relation("PhotoListFinishedBy")
   shootChecks        ShootCheck[]         @relation("ShootCheckDoneBy")
 
   @@map("users")
@@ -258,6 +260,7 @@ model Account {
   insurLinkRequests InsurLinkRequest[]
   insurRuns           InsurSyncRun[]
   insurStockBrands    InsurStockBrand[]
+  photoListItems      PhotoListItem[]
 
   @@map("accounts")
 }
@@ -401,6 +404,7 @@ model Product {
   // Si es individual, los combos de los que forma parte.
   inCombos         ComboItem[]      @relation("ComboComponent")
   textImageVersions TextImageVersion[]
+  photoListItems   PhotoListItem[]
   photoEdits       PhotoEdit[]
   videos           ProductVideo[]
   videoScript      VideoScript?
@@ -2231,9 +2235,40 @@ model ShootProtocol {
   createdAt   DateTime    @default(now())
   updatedAt   DateTime    @updatedAt
   steps       ShootStep[]
+  photoList   PhotoListItem[]
 
   @@index([accountId, position])
   @@map("shoot_protocols")
+}
+
+// La lista de fotos de Registro de productos: la cola de productos y medidas
+// que hay que fotografiar, en orden. Una fila por producto y medida. El estado
+// sale de lo que se registró para esa medida con su protocolo; Registrado
+// también se marca a mano.
+model PhotoListItem {
+  id             String         @id @default(cuid())
+  accountId      String
+  account        Account        @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  productId      String
+  product        Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  // La medida, por su clave (variantKey). Null: el producto no tiene medidas, o es para todas.
+  variantKey     String?
+  variantLabel   String?
+  protocolId     String?
+  protocol       ShootProtocol? @relation(fields: [protocolId], references: [id], onDelete: SetNull)
+  position       Int            @default(0)
+  addedById      String?
+  addedBy        User?          @relation("PhotoListAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+  addedAt        DateTime       @default(now())
+  // Cuándo quedó Registrado: con todos los pasos hechos, o a mano (finishedByHand) por quien lo decidió.
+  finishedById   String?
+  finishedBy     User?          @relation("PhotoListFinishedBy", fields: [finishedById], references: [id], onDelete: SetNull)
+  finishedAt     DateTime?
+  finishedByHand Boolean        @default(false)
+
+  @@index([accountId, position])
+  @@index([productId])
+  @@map("photo_list_items")
 }
 
 // Un paso del protocolo: qué sacar, foto o video, cómo, y una ilustración.

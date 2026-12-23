@@ -9,6 +9,9 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PickLink } from '@/components/shoot/PickLink';
+import { CameraInfo } from '@/components/shoot/CameraInfo';
+import { PhotoListCard } from '@/components/shoot/PhotoListCard';
+import { loadPhotoList } from '@/lib/photo-list';
 import { AddMeasuresForm, NewProductForm } from '@/components/shoot/ProductForms';
 import { ProtocolPicker } from '@/components/shoot/ProtocolPicker';
 import { ShootSession } from '@/components/shoot/ShootSession';
@@ -58,7 +61,10 @@ export default async function ShootPage({ params, searchParams }: { params: Prom
   const header = (
     <PageHeader>
       <div className="space-y-1">
-        <h1 className="text-2xl font-bold tracking-tight">Registro de productos</h1>
+        <div className="flex items-center gap-1">
+          <h1 className="text-2xl font-bold tracking-tight">Registro de productos</h1>
+          <CameraInfo />
+        </div>
         <p className="text-sm text-muted-foreground">
           Sacá las fotos y los videos de cada producto con el celular. Se suben tal como salen de la cámara y van a los pasos Fotos y Videos.
           {can(user.access, 'protocolos', 'read') ? (
@@ -78,13 +84,43 @@ export default async function ShootPage({ params, searchParams }: { params: Prom
 
   if (!plan) {
     const q = one(sp.q);
-    const products = await searchShootProducts(prisma, account.id, q);
+    const [products, list, protocols] = await Promise.all([
+      searchShootProducts(prisma, account.id, q),
+      loadPhotoList(prisma, account.id),
+      prisma.shootProtocol.findMany({ where: { accountId: account.id, archivedAt: null }, orderBy: { position: 'asc' }, select: { id: true, name: true } }),
+    ]);
     return (
       <>
         {header}
         <PageBody>
-          <div className="mx-auto w-full max-w-xl space-y-4">
-            <BeforeStarting />
+          <div className="mx-auto w-full max-w-3xl">
+            <PhotoListCard
+              accountSlug={account.slug}
+              base={base}
+              canEdit={can(user.access, 'lista_fotos', 'write')}
+              protocols={protocols}
+              options={options}
+              rows={list.map((r) => ({
+                id: r.id,
+                order: r.order,
+                sku: r.sku,
+                code: r.code,
+                name: r.name,
+                brand: r.brand,
+                measure: r.measure,
+                stockCordoba: r.stockCordoba,
+                stockSantaFe: r.stockSantaFe,
+                protocol: r.protocol,
+                state: r.state,
+                stateLabel: r.stateLabel,
+                stepsLeft: r.stepsLeft.length,
+                finishedByHand: r.finishedByHand,
+                finishedBy: r.finishedBy,
+                query: r.query,
+              }))}
+            />
+          </div>
+          <div className="mx-auto mt-4 w-full max-w-xl space-y-4">
             {productId ? <p className="text-sm text-destructive">Ese producto no está en la cuenta. Buscalo de nuevo.</p> : null}
             <section className="overflow-hidden rounded-2xl border bg-card shadow-card">
               <div className={cn('border-b px-4 py-3', BAND)}>
@@ -248,7 +284,6 @@ export default async function ShootPage({ params, searchParams }: { params: Prom
             pipeline={inPipeline?.openId ? { href: pipelineHref } : null}
           />
           <div className="mx-auto w-full max-w-xl space-y-4">
-            <BeforeStarting collapsed />
             <ShotHistory plan={plan} shots={shots} />
           </div>
         </div>
@@ -313,28 +348,6 @@ function ProductStrip({ product, base }: { product: ShootPick; base: string }) {
         Otro producto
       </Link>
     </div>
-  );
-}
-
-/** Cómo poner la cámara del celular en la mayor calidad. */
-function BeforeStarting({ collapsed = false }: { collapsed?: boolean }) {
-  return (
-    <details open={!collapsed} className="overflow-hidden rounded-2xl border bg-card shadow-card">
-      <summary className={cn('flex cursor-pointer items-center px-4 py-3 text-sm font-semibold', BAND)}>Antes de empezar: la cámara en la mayor calidad</summary>
-      <div className="space-y-2 border-t px-4 py-3 text-sm">
-        <p>La app sube cada foto y cada video tal como sale de la cámara, sin achicarlo. La calidad la pone el celular.</p>
-        <ul className="list-disc space-y-1 pl-5">
-          <li>
-            <strong>iPhone:</strong> Ajustes, Cámara, Grabar video, y elegí 4K a 30 cps. En Formatos, Más compatible guarda las fotos en JPG.
-          </li>
-          <li>
-            <strong>Android:</strong> en la cámara, tocá el engranaje y elegí la resolución más alta para fotos y 4K o UHD para videos.
-          </li>
-          <li>Con wifi sube mucho más rápido. Un video 4K de un minuto pesa unos 400 MB.</li>
-        </ul>
-        <p className="text-muted-foreground">Si algo sale por debajo de HD, la app no lo deja subir y te avisa.</p>
-      </div>
-    </details>
   );
 }
 

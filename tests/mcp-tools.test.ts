@@ -73,6 +73,7 @@ describe('lista de herramientas', () => {
       'list_piece_differences',
       'brand_checklist',
       'get_competitor_scopes',
+      'get_photo_list',
     ]);
     for (const t of tools) {
       expect(t.inputSchema.type).toBe('object');
