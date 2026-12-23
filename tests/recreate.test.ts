@@ -135,7 +135,7 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     inFamily = true;
     stillUnderReview.clear();
     gatewayAt = null;
-    await db.$executeRawUnsafe('TRUNCATE text_images, tasks, channel_copies, channel_sync_changes, publication_notes, pipeline_movements, publications, products, stores, channels, accounts, users CASCADE');
+    await db.$executeRawUnsafe('TRUNCATE promotion_options, publication_clips, product_videos, text_images, tasks, channel_copies, channel_sync_changes, publication_notes, pipeline_movements, publications, products, stores, channels, accounts, users CASCADE');
     await db.user.create({ data: { id: 'u1', name: 'Persona', email: 'persona@example.com' } });
     const channel = await db.channel.create({ data: { kind: 'MERCADOLIBRE', name: 'Mercado Libre' } });
     accountId = (await db.account.create({ data: { slug: 'prueba', name: 'Cuenta de prueba' } })).id;
@@ -187,7 +187,10 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     expect(r.pending).toEqual([{ externalId: 'MLA109', why: expect.stringContaining('item.status.not_modifiable') }]);
     // El trabajo del pipeline está en la nueva, con las notas.
     expect(await db.publication.findUniqueOrThrow({ where: { id: fresh } })).toMatchObject({ pipelineStatus: 'IN_PIPELINE', pipelineStep: 'PRICE', externalId: 'MLA500' });
-    expect(await db.publicationNote.count({ where: { publicationId: fresh } })).toBe(1);
+    // La nota de la vieja, más la que dice desde cuál se recreó.
+    expect((await db.publicationNote.findMany({ where: { publicationId: fresh }, orderBy: { createdAt: 'asc' } })).map((n) => n.text)).toEqual(['Falta confirmar stock.', expect.stringMatching(/^Recreada desde MLA100\. El producto se recreó en .*como MLA500\.$/)]);
+    // Lo que falta queda dicho en palabras: la que no se pudo finalizar.
+    expect(r.pendingSteps).toContainEqual(expect.stringContaining('Finalizar MLA109 en el canal'));
     // La pendiente, con su tarea y en Por finalizar.
     const pending = await listPendingClose(db, accountId);
     expect(pending.map((p) => p.externalId)).toEqual(['MLA109']);
@@ -210,6 +213,37 @@ describe.skipIf(!url)('recrear un producto en otra categoría', () => {
     expect(await closePendingPass(db)).toEqual({ closed: 1, still: 0, manual: 0 });
     expect(await listPendingClose(db, accountId)).toEqual([]);
     expect((await db.task.findFirstOrThrow()).status).toBe('DONE');
+  });
+
+  it('la nueva hereda de la vieja responder solo, el clip, las notas y las formas de cobro afuera de promociones, sin duplicar al retomar', async () => {
+    await db.publication.update({ where: { id: oldMain }, data: { autoAnswer: true } });
+    const video = await db.productVideo.create({ data: { productId, driveFileId: 'clip-1', name: 'clip · editado.mp4', mimeType: 'video/mp4', origin: 'DRIVE' } });
+    await db.publicationClip.createMany({ data: [oldMain, three].map((publicationId) => ({ publicationId, videoId: video.id, uploadedAt: new Date('2026-12-01T10:00:00Z') })) });
+    // Una nota escrita en una forma de cobro: no viaja con el trabajo del pipeline.
+    await db.publicationNote.create({ data: { accountId, publicationId: three, text: 'La de 3 cuotas vende más.', authorId: 'u1', createdAt: new Date('2026-12-02T10:00:00Z') } });
+    await db.promotionOption.create({ data: { publicationId: three, excluded: true, why: 'Sin margen' } });
+    // Se corta al finalizar: lo heredado ya quedó, y al retomar no se repite.
+    gatewayAt = 'MLA103';
+    await expect(applyRecreate(db, { accountId, publicationId: fresh, categoryId: 'MLA458878', allPlans: true, userId: 'u1' })).rejects.toThrow('Bad Gateway');
+    const r = await applyRecreate(db, { accountId, publicationId: fresh, categoryId: 'MLA458878', allPlans: true, userId: 'u1' });
+    const nuevas = await db.publication.findMany({ where: { OR: [{ id: fresh }, { mainOptionId: fresh }] }, select: { id: true, installments: true, autoAnswer: true } });
+    nuevas.sort((x, y) => (x.installments ?? 0) - (y.installments ?? 0));
+    expect(nuevas.map((n) => [n.installments ?? 0, n.autoAnswer])).toEqual([[0, true], [3, true], [9, true]]);
+    // El clip queda elegido en las tres nuevas y en la cola: en el canal la nueva es otro producto.
+    const clips = await db.publicationClip.findMany({ where: { publicationId: { in: nuevas.map((n) => n.id) } } });
+    expect(clips).toHaveLength(3);
+    expect(clips.every((c) => c.videoId === video.id && c.uploadedAt === null && c.uploadAskedAt !== null)).toBe(true);
+    // Las notas: la de la principal, la de la forma de cobro, y la que dice de dónde salió. Una sola vez cada una.
+    const notes = (await db.publicationNote.findMany({ where: { publicationId: fresh }, orderBy: { createdAt: 'asc' } })).map((n) => n.text);
+    expect(notes).toHaveLength(3);
+    expect(notes).toEqual(expect.arrayContaining(['Falta confirmar stock.', 'La de 3 cuotas vende más.', expect.stringMatching(/^Recreada desde MLA100\./)]));
+    // La de 3 cuotas sigue afuera de las promociones en la nueva.
+    const out = await db.promotionOption.findMany({ where: { publicationId: { in: nuevas.map((n) => n.id) } }, select: { publicationId: true, excluded: true, why: true } });
+    expect(out).toEqual([{ publicationId: nuevas[1].id, excluded: true, why: 'Sin margen' }]);
+    expect(r.inherited.map((s) => [s.key, s.done])).toEqual([['auto_answer', true], ['clips', true], ['notes', true], ['promotions', expect.any(Boolean)]]);
+    // El almanaque no se arma sin ciclo de vida: queda dicho entre lo pendiente, sin frenar lo demás.
+    const promo = r.inherited.find((s) => s.key === 'promotions')!;
+    if (!promo.done) expect(r.pendingSteps).toContainEqual(expect.stringContaining('Almanaque de promociones'));
   });
 
   it('si la medida ya tiene una viva en la categoría destino, esa es la nueva: no se crea otra principal ni se la finaliza, solo las formas de cobro que le faltan', async () => {

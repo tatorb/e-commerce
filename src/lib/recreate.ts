@@ -20,6 +20,7 @@ import { listScoredPublications } from '@/lib/queries/scoring';
 import { createSaleOption, SaleOptionCopyError } from '@/lib/sale-option-copy';
 import { movePipelineWork } from '@/lib/sale-options';
 import { setTaskStatus } from '@/lib/tasks';
+import { inheritBeforeClose, inheritPromotionPlan, type InheritStep } from '@/lib/recreate-inherit';
 
 // Recrear un producto en otra categoría. Cuando el canal le cambia la
 // categoría a una opción de venta, el producto del canal queda con otro tipo y
@@ -335,7 +336,24 @@ export type RecreateResult = {
   keptOld: string[];
   // Los vehículos que quedaron cargados en el canal en la nueva, si la ficha tiene compatibilidades.
   compatibilities?: CompatibilitiesOnCreate;
+  // Lo que la nueva heredó de la vieja: responder solo, clip, notas y almanaque de promociones.
+  inherited: InheritStep[];
+  // Lo que no se llegó a hacer, en palabras: para saber qué falta sin pedir el plan de nuevo.
+  pendingSteps: string[];
 };
+
+/** Lo que quedó sin hacer después de recrear. */
+export function pendingStepsOf(r: Omit<RecreateResult, 'pendingSteps'>): string[] {
+  const out: string[] = [];
+  for (const c of r.created.filter((x) => !x.confirmed || x.error)) out.push(`Crear o confirmar en el canal la forma de cobro ${c.label}${c.error ? `: ${c.error}` : ''}.`);
+  for (const s of r.inherited.filter((x) => !x.done)) out.push(`${s.label}: ${s.detail}`);
+  if (r.compatibilities && r.compatibilities.fichaLines > 0 && !r.compatibilities.done) out.push(`Subir las compatibilidades a la nueva: ${r.compatibilities.note}`);
+  if (r.joined === false) out.push('La nueva no quedó en la familia del canal de la otra medida.');
+  if (r.joined === null && r.keptOld.length > 0) out.push('Confirmar en el canal que la nueva quedó en la familia de la otra medida.');
+  if (r.keptOld.length > 0) out.push(`Finalizar las viejas, que siguen activas: ${r.keptOld.join(', ')}.`);
+  for (const p of r.pending) out.push(`Finalizar ${p.externalId} en el canal: ${p.why}`);
+  return out;
+}
 
 /** Copia en la app la principal vieja como una publicación nueva, sin publicar. */
 async function copyAsNew(db: Db, fromId: string): Promise<string> {
@@ -490,12 +508,23 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
     });
   }
 
+  // 5b. Lo que la nueva hereda de la vieja. Antes de finalizar: si la llamada se corta, al retomar no se repite.
+  const product = await db.publication.findUniqueOrThrow({ where: { id: newMainId }, select: { productId: true } });
+  const oldOptions = await db.publication.findMany({ where: { mainOptionId: oldMainId }, select: { id: true } });
+  const heir = { accountId: args.accountId, productId: product.productId, oldMainId, oldIds: [...new Set([oldMainId, ...plan.old.map((o) => o.id), ...oldOptions.map((o) => o.id)])].filter((id) => id !== newMainId), newMainId, why, userId: args.userId, now: args.now };
+  const inherited = await inheritBeforeClose(db, heir);
+  // El almanaque se rearma al final, con las viejas ya finalizadas si se pudo.
+  const finish = async (r: Omit<RecreateResult, 'inherited' | 'pendingSteps'>): Promise<RecreateResult> => {
+    const all = { ...r, inherited: [...inherited, await inheritPromotionPlan(db, heir)] };
+    return { ...all, pendingSteps: pendingStepsOf(all) };
+  };
+
   // Para sumarla a la familia de otra medida, las viejas no se finalizan sin que la persona lo confirme.
   if (args.joinFamilyOfId) {
     // Se vuelve a leer del canal: también cuando se retoma, que la nueva ya estaba creada.
     if (joined === null) joined = await sameChannelFamily(db, newMainId, args.joinFamilyOfId);
     const keptOld = plan.old.map((o) => o.externalId);
-    if (!args.closeOld) return { plan, newMainId, created, closed: [], pending: [], warnings, joined, keptOld };
+    if (!args.closeOld) return finish({ plan, newMainId, created, closed: [], pending: [], warnings, joined, keptOld });
     // Si la nueva no quedó en la familia de la otra medida, finalizar las viejas no arregla nada: quedan.
     if (joined !== true) {
       warnings.push(
@@ -503,7 +532,7 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
           ? `La nueva ${newCode} no quedó en la misma familia del canal que la otra medida: las viejas no se finalizaron.`
           : `No se pudo confirmar en el canal que la nueva ${newCode} quedó en la familia de la otra medida: las viejas no se finalizaron.`,
       );
-      return { plan, newMainId, created, closed: [], pending: [], warnings, joined, keptOld, ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}) };
+      return finish({ plan, newMainId, created, closed: [], pending: [], warnings, joined, keptOld, ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}) });
     }
   }
   // 6. Recién ahora, las viejas que siguen vivas se finalizan. Las que no se pueden quedan pendientes.
@@ -519,7 +548,7 @@ export async function applyRecreate(db: Db, args: RecreateArgs & { userId: strin
   const pendingRows = plan.old.filter((o) => (o.closeBlocked ? forced.get(o.id) !== null : failedIds.has(o.id)));
   const pending = pendingRows.map((o) => ({ externalId: o.externalId, why: r.failed.find((f) => f.id === o.id)?.message ?? forced.get(o.id) ?? o.closeBlocked! }));
   if (pendingRows.length > 0) await markPendingClose(db, { accountId: args.accountId, publicationIds: pendingRows.map((o) => o.id), why, userId: args.userId, now: args.now });
-  return { plan, newMainId, created, closed: plan.old.filter((o) => r.done.some((d) => d.id === o.id) || forced.get(o.id) === null).map((o) => o.externalId), pending, warnings, joined, keptOld: [], ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}) };
+  return finish({ plan, newMainId, created, closed: plan.old.filter((o) => r.done.some((d) => d.id === o.id) || forced.get(o.id) === null).map((o) => o.externalId), pending, warnings, joined, keptOld: [], ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}) });
 }
 
 // Después de tantos intentos en que el canal dijo que no, sin que fuera una falla pasajera, no se reintenta más:
