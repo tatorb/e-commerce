@@ -187,8 +187,11 @@ export async function findTextImagesInChannel(
   });
   const notFound: NotFound[] = [];
   const oldByProduct = new Map<string, Print[]>();
-  const byPub = new Map<string, typeof links>();
-  for (const l of links) byPub.set(l.publicationId, [...(byPub.get(l.publicationId) ?? []), l]);
+  const grouped = new Map<string, typeof links>();
+  for (const l of links) grouped.set(l.publicationId, [...(grouped.get(l.publicationId) ?? []), l]);
+  // En el orden pedido: quien llama junta las del mismo producto, que comparten las fotos y se bajan una sola vez.
+  const order = new Map((opts.publicationIds ?? []).map((id, i) => [id, i]));
+  const byPub = new Map([...grouped].sort((a, b) => (order.get(a[0]) ?? 0) - (order.get(b[0]) ?? 0)));
   const pngPrints = new Map<string, Print | null>();
   const photoPrints = new Map<string, { print: Print; square: boolean } | null>();
   const found: FoundCode[] = [];
@@ -213,11 +216,11 @@ export async function findTextImagesInChannel(
     if (todo.length === 0) continue;
     // Las versiones anteriores sirven cuando el producto tiene una sola imagen con texto armada en la app: si no, no se sabe de cuál son.
     const appTexts = new Set(own.filter((l) => !l.textImage.fromDrive).map((l) => l.textImage.id));
-    let olds: Print[] = [];
-    if (opts.oldPrints && appTexts.size === 1) {
+    const oldsOf = async (): Promise<Print[]> => {
+      if (!opts.oldPrints || appTexts.size !== 1) return [];
       if (!oldByProduct.has(p.productId)) oldByProduct.set(p.productId, await opts.oldPrints(p.productId).catch(() => []));
-      olds = oldByProduct.get(p.productId)!;
-    }
+      return oldByProduct.get(p.productId)!;
+    };
     // Las corregidas que subió la app y las que ya son de otra imagen con texto, no.
     const origins = photoOriginsOf(p.channelCopy?.photoOrigins);
     const taken = new Set(p.textImages.map((t) => t.channelPhotoId!));
@@ -225,11 +228,15 @@ export async function findTextImagesInChannel(
       .map((r, position) => ({ ...r, position }))
       .filter((r) => r.url && !origins[r.id] && !taken.has(r.id))
       .slice(0, MAX_CANDIDATES);
-    for (const c of candidates) {
-      if (photoPrints.has(c.id)) continue;
-      const data = await loaders.photo(c.url).catch(() => null);
-      photoPrints.set(c.id, data ? await printOf(data) : null);
-    }
+    // Las fotos que faltan se bajan juntas.
+    await Promise.all(
+      candidates
+        .filter((c) => !photoPrints.has(c.id))
+        .map(async (c) => {
+          const data = await loaders.photo(c.url).catch(() => null);
+          photoPrints.set(c.id, data ? await printOf(data) : null);
+        }),
+    );
     // Cada imagen con texto con su foto más parecida; si dos quieren la misma, la más parecida.
     const scored: { link: (typeof todo)[number]; photo: (typeof candidates)[number]; d: number; old: boolean }[] = [];
     const misses = new Map<string, Omit<NotFound, 'publicationId' | 'externalId' | 'textImageId' | 'slot' | 'fromDrive'>>();
@@ -239,28 +246,37 @@ export async function findTextImagesInChannel(
         pngPrints.set(l.textImage.id, data ? ((await printOf(data))?.print ?? null) : null);
       }
       const mine = pngPrints.get(l.textImage.id);
-      // Sin el PNG de ahora todavía se puede reconocer por una versión anterior.
-      const versions = !l.textImage.fromDrive && appTexts.has(l.textImage.id) ? olds : [];
-      const mineAll = [...(mine ? [{ print: mine, old: false }] : []), ...versions.map((print) => ({ print, old: true }))];
-      if (mineAll.length === 0) {
+      const judge = (versions: Print[]) => {
+        const mineAll = [...(mine ? [{ print: mine, old: false }] : []), ...versions.map((print) => ({ print, old: true }))];
+        const all = candidates.flatMap((c) => {
+          const theirs = photoPrints.get(c.id);
+          if (!theirs || mineAll.length === 0) return [];
+          // La más parecida entre el PNG de ahora y sus versiones anteriores; a igual parecido, la de ahora.
+          const hit = mineAll.map((m) => ({ d: distance(m.print, theirs.print), old: m.old })).sort((a, b) => a.d - b.d || Number(a.old) - Number(b.old))[0];
+          return [{ photo: c, d: hit.d, old: hit.old, square: theirs.square }];
+        });
+        const ranked = all.filter((r) => r.square).sort((a, b) => a.d - b.d);
+        const best = ranked[0];
+        const gap = best ? (ranked.length < 2 ? Infinity : ranked[1].d - best.d) : 0;
+        const ok = Boolean(best && best.d <= SAME_MAX && gap >= MARGIN);
+        // La misma, más comprimida: una sola parecida y las demás muy lejos.
+        const clear = Boolean(best && !ok && best.d <= CLEAR_MAX && gap >= CLEAR_MARGIN);
+        // Una versión anterior, en el lugar fijo de la imagen con texto.
+        const earlier = Boolean(best && !ok && !clear && !l.textImage.fromDrive && l.textImage.mediaPlace !== null && best.photo.position + 1 === l.textImage.mediaPlace && best.d <= EARLIER_MAX && gap >= EARLIER_MARGIN);
+        return { all, ranked, best, ok, clear, earlier, count: mineAll.length };
+      };
+      // Primero con el PNG de ahora; las versiones anteriores del Drive solo si hace falta, que leerlas tarda.
+      let versions: Print[] = [];
+      let verdict = judge(versions);
+      if (!verdict.ok && !verdict.clear && !verdict.earlier && !l.textImage.fromDrive && appTexts.has(l.textImage.id)) {
+        versions = await oldsOf();
+        if (versions.length > 0) verdict = judge(versions);
+      }
+      const { all, ranked, best, ok, clear, earlier } = verdict;
+      if (verdict.count === 0) {
         misses.set(l.textImage.id, { why: 'No se pudo leer el PNG de la imagen con texto.', best: null, second: null, compared: 0, versions: 0 });
         continue;
       }
-      const all = candidates.flatMap((c) => {
-        const theirs = photoPrints.get(c.id);
-        if (!theirs) return [];
-        // La más parecida entre el PNG de ahora y sus versiones anteriores; a igual parecido, la de ahora.
-        const hit = mineAll.map((m) => ({ d: distance(m.print, theirs.print), old: m.old })).sort((a, b) => a.d - b.d || Number(a.old) - Number(b.old))[0];
-        return [{ photo: c, d: hit.d, old: hit.old, square: theirs.square }];
-      });
-      const ranked = all.filter((r) => r.square).sort((a, b) => a.d - b.d);
-      const best = ranked[0];
-      const gap = best ? (ranked.length < 2 ? Infinity : ranked[1].d - best.d) : 0;
-      const ok = best && best.d <= SAME_MAX && gap >= MARGIN;
-      // La misma, más comprimida: una sola parecida y las demás muy lejos.
-      const clear = best && !ok && best.d <= CLEAR_MAX && gap >= CLEAR_MARGIN;
-      // Una versión anterior, en el lugar fijo de la imagen con texto.
-      const earlier = best && !ok && !clear && !l.textImage.fromDrive && l.textImage.mediaPlace !== null && best.photo.position + 1 === l.textImage.mediaPlace && best.d <= EARLIER_MAX && gap >= EARLIER_MARGIN;
       if (ok || clear) scored.push({ link: l, photo: best!.photo, d: best!.d, old: best!.old });
       else if (earlier) scored.push({ link: l, photo: best!.photo, d: best!.d, old: true });
       else {

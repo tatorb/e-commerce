@@ -774,10 +774,11 @@ async function textImagesPass(ctx: McpContext, args: TextPassArgs) {
           ...(brands.length > 0 ? { OR: brands.map((b) => ({ brand: { equals: b, mode: 'insensitive' as const } })) } : {}),
         },
       },
-      orderBy: { id: 'asc' },
+      orderBy: [{ productId: 'asc' }, { id: 'asc' }],
       select: { id: true, externalId: true, product: { select: { name: true } } },
     });
-    const ids = pubs.map((p) => p.id).filter((id) => !args.desde || id >= args.desde);
+    const all = pubs.map((p) => p.id);
+    const ids = args.desde && all.includes(args.desde) ? all.slice(all.indexOf(args.desde)) : all;
     const { findTextImagesInChannel } = await import('@/lib/text-images/channel-codes');
     const { oldTextPrints } = await import('@/lib/text-images/old-versions');
     const r =
