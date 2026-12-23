@@ -498,7 +498,7 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
     categoryId: category?.id ?? null,
     price: p.price === null ? null : Number(p.price),
     // Con varias medidas, la cantidad se carga en cada una; el precio es el de la familia, salvo la que tiene el suyo.
-    measures: byMeasure ? targets.map((t) => ({ key: t.key, label: t.label, price: t.ownPrice, notReady: notReady(t) })) : [],
+    measures: byMeasure ? targets.map((t) => ({ id: t.id, key: t.key, label: t.label, price: t.ownPrice, notReady: notReady(t) })) : [],
     // Las medidas que faltan crear y no entran en esta creación, porque no se pidieron: quedan en la app sin publicar.
     skipped: byMeasure ? allTargets.filter((t) => !targets.includes(t)).map((t) => ({ key: t.key, label: t.label, notReady: notReady(t) })) : [],
     // Las medidas de la familia que ya están publicadas.

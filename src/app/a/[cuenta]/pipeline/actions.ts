@@ -1,5 +1,6 @@
 'use server';
 
+import { heldMeasures } from '@/lib/held-measures';
 import { act } from '@/lib/auth/guard';
 import { OptionError } from '@/lib/product-options';
 import { revalidatePath } from 'next/cache';
@@ -44,10 +45,12 @@ export async function moveStepAction(
     if (!(await belongs(accountSlug, publicationId))) return { ok: false, error: 'La publicación no existe en esta cuenta.' };
     const args = { publicationId, expected, userId: user.id };
     try {
+      const account = move === 'complete' ? await prisma.account.findUnique({ where: { slug: accountSlug }, select: { id: true } }) : null;
+      const held = account ? await heldMeasures(prisma, { accountId: account.id, publicationId }) : [];
       await prisma.$transaction(async (tx) => {
         if (move === 'advance') await advanceStep(tx, args);
         else if (move === 'back') await backStep(tx, args);
-        else if (move === 'complete') await completePipeline(tx, args);
+        else if (move === 'complete') await completePipeline(tx, { ...args, held });
         else throw new PipelineError('No se entiende qué hacer.');
       });
     } catch (e) {

@@ -1146,8 +1146,8 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
     });
     expect(info.checks.find((c) => c.label === 'Fotos')).toMatchObject({ ok: true, detail: 'STD con 1 foto y 0,50 con 1 foto.' });
     expect(info.measures).toEqual([
-      { key: 'sku:A medida:std', label: 'STD', price: null, notReady: [] },
-      { key: 'sku:B medida:0.50', label: '0,50', price: null, notReady: [] },
+      { id: expect.any(String), key: 'sku:A medida:std', label: 'STD', price: null, notReady: [] },
+      { id: null, key: 'sku:B medida:0.50', label: '0,50', price: null, notReady: [] },
     ]);
     // La cantidad se carga en cada medida.
     await expect(
@@ -1851,6 +1851,36 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       expect(tool('get_create_step').input.parse({ publicacion: pub.id, medidas: '["STD"]' })).toMatchObject({ medidas: ['STD'] });
     });
 
+    it('la familia se marca corregida aunque una medida quede sin publicar a propósito, y cuando esa ya se puede publicar sale la tarea', async () => {
+      const { completePipeline, PipelineError, PIPELINE_STEPS } = await import('@/domain/pipeline');
+      const { heldMeasures, heldMeasuresPass } = await import('@/lib/held-measures');
+      const pub = await db.publication.create({ data: { productId, storeId, title: 'Subconjunto Peugeot 1.6 SP-413', description: 'Pistones y aros.', channelStatus: 'UNPUBLISHED' } });
+      await withPackage(pub.id);
+      // La única foto es de la STD: la 0,50 no tiene fotos propias y no se crea.
+      await saveMedia(db, { accountId, publicationId: pub.id, refs: [{ kind: 'edit', editId: await correctedPhoto('general.jpg'), variants: [std] }] });
+      await createInChannel(db, { accountId, publicationId: pub.id, price: 80000, quantities: { [std]: 2 }, listingType: 'clasica', userId: null, measures: ['STD'] });
+      const other = await db.publication.findFirstOrThrow({ where: { productId, variantKey: half } });
+      const last = PIPELINE_STEPS[PIPELINE_STEPS.length - 1];
+      await db.publication.updateMany({ where: { id: { in: [pub.id, other.id] } }, data: { pipelineStatus: 'IN_PIPELINE', pipelineStep: last } });
+      // Sin decir cuáles quedan a propósito, la medida sin código frena.
+      await expect(db.$transaction((tx) => completePipeline(tx, { publicationId: pub.id, expected: last, userId: null }))).rejects.toThrow(PipelineError);
+      const held = await heldMeasures(db, { accountId, publicationId: pub.id });
+      expect(held).toEqual([{ id: other.id, label: '0,50', why: 'Sin fotos.' }]);
+      const done = await db.$transaction((tx) => completePipeline(tx, { publicationId: pub.id, expected: last, userId: null, held }));
+      expect(done.held).toEqual(held);
+      // La familia queda corregida, y la 0,50 sin publicar, pendiente, sin archivar.
+      expect(await db.publication.findUniqueOrThrow({ where: { id: pub.id } })).toMatchObject({ pipelineStatus: 'CORRECTED', externalId: 'MLA900' });
+      expect(await db.publication.findUniqueOrThrow({ where: { id: other.id } })).toMatchObject({ externalId: null, archivedAt: null, publishHeldWhy: 'Sin fotos.', publishHeldAt: expect.any(Date) });
+      // Mientras siga sin fotos, no hay aviso.
+      expect(await heldMeasuresPass(db)).toEqual({ ready: 0, published: 0 });
+      // Con una foto propia ya se puede publicar: sale la tarea, una sola vez.
+      await db.publication.update({ where: { id: other.id }, data: { media: [{ kind: 'edit', editId: await correctedPhoto('050.jpg') }] } });
+      expect(await heldMeasuresPass(db)).toEqual({ ready: 1, published: 0 });
+      expect(await heldMeasuresPass(db)).toEqual({ ready: 0, published: 0 });
+      const task = await db.task.findFirstOrThrow({ where: { title: { startsWith: 'Publicar la medida 0,50' } }, include: { publications: true } });
+      expect(task.publications.map((t) => t.publicationId)).toEqual([other.id]);
+    });
+
     it('con todas las medidas publicadas, no revisa fotos ni medidas por crear', async () => {
       const { pub } = await createFamily();
       const info = await createChecks(db, { accountId, publicationId: pub.id });
@@ -1875,7 +1905,7 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
 
       // Desde cualquiera de las dos se ve lo que falta: solo la 0,50.
       const info = await createChecks(db, { accountId, publicationId: pub.id });
-      expect(info.measures).toEqual([{ key: rejected, label: '0,50', price: null, notReady: [] }]);
+      expect(info.measures).toEqual([{ id: expect.any(String), key: rejected, label: '0,50', price: null, notReady: [] }]);
       expect(info.published).toEqual([{ label: 'STD', externalId: 'MLA900' }]);
       expect(info.checks.find((c) => c.label === 'Medidas')).toMatchObject({ ok: true, detail: 'Falta crear 0,50, en la familia de STD, que ya está publicada.' });
       await db.productVariant.updateMany({ where: { productId, measure: '0,50' }, data: { sku: 'SP-414' } });

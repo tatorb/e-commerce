@@ -616,6 +616,11 @@ model Publication {
   closeLastTryAt    DateTime?
   closeLastError    String?
   closeManual       Boolean               @default(false)
+  // Sin publicar a propósito: su familia se marcó como corregida y esta medida quedó pendiente, sin stock para una
+  // unidad de venta o sin fotos propias. Desde cuándo, por qué, y la tarea que avisa cuando ya se puede publicar.
+  publishHeldAt     DateTime?
+  publishHeldWhy    String?
+  publishHeldTaskId String?
   // Nunca se publicó en el canal y ya no va, por ejemplo porque su medida se sacó de la ficha
   // (src/lib/publication-archive.ts): queda fuera de su familia y no se pide nada de ella.
   archivedAt        DateTime?

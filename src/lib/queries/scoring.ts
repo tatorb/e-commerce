@@ -97,6 +97,8 @@ export async function listScoredPublications(
         url: true,
         channelStatus: true,
         stage: true,
+        publishHeldWhy: true,
+        publishHeldAt: true,
         pipelineStatus: true,
         pipelineStep: true,
         variantKey: true,
@@ -212,6 +214,8 @@ export async function listScoredPublications(
       // Si la finalizó el canal por sus políticas, y el motivo del estado que da el canal.
       closedByChannel: copy?.closedByChannel ?? false,
       statusReason: copy?.statusReason ?? null,
+      // Sin publicar a propósito, con su familia ya corregida: por qué.
+      publishHeld: p.publishHeldAt && !p.externalId ? (p.publishHeldWhy ?? 'Pendiente.') : null,
       stage: p.stage,
       pipelineStatus: p.pipelineStatus,
       pipelineStep: p.pipelineStep,

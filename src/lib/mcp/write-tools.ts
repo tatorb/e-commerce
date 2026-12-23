@@ -1,3 +1,4 @@
+import { heldMeasures } from '@/lib/held-measures';
 import { setPiecesPerUnit } from '@/lib/pieces';
 import { solePiece } from '@/domain/combo-inherit';
 import { OWN_STEPS } from '@/domain/photo-copy';
@@ -186,7 +187,7 @@ const moveStepTool = defineTool({
   section: 'pipeline',
   title: 'Mover de paso',
   description:
-    'Avanza una publicación al paso siguiente, la vuelve al anterior, la lleva a cualquier paso saltando los del medio o, en el último paso, la marca como corregida. Los pasos son una guía: no hace falta terminar uno para pasar a otro. Hay que decir en qué paso está ahora: si cambió mientras tanto, no se mueve.',
+    'Avanza una publicación al paso siguiente, la vuelve al anterior, la lleva a cualquier paso saltando los del medio o, en el último paso, la marca como corregida. Los pasos son una guía: no hace falta terminar uno para pasar a otro. Hay que decir en qué paso está ahora: si cambió mientras tanto, no se mueve. marcar_corregida acepta una familia con medidas sin código cuando son las que get_create_step marca «no se crea» (sin stock para una unidad de venta o sin fotos propias) y hay al menos una publicada: medidas_sin_publicar dice cuáles quedaron y por qué. Quedan en la app como «Sin publicar, pendiente» (así las muestra search_catalog), sin archivar; brand_checklist y media_audit no las cuentan, y cuando tengan stock y fotos propias sale una tarea para publicarlas en la misma familia.',
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
@@ -203,6 +204,9 @@ const moveStepTool = defineTool({
   async run(ctx, args) {
     const { account, id } = await target(ctx, args);
     const move = { publicationId: id, expected: args.desde_paso, userId: ctx.userId };
+    // Las medidas que no se crean (sin stock para una unidad de venta o sin fotos propias) no frenan a la familia.
+    const held = args.accion === 'marcar_corregida' ? await heldMeasures(ctx.db, { accountId: account.id, publicationId: id }) : [];
+    let left: typeof held = [];
     await ctx.db.$transaction(async (tx) => {
       if (args.accion === 'avanzar') await advanceStep(tx, move);
       else if (args.accion === 'volver') await backStep(tx, move);
@@ -210,9 +214,18 @@ const moveStepTool = defineTool({
         if (!args.a_paso) throw new PipelineError('Para mover, decí a qué paso con a_paso.');
         await jumpToStep(tx, { ...move, to: args.a_paso });
       }
-      else await completePipeline(tx, move);
+      else left = (await completePipeline(tx, { ...move, held })).held;
     });
-    return { listo: true, ...(await stateOf(ctx, account, id)) };
+    return {
+      listo: true,
+      ...(left.length > 0
+        ? {
+            medidas_sin_publicar: left.map((h) => ({ medida: h.label, motivo: h.why })),
+            que_pasa_con_ellas: 'Quedan en la app como sin publicar, pendiente, sin archivar. Cuando tengan stock para una unidad de venta y fotos propias sale una tarea para publicarlas en la misma familia.',
+          }
+        : {}),
+      ...(await stateOf(ctx, account, id)),
+    };
   },
 });
 

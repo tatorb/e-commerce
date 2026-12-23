@@ -272,6 +272,9 @@ async function closeOpen(
   });
 }
 
+/** Una medida que queda sin publicar a propósito, con el motivo. */
+export type HeldMeasure = { id: string; label: string; why: string };
+
 type MoveArgs = { publicationId: string; expected: PipelineStep; userId: string | null; now?: Date };
 
 async function moveTo(tx: Tx, args: MoveArgs, members: string[], to: PipelineStep, exitKind: 'ADVANCED' | 'BACK'): Promise<{ step: PipelineStep }> {
@@ -327,11 +330,15 @@ export async function backStep(tx: Tx, args: MoveArgs): Promise<{ step: Pipeline
  * Termina el último paso: la publicación queda corregida, con las demás
  * medidas de su familia. Para eso todas tienen que estar publicadas.
  */
-export async function completePipeline(tx: Tx, args: MoveArgs): Promise<void> {
+export async function completePipeline(tx: Tx, args: MoveArgs & { held?: HeldMeasure[] }): Promise<{ held: HeldMeasure[] }> {
   const members = await lockInPipeline(tx, args.publicationId, args.expected);
   if (nextStep(args.expected)) throw new PipelineError('Todavía faltan pasos.');
-  const pubs = await tx.publication.findMany({ where: { id: { in: members } }, select: { externalId: true } });
-  if (pubs.some((p) => !p.externalId?.trim())) {
+  const pubs = await tx.publication.findMany({ where: { id: { in: members } }, select: { id: true, externalId: true } });
+  const unpublished = pubs.filter((p) => !p.externalId?.trim());
+  // Las medidas que quedan sin publicar a propósito (sin stock para una unidad de venta o sin fotos propias) no
+  // frenan a la familia, mientras haya al menos una publicada.
+  const held = (args.held ?? []).filter((h) => unpublished.some((p) => p.id === h.id));
+  if (unpublished.some((p) => !held.some((h) => h.id === p.id)) || (unpublished.length > 0 && unpublished.length === pubs.length)) {
     throw new PipelineError(
       members.length > 1
         ? 'A alguna medida de la familia le falta el ID de la publicación en el canal. Cargalo en este paso para marcarla como corregida.'
@@ -354,6 +361,9 @@ export async function completePipeline(tx: Tx, args: MoveArgs): Promise<void> {
     where: { id: { in: members } },
     data: { pipelineStatus: 'CORRECTED', pipelineStep: null, pipelineRemoval: null },
   });
+  // Quedan en la familia, sin publicar y pendientes: se crean después, cuando tengan stock o fotos.
+  for (const h of held) await tx.publication.update({ where: { id: h.id }, data: { publishHeldAt: args.now ?? new Date(), publishHeldWhy: h.why, publishHeldTaskId: null } });
+  return { held };
 }
 
 /** Saca la publicación del pipeline con un motivo, con su familia. No borra nada: conserva el paso para retomar. */
