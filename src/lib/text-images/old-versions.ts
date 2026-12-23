@@ -49,6 +49,15 @@ const defaultLoaders = (db: Db): OldLoaders => ({
   },
 });
 
+/**
+ * Las huellas de las versiones anteriores de las imágenes con texto de un producto: las de su carpeta del Drive que ya
+ * no son las de ahora, también las de la papelera. Las tablas no.
+ */
+export async function oldTextPrints(db: Db, productId: string, budgetMs = 8_000): Promise<Print[]> {
+  const versions = await collectOldVersions(db, { productId, loaders: defaultLoaders(db), until: Date.now() + budgetMs });
+  return versions.filter((v) => v.kind === 'TEXT').map((v) => v.print);
+}
+
 const toText = (p: Print) => Array.from(p).join('');
 const fromText = (s: string): Print => Uint8Array.from(s, (c) => (c === '1' ? 1 : 0));
 

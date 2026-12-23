@@ -741,4 +741,93 @@ const findCorrectedTool = defineTool({
   },
 });
 
-export const MEDIA_TOOLS = [getMediaTool, setMediaTool, addChannelPhotosTool, setAsIsTool, redoWithoutAiTool, auditTool, findCorrectedTool];
+const yesNo = (v: unknown) => (v === 'true' ? true : v === 'false' ? false : v);
+
+const findTextImagesTool = defineTool({
+  name: 'find_text_images_in_channel',
+  section: ['pipeline', 'publicaciones'],
+  title: 'Reconocer las imágenes con texto que ya están en el canal',
+  description:
+    'Recorre una marca entera, o unas publicaciones, y reconoce entre las fotos que cada publicación tiene en el canal sus imágenes con texto y tablas que todavía no tienen código guardado: compara cada foto del canal con el PNG de ahora y, si el producto tiene una sola imagen con texto armada en la app, también con sus versiones anteriores (las del Drive que ya no son la de ahora, también las de la papelera). Guarda el código de las que reconoce: desde ahí get_publication_media las lista en imagenes_con_texto_en_el_canal, brand_checklist las cuenta y generate_text_image_png reemplaza esa foto en vez de sumar otra. La que se reconoce por una versión anterior queda como «con un PNG anterior al de ahora». De las que no reconoce dice el motivo, la foto más parecida y cuánto difiere (de 256; hasta 28 es la misma imagen). Vuelve a comparar aunque ya se hubiera comparado. Con solo_mostrar no guarda nada. No cambia nada en el canal. Si no llegó a todas, quedan lo dice: se vuelve a llamar con desde, el valor de seguir_desde.',
+  input: z.object({
+    cuenta: accountArg,
+    marca: z.preprocess(oneOrMany, z.array(z.string()).optional()).describe('Marca del producto, de la ficha. Sin importar mayúsculas.'),
+    publicaciones: z.preprocess(oneOrMany, z.array(z.string().min(1)).max(100).optional()).describe('Una publicación de cada producto: su id, su código en el canal o su link. Se miran todas las del producto.'),
+    solo_mostrar: z.preprocess(yesNo, z.boolean().default(false)).describe('true: dice qué reconocería, sin guardar.'),
+    detalle: z.preprocess(yesNo, z.boolean().default(false)).describe('true: también cada una que no reconoció, con el motivo y la diferencia.'),
+    desde: z.string().min(1).max(60).optional().describe('Para seguir donde quedó: el valor de seguir_desde de la vuelta anterior.'),
+  }),
+  readOnly: false,
+  async run(ctx, args) {
+    const account = await resolveAccount(ctx, args.cuenta);
+    const brands = (args.marca ?? []).map((b) => b.trim()).filter(Boolean);
+    const codes = args.publicaciones ?? [];
+    if (brands.length === 0 && codes.length === 0) throw new McpToolError('Decí qué recorrer: marca o publicaciones.');
+    const fromCodes: string[] = [];
+    for (const code of codes) {
+      const id = await resolvePublication(ctx, account.id, code);
+      fromCodes.push((await ctx.db.publication.findUniqueOrThrow({ where: { id }, select: { productId: true } })).productId);
+    }
+    // Las publicaciones vivas de esos productos que tienen alguna imagen con texto sin código en el canal.
+    const pubs = await ctx.db.publication.findMany({
+      where: {
+        externalId: { not: null },
+        channelCopy: { is: { missingSince: null } },
+        textImages: { some: { channelPhotoId: null, textImage: { pngRef: { not: null } } } },
+        product: {
+          accountId: account.id,
+          ...(codes.length > 0 ? { id: { in: fromCodes } } : {}),
+          ...(brands.length > 0 ? { OR: brands.map((b) => ({ brand: { equals: b, mode: 'insensitive' as const } })) } : {}),
+        },
+      },
+      orderBy: { id: 'asc' },
+      select: { id: true, externalId: true, product: { select: { name: true } } },
+    });
+    const ids = pubs.map((p) => p.id).filter((id) => !args.desde || id >= args.desde);
+    const { findTextImagesInChannel } = await import('@/lib/text-images/channel-codes');
+    const { oldTextPrints } = await import('@/lib/text-images/old-versions');
+    const r =
+      ids.length > 0
+        ? await findTextImagesInChannel(ctx.db, { publicationIds: ids, budgetMs: 40_000, force: true, dryRun: args.solo_mostrar, oldPrints: (productId) => oldTextPrints(ctx.db, productId) })
+        : { found: [], checked: 0, pending: false, notFound: [], left: [] as string[] };
+    const name = new Map(pubs.map((p) => [p.id, p.product.name]));
+    const done = ids.length - r.left.length;
+    const whys = new Map<string, number>();
+    for (const n of r.notFound) whys.set(n.why, (whys.get(n.why) ?? 0) + 1);
+    return {
+      cuenta: account.slug,
+      solo_mostrar: args.solo_mostrar,
+      publicaciones_con_imagenes_sin_codigo: pubs.length,
+      miradas_en_esta_vuelta: done,
+      reconocidas: r.found.length,
+      reconocidas_por_una_version_anterior: r.found.filter((f) => f.oldVersion).length,
+      sin_reconocer: r.notFound.length,
+      ...(r.notFound.length > 0 ? { motivos: [...whys].map(([motivo, cuantas]) => ({ motivo, cuantas })) } : {}),
+      encontradas: r.found.map((f) => ({
+        publicacion: f.externalId,
+        producto: name.get(f.publicationId),
+        imagen_con_texto: f.slot,
+        foto_del_canal: f.position,
+        codigo: f.photoId,
+        ...(f.oldVersion ? { por: 'una versión anterior del PNG' } : {}),
+      })),
+      ...(args.detalle
+        ? {
+            no_reconocidas: r.notFound.map((n) => ({
+              publicacion: n.externalId,
+              producto: name.get(n.publicationId),
+              imagen: n.fromDrive ? 'del Drive' : `imagen con texto ${n.slot}`,
+              motivo: n.why,
+              ...(n.best ? { foto_mas_parecida: n.best.position, diferencia: n.best.difference, ...(n.best.square ? {} : { no_es_cuadrada: true }) } : {}),
+              ...(n.second !== null ? { diferencia_de_la_segunda: n.second } : {}),
+              fotos_comparadas: n.compared,
+              versiones_anteriores_probadas: n.versions,
+            })),
+          }
+        : {}),
+      ...(r.left.length > 0 ? { quedan: r.left.length, seguir_desde: r.left[0], como_seguir: 'Volvé a llamar igual, con desde: el valor de seguir_desde.' } : {}),
+    };
+  },
+});
+
+export const MEDIA_TOOLS = [getMediaTool, setMediaTool, addChannelPhotosTool, setAsIsTool, redoWithoutAiTool, auditTool, findCorrectedTool, findTextImagesTool];

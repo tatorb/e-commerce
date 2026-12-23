@@ -3,7 +3,7 @@ import sharp from 'sharp';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { PrismaClient } from '@/generated/prisma/client';
 import { parseMedia, photoKey } from '@/domain/media';
-import { draftsForTextImage, findTextImagesInChannel, sentTextCodes, type ImageLoaders } from '@/lib/text-images/channel-codes';
+import { draftsForTextImage, findTextImagesInChannel, printOf, sentTextCodes, type ImageLoaders } from '@/lib/text-images/channel-codes';
 import { placeTextImages } from '@/lib/text-images/place';
 
 // El código de la imagen con texto en el canal: reemplazar la anterior en su
@@ -143,6 +143,32 @@ describe.skipIf(!url)('la imagen con texto en el canal', () => {
     // Con el código, al regenerar se reemplaza esa.
     await draftsForTextImage(db, { textImageId: textId, publicationIds: [mainId] });
     expect(await mediaOf(mainId)).toEqual(['canal:F1', 'canal:F2', `texto:${textId}`, 'canal:F3']);
+  });
+
+  it('si el PNG se regeneró después de subirse, la reconoce por una versión anterior y queda como PNG anterior', async () => {
+    // El PNG de ahora es otro; en el canal quedó la versión de antes.
+    const png = await picture('cuadros', { w: 1200, h: 1200 });
+    const before = await picture('franjas', { w: 1200, h: 1200 });
+    const photos: Record<string, Uint8Array> = {
+      'https://ml/F1.jpg': await picture('diagonal', { w: 1200, h: 1200 }, 'jpeg'),
+      'https://ml/F2.jpg': await picture('diagonal', { w: 1200, h: 800 }, 'jpeg'),
+      'https://ml/VIEJA.jpg': await picture('franjas', { w: 1200, h: 1200 }, 'jpeg'),
+      'https://ml/F3.jpg': await picture('diagonal', { w: 800, h: 1200 }, 'jpeg'),
+    };
+    const loaders: ImageLoaders = { png: async () => png, photo: async (u) => photos[u] ?? null };
+    // Sin las versiones anteriores no la encuentra, y dice por qué y cuál es la más parecida.
+    const miss = await findTextImagesInChannel(db, { publicationIds: [mainId], budgetMs: 30_000, loaders, dryRun: true });
+    expect(miss.found).toEqual([]);
+    expect(miss.notFound).toEqual([expect.objectContaining({ externalId: 'MLA1', slot: 1, why: 'Ninguna foto del canal se parece lo suficiente.', versions: 0, best: expect.objectContaining({ photoId: expect.any(String) }) })]);
+    // Solo mostrar no guarda nada, ni lo que ya comparó.
+    expect(await link()).toMatchObject({ channelPhotoId: null, channelCheckedKey: null });
+    const old = (await printOf(before))!.print;
+    const r = await findTextImagesInChannel(db, { publicationIds: [mainId], budgetMs: 30_000, loaders, force: true, oldPrints: async () => [old] });
+    expect(r.found).toEqual([{ publicationId: mainId, externalId: 'MLA1', textImageId: textId, slot: 1, photoId: 'VIEJA', position: 3, oldVersion: true }]);
+    const saved = await link();
+    expect(saved).toMatchObject({ channelPhotoId: 'VIEJA', channelFound: true });
+    // Queda como un PNG anterior al de ahora: al regenerar se reemplaza esa foto.
+    expect(saved.channelPngAt?.getTime()).toBe(0);
   });
 
   it('si ninguna se parece no guarda nada, y no vuelve a bajar las mismas fotos', async () => {

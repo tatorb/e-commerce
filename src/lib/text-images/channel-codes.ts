@@ -128,7 +128,21 @@ const defaultLoaders = (db: Db): ImageLoaders => ({
   },
 });
 
-export type FoundCode = { publicationId: string; externalId: string | null; textImageId: string; slot: number; photoId: string; position: number };
+export type FoundCode = { publicationId: string; externalId: string | null; textImageId: string; slot: number; photoId: string; position: number; oldVersion?: boolean };
+
+/** Por qué no se reconoció una imagen con texto en una publicación, con la foto más parecida y cuánto difiere (de 256). */
+export type NotFound = {
+  publicationId: string;
+  externalId: string | null;
+  textImageId: string;
+  slot: number;
+  fromDrive: boolean;
+  why: string;
+  best: { position: number; photoId: string; difference: number; square: boolean } | null;
+  second: number | null;
+  compared: number;
+  versions: number;
+};
 
 /**
  * Para las imágenes con texto que no tienen código en una publicación: compara
@@ -139,8 +153,19 @@ export type FoundCode = { publicationId: string; externalId: string | null; text
  */
 export async function findTextImagesInChannel(
   db: Db,
-  opts: { publicationIds?: string[]; budgetMs: number; loaders?: ImageLoaders; now?: Date },
-): Promise<{ found: FoundCode[]; checked: number; pending: boolean }> {
+  opts: {
+    publicationIds?: string[];
+    budgetMs: number;
+    loaders?: ImageLoaders;
+    now?: Date;
+    // Vuelve a comparar lo que ya se había comparado.
+    force?: boolean;
+    // No guarda nada: dice qué reconocería.
+    dryRun?: boolean;
+    // Las huellas de las versiones anteriores del PNG, por producto: las del Drive que ya no son la de ahora, también las de la papelera.
+    oldPrints?: (productId: string) => Promise<Print[]>;
+  },
+): Promise<{ found: FoundCode[]; checked: number; pending: boolean; notFound: NotFound[]; left: string[] }> {
   const started = Date.now();
   const loaders = opts.loaders ?? defaultLoaders(db);
   const links = await db.publicationTextImage.findMany({
@@ -150,9 +175,11 @@ export async function findTextImagesInChannel(
       publication: { externalId: { not: null }, channelCopy: { missingSince: null } },
       ...(opts.publicationIds ? { publicationId: { in: opts.publicationIds } } : {}),
     },
-    select: { publicationId: true, channelCheckedKey: true, textImage: { select: { id: true, slot: true, pngAt: true } } },
+    select: { publicationId: true, channelCheckedKey: true, textImage: { select: { id: true, slot: true, pngAt: true, fromDrive: true } } },
     orderBy: { publicationId: 'asc' },
   });
+  const notFound: NotFound[] = [];
+  const oldByProduct = new Map<string, Print[]>();
   const byPub = new Map<string, typeof links>();
   for (const l of links) byPub.set(l.publicationId, [...(byPub.get(l.publicationId) ?? []), l]);
   const pngPrints = new Map<string, Print | null>();
@@ -160,19 +187,30 @@ export async function findTextImagesInChannel(
   const found: FoundCode[] = [];
   let checked = 0;
   for (const [publicationId, own] of byPub) {
-    if (Date.now() - started > opts.budgetMs) return { found, checked, pending: true };
+    if (Date.now() - started > opts.budgetMs) {
+      const keys = [...byPub.keys()];
+      return { found, checked, pending: true, notFound, left: keys.slice(keys.indexOf(publicationId)) };
+    }
     const p = await db.publication.findUniqueOrThrow({
       where: { id: publicationId },
       select: {
         externalId: true,
+        productId: true,
         channelCopy: { select: { photos: true, photoIds: true, variations: true, photoOrigins: true } },
         textImages: { where: { channelPhotoId: { not: null } }, select: { channelPhotoId: true } },
       },
     });
     const refs = channelPhotos(p.channelCopy?.photos, p.channelCopy?.photoIds, p.channelCopy?.variations).filter((r): r is Extract<PhotoRef, { kind: 'channel' }> => r.kind === 'channel');
     const keyOf = (pngAt: Date | null) => `${pngAt?.getTime() ?? 0}|${refs.map((r) => r.id).join(',')}`;
-    const todo = own.filter((l) => l.channelCheckedKey !== keyOf(l.textImage.pngAt));
+    const todo = opts.force ? own : own.filter((l) => l.channelCheckedKey !== keyOf(l.textImage.pngAt));
     if (todo.length === 0) continue;
+    // Las versiones anteriores sirven cuando el producto tiene una sola imagen con texto armada en la app: si no, no se sabe de cuál son.
+    const appTexts = new Set(own.filter((l) => !l.textImage.fromDrive).map((l) => l.textImage.id));
+    let olds: Print[] = [];
+    if (opts.oldPrints && appTexts.size === 1) {
+      if (!oldByProduct.has(p.productId)) oldByProduct.set(p.productId, await opts.oldPrints(p.productId).catch(() => []));
+      olds = oldByProduct.get(p.productId)!;
+    }
     // Las corregidas que subió la app y las que ya son de otra imagen con texto, no.
     const origins = photoOriginsOf(p.channelCopy?.photoOrigins);
     const taken = new Set(p.textImages.map((t) => t.channelPhotoId!));
@@ -186,22 +224,53 @@ export async function findTextImagesInChannel(
       photoPrints.set(c.id, data ? await printOf(data) : null);
     }
     // Cada imagen con texto con su foto más parecida; si dos quieren la misma, la más parecida.
-    const scored: { link: (typeof todo)[number]; photo: (typeof candidates)[number]; d: number }[] = [];
+    const scored: { link: (typeof todo)[number]; photo: (typeof candidates)[number]; d: number; old: boolean }[] = [];
+    const misses = new Map<string, Omit<NotFound, 'publicationId' | 'externalId' | 'textImageId' | 'slot' | 'fromDrive'>>();
     for (const l of todo) {
       if (!pngPrints.has(l.textImage.id)) {
         const data = await loaders.png(l.textImage.id).catch(() => null);
         pngPrints.set(l.textImage.id, data ? ((await printOf(data))?.print ?? null) : null);
       }
       const mine = pngPrints.get(l.textImage.id);
-      if (!mine) continue;
-      const ranked = candidates
-        .flatMap((c) => {
-          const theirs = photoPrints.get(c.id);
-          return theirs?.square ? [{ photo: c, d: distance(mine, theirs.print) }] : [];
-        })
-        .sort((a, b) => a.d - b.d);
+      // Sin el PNG de ahora todavía se puede reconocer por una versión anterior.
+      const versions = !l.textImage.fromDrive && appTexts.has(l.textImage.id) ? olds : [];
+      const mineAll = [...(mine ? [{ print: mine, old: false }] : []), ...versions.map((print) => ({ print, old: true }))];
+      if (mineAll.length === 0) {
+        misses.set(l.textImage.id, { why: 'No se pudo leer el PNG de la imagen con texto.', best: null, second: null, compared: 0, versions: 0 });
+        continue;
+      }
+      const all = candidates.flatMap((c) => {
+        const theirs = photoPrints.get(c.id);
+        if (!theirs) return [];
+        // La más parecida entre el PNG de ahora y sus versiones anteriores; a igual parecido, la de ahora.
+        const hit = mineAll.map((m) => ({ d: distance(m.print, theirs.print), old: m.old })).sort((a, b) => a.d - b.d || Number(a.old) - Number(b.old))[0];
+        return [{ photo: c, d: hit.d, old: hit.old, square: theirs.square }];
+      });
+      const ranked = all.filter((r) => r.square).sort((a, b) => a.d - b.d);
       const best = ranked[0];
-      if (best && best.d <= SAME_MAX && (ranked.length < 2 || ranked[1].d - best.d >= MARGIN)) scored.push({ link: l, photo: best.photo, d: best.d });
+      const ok = best && best.d <= SAME_MAX && (ranked.length < 2 || ranked[1].d - best.d >= MARGIN);
+      if (ok) scored.push({ link: l, photo: best.photo, d: best.d, old: best.old });
+      else {
+        const closest = [...all].sort((a, b) => a.d - b.d)[0];
+        misses.set(l.textImage.id, {
+          why:
+            candidates.length === 0
+              ? 'El canal no tiene fotos para comparar: todas las subió la app como corregidas o ya son de otra imagen con texto.'
+              : all.length === 0
+                ? 'No se pudieron bajar las fotos del canal.'
+                : !best
+                  ? 'Ninguna foto del canal es cuadrada como la imagen con texto.'
+                  : best.d > SAME_MAX
+                    ? closest && !closest.square && closest.d <= SAME_MAX
+                      ? 'La foto parecida del canal no es cuadrada: el canal la recortó o es otra.'
+                      : 'Ninguna foto del canal se parece lo suficiente.'
+                    : 'Dos fotos del canal se parecen casi igual: no se puede saber cuál es.',
+          best: closest ? { position: closest.photo.position + 1, photoId: closest.photo.id, difference: closest.d, square: closest.square } : null,
+          second: ranked.length > 1 ? ranked[1].d : null,
+          compared: all.length,
+          versions: versions.length,
+        });
+      }
     }
     const used = new Set<string>();
     const matched = new Set<string>();
@@ -210,22 +279,28 @@ export async function findTextImagesInChannel(
       if (used.has(s.photo.id)) continue;
       used.add(s.photo.id);
       matched.add(s.link.textImage.id);
-      await db.publicationTextImage.update({
-        where: { publicationId_textImageId: { publicationId, textImageId: s.link.textImage.id } },
-        data: { channelPhotoId: s.photo.id, channelPhotoAt: now, channelPngAt: null, channelFound: true, channelCheckedKey: keyOf(s.link.textImage.pngAt) },
-      });
-      found.push({ publicationId, externalId: p.externalId, textImageId: s.link.textImage.id, slot: s.link.textImage.slot, photoId: s.photo.id, position: s.photo.position + 1 });
+      if (!opts.dryRun) {
+        await db.publicationTextImage.update({
+          where: { publicationId_textImageId: { publicationId, textImageId: s.link.textImage.id } },
+          // La que se reconoció por una versión anterior queda como un PNG anterior al de ahora: al regenerar, se reemplaza esa.
+          data: { channelPhotoId: s.photo.id, channelPhotoAt: now, channelPngAt: s.old ? new Date(0) : null, channelFound: true, channelCheckedKey: keyOf(s.link.textImage.pngAt) },
+        });
+      }
+      found.push({ publicationId, externalId: p.externalId, textImageId: s.link.textImage.id, slot: s.link.textImage.slot, photoId: s.photo.id, position: s.photo.position + 1, ...(s.old ? { oldVersion: true } : {}) });
     }
     for (const l of todo) {
       checked++;
       if (matched.has(l.textImage.id)) continue;
+      const miss = misses.get(l.textImage.id) ?? { why: 'Otra imagen con texto se parece más a esa foto.', best: null, second: null, compared: candidates.length, versions: 0 };
+      notFound.push({ publicationId, externalId: p.externalId, textImageId: l.textImage.id, slot: l.textImage.slot, fromDrive: l.textImage.fromDrive, ...miss });
+      if (opts.dryRun) continue;
       await db.publicationTextImage.update({
         where: { publicationId_textImageId: { publicationId, textImageId: l.textImage.id } },
         data: { channelCheckedKey: keyOf(l.textImage.pngAt) },
       });
     }
   }
-  return { found, checked, pending: false };
+  return { found, checked, pending: false, notFound, left: [] };
 }
 
 // ───────────────────────────── Al regenerar el PNG ─────────────────────────────

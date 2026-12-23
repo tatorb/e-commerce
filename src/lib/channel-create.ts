@@ -466,7 +466,7 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
   const measures = measuresOf(p.product.variants);
   checks.push(
     allPublished
-      ? { label: 'Medidas', ok: true, detail: `No falta crear ninguna: ${names(published.map((x) => x.label))} ya ${published.length === 1 ? 'está publicada' : 'están publicadas'}.`, blocking: true }
+      ? { label: 'Medidas', ok: true, detail: `No falta crear ninguna: ${names([...new Set(published.map((x) => x.label))])} ya ${new Set(published.map((x) => x.label)).size === 1 ? 'está publicada' : 'están publicadas'}.`, blocking: true }
       : byMeasure
         ? measuresCheck(measures, targets, published, unknown)
         : { label: 'Medidas', ok: true, detail: 'Una sola.', blocking: true },
