@@ -20,12 +20,12 @@ describe('los códigos que devuelve el canal', () => {
 });
 
 /** Una imagen de prueba: franjas o cuadros, de un tamaño. */
-async function picture(kind: 'franjas' | 'cuadros' | 'diagonal', size: { w: number; h: number }, format: 'png' | 'jpeg' = 'png'): Promise<Uint8Array> {
+async function picture(kind: 'franjas' | 'franjas cambiada' | 'cuadros' | 'diagonal', size: { w: number; h: number }, format: 'png' | 'jpeg' = 'png'): Promise<Uint8Array> {
   const { w, h } = size;
   const raw = Buffer.alloc(w * h * 3);
   for (let y = 0; y < h; y++)
     for (let x = 0; x < w; x++) {
-      const on = kind === 'franjas' ? Math.floor(x / (w / 6)) % 2 === 0 : kind === 'cuadros' ? (Math.floor(x / (w / 4)) + Math.floor(y / (h / 4))) % 2 === 0 : x > y;
+      const on = kind === 'franjas' ? Math.floor(x / (w / 6)) % 2 === 0 : kind === 'franjas cambiada' ? (Math.floor(x / (w / 6)) % 2 === 0) !== y > h * 0.85 : kind === 'cuadros' ? (Math.floor(x / (w / 4)) + Math.floor(y / (h / 4))) % 2 === 0 : x > y;
       raw.fill(on ? 30 : 220, (y * w + x) * 3, (y * w + x) * 3 + 3);
     }
   const img = sharp(raw, { raw: { width: w, height: h, channels: 3 } });
@@ -169,6 +169,29 @@ describe.skipIf(!url)('la imagen con texto en el canal', () => {
     expect(saved).toMatchObject({ channelPhotoId: 'VIEJA', channelFound: true });
     // Queda como un PNG anterior al de ahora: al regenerar se reemplaza esa foto.
     expect(saved.channelPngAt?.getTime()).toBe(0);
+  });
+
+  it('una versión anterior que ya no está en el Drive se reconoce si está en el lugar fijo de la imagen y ninguna otra se le parece', async () => {
+    // El PNG de ahora cambió la mitad de abajo; en el canal quedó la de antes, en el lugar 3.
+    const png = await picture('franjas cambiada', { w: 1200, h: 1200 });
+    const photos: Record<string, Uint8Array> = {
+      'https://ml/F1.jpg': await picture('cuadros', { w: 1200, h: 1200 }, 'jpeg'),
+      'https://ml/F2.jpg': await picture('diagonal', { w: 1200, h: 1200 }, 'jpeg'),
+      'https://ml/VIEJA.jpg': await picture('franjas', { w: 1200, h: 1200 }, 'jpeg'),
+      'https://ml/F3.jpg': await picture('diagonal', { w: 1200, h: 800 }, 'jpeg'),
+    };
+    const loaders: ImageLoaders = { png: async () => png, photo: async (u) => photos[u] ?? null };
+    // Con el lugar fijo en otra foto no alcanza: no es la misma imagen.
+    const miss = await findTextImagesInChannel(db, { publicationIds: [mainId], budgetMs: 30_000, loaders, dryRun: true });
+    expect(miss.found).toEqual([]);
+    expect(miss.notFound[0].best).toMatchObject({ photoId: 'VIEJA', position: 3 });
+    expect(miss.notFound[0].best!.difference).toBeGreaterThan(28);
+    expect(miss.notFound[0].best!.difference).toBeLessThanOrEqual(70);
+    // Con el lugar fijo en el 3, es la versión anterior de esa imagen.
+    await db.textImage.update({ where: { id: textId }, data: { mediaPlace: 3 } });
+    const r = await findTextImagesInChannel(db, { publicationIds: [mainId], budgetMs: 30_000, loaders, force: true });
+    expect(r.found).toEqual([{ publicationId: mainId, externalId: 'MLA1', textImageId: textId, slot: 1, photoId: 'VIEJA', position: 3, oldVersion: true }]);
+    expect((await link()).channelPngAt?.getTime()).toBe(0);
   });
 
   it('si ninguna se parece no guarda nada, y no vuelve a bajar las mismas fotos', async () => {

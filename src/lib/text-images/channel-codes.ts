@@ -89,6 +89,13 @@ export const SAME_MAX = 28;
 const MARGIN = 12;
 // Las fotos del canal que se comparan por publicación, como mucho.
 const MAX_CANDIDATES = 15;
+// Con una sola parecida y las demás muy distintas, es la misma aunque el canal la haya comprimido más.
+const CLEAR_MAX = 40;
+const CLEAR_MARGIN = 40;
+// Una versión anterior de la imagen con texto: el PNG se regeneró con cambios después de subirse y la vieja ya no está
+// en el Drive. Se reconoce si está en el lugar fijo de la imagen, es cuadrada, se le parece bastante y ninguna otra se le acerca.
+const EARLIER_MAX = 70;
+const EARLIER_MARGIN = 30;
 
 export async function printOf(data: Uint8Array): Promise<{ print: Print; square: boolean } | null> {
   const sharp = (await import('sharp')).default;
@@ -175,7 +182,7 @@ export async function findTextImagesInChannel(
       publication: { externalId: { not: null }, channelCopy: { missingSince: null } },
       ...(opts.publicationIds ? { publicationId: { in: opts.publicationIds } } : {}),
     },
-    select: { publicationId: true, channelCheckedKey: true, textImage: { select: { id: true, slot: true, pngAt: true, fromDrive: true } } },
+    select: { publicationId: true, channelCheckedKey: true, textImage: { select: { id: true, slot: true, pngAt: true, fromDrive: true, mediaPlace: true } } },
     orderBy: { publicationId: 'asc' },
   });
   const notFound: NotFound[] = [];
@@ -248,8 +255,14 @@ export async function findTextImagesInChannel(
       });
       const ranked = all.filter((r) => r.square).sort((a, b) => a.d - b.d);
       const best = ranked[0];
-      const ok = best && best.d <= SAME_MAX && (ranked.length < 2 || ranked[1].d - best.d >= MARGIN);
-      if (ok) scored.push({ link: l, photo: best.photo, d: best.d, old: best.old });
+      const gap = best ? (ranked.length < 2 ? Infinity : ranked[1].d - best.d) : 0;
+      const ok = best && best.d <= SAME_MAX && gap >= MARGIN;
+      // La misma, más comprimida: una sola parecida y las demás muy lejos.
+      const clear = best && !ok && best.d <= CLEAR_MAX && gap >= CLEAR_MARGIN;
+      // Una versión anterior, en el lugar fijo de la imagen con texto.
+      const earlier = best && !ok && !clear && !l.textImage.fromDrive && l.textImage.mediaPlace !== null && best.photo.position + 1 === l.textImage.mediaPlace && best.d <= EARLIER_MAX && gap >= EARLIER_MARGIN;
+      if (ok || clear) scored.push({ link: l, photo: best!.photo, d: best!.d, old: best!.old });
+      else if (earlier) scored.push({ link: l, photo: best!.photo, d: best!.d, old: true });
       else {
         const closest = [...all].sort((a, b) => a.d - b.d)[0];
         misses.set(l.textImage.id, {
