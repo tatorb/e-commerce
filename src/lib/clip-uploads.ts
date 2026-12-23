@@ -78,6 +78,9 @@ export type ClipUpload = {
   title: string | null;
   product: string;
   externalId: string;
+  // Los códigos de las publicaciones activas de la misma medida, sus formas de cobro, con esta incluida:
+  // si el canal no muestra la medida con este código, la extensión la busca por los otros.
+  measureCodes: string[];
   // En cuántas publicaciones del producto está elegido: se sube una sola vez.
   publications: number;
   // Si el clip va en todas las medidas del producto, o solo en la de esta publicación.
@@ -159,7 +162,8 @@ export async function pendingClipUploads(db: Db, accountId: string, productId?: 
   // Las medidas activas de cada producto, para saber si un clip las cubre todas.
   const live = await db.publication.findMany({
     where: { ...LIVE, productId: { in: [...new Set(rows.map((r) => r.publication.productId))] } },
-    select: { productId: true, variantKey: true },
+    select: { productId: true, variantKey: true, externalId: true },
+    orderBy: { externalId: 'asc' },
   });
   const liveMeasures = new Map<string, Set<string | null>>();
   for (const p of live) liveMeasures.set(p.productId, (liveMeasures.get(p.productId) ?? new Set()).add(p.variantKey));
@@ -182,6 +186,7 @@ export async function pendingClipUploads(db: Db, accountId: string, productId?: 
         title: r.publication.title,
         product: r.publication.product.name,
         externalId: r.publication.externalId!,
+        measureCodes: live.filter((p) => p.productId === r.publication.productId && p.variantKey === r.publication.variantKey).map((p) => p.externalId!),
         publications: part.length,
         allMeasures: covers,
         measure: covers ? null : (labels.find((m) => m.key === r.publication.variantKey)?.label ?? null),
@@ -263,7 +268,7 @@ export async function queueClipUploads(
   return { changed, skipped };
 }
 
-export type QueuedUpload = Pick<ClipUpload, 'publicationId' | 'videoId' | 'externalId' | 'fileName' | 'mimeType' | 'allMeasures'> & { accountSlug: string };
+export type QueuedUpload = Pick<ClipUpload, 'publicationId' | 'videoId' | 'externalId' | 'measureCodes' | 'fileName' | 'mimeType' | 'allMeasures'> & { accountSlug: string };
 
 /**
  * La extensión pregunta si hay un clip para subir, entre las cuentas que ve la
@@ -283,7 +288,7 @@ export async function claimQueuedUpload(db: PrismaClient, accounts: { id: string
         continue;
       }
       await db.publicationClip.updateMany({ where, data: { uploadTriedAt: now, uploadAttempts: { increment: 1 } } });
-      return { publicationId: u.publicationId, videoId: u.videoId, externalId: u.externalId, fileName: u.fileName, mimeType: u.mimeType, allMeasures: u.allMeasures, accountSlug: account.slug };
+      return { publicationId: u.publicationId, videoId: u.videoId, externalId: u.externalId, measureCodes: u.measureCodes, fileName: u.fileName, mimeType: u.mimeType, allMeasures: u.allMeasures, accountSlug: account.slug };
     }
   }
   return null;

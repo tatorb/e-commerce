@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Studio MRB · Clips a Mercado Libre",
   "description": "Carga en Mercado Libre los clips aprobados en E-commerce Studio MRB y lee la competencia que pide la app, desde tu propio Chrome.",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "permissions": [
     "storage",
     "alarms"

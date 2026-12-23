@@ -9,6 +9,7 @@ export function clipRows(clips: ClipUpload[]): ClipUploadRow[] {
     title: c.title,
     product: c.product,
     externalId: c.externalId,
+    measureCodes: c.measureCodes,
     publications: c.publications,
     allMeasures: c.allMeasures,
     measure: c.measure,

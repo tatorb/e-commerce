@@ -22,6 +22,11 @@ const MRB = {
   codigosDe(fila) {
     return [...fila.querySelectorAll(MRB.CODIGO_EN_FILA)].map((e) => e.textContent.trim()).filter((t) => /^#\d+$/.test(t)).map((t) => t.slice(1));
   },
+  // El nombre de la medida en su fila, corto: "STD", "0,60 mm".
+  nombreDe(fila) {
+    const e = fila.querySelector('h2, h3, [class*="title"]');
+    return (e?.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  },
   // Cada video de "Tus videos".
   VIDEO: '.clip-preview',
 

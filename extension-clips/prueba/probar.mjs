@@ -127,6 +127,7 @@ const contexto = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(
   args: ['--headless=new', '--no-sandbox', `--disable-extensions-except=${copia}`, `--load-extension=${copia}`],
 });
 let listado = fila();
+let listadoPor = null;
 let crear = CREAR;
 const pedidosML = [];
 await contexto.route(/mercadolibre\.com\.ar/, (ruta) => {
@@ -134,7 +135,7 @@ await contexto.route(/mercadolibre\.com\.ar/, (ruta) => {
   pedidosML.push(`${ruta.request().method()} ${url}`);
   // Como el de verdad: el listado pasa al sitio de vendedores y pierde el /listado.
   if (url.includes('www.mercadolibre.com.ar/publicaciones/listado')) return ruta.fulfill({ status: 302, headers: { location: url.replace('www.', 'vendedores.').replace('/publicaciones/listado', '/publicaciones') } });
-  if (new URL(url).pathname === '/publicaciones') return ruta.fulfill({ contentType: 'text/html; charset=utf-8', body: listado });
+  if (new URL(url).pathname === '/publicaciones') return ruta.fulfill({ contentType: 'text/html; charset=utf-8', body: listadoPor ? listadoPor(new URL(url).searchParams.get('search')) : listado });
   if (url.includes('/video/creator/upload')) return ruta.fulfill({ contentType: 'text/html; charset=utf-8', body: crear });
   // Las páginas públicas que lee la lectura de competencia.
   if (url.includes('listado.mercadolibre.com.ar/')) return ruta.fulfill({ contentType: 'text/html; charset=utf-8', body: `<html><body><h1>RESULTADOS</h1>${relleno}</body></html>` });
@@ -154,7 +155,7 @@ const pagina = await contexto.newPage();
 await pagina.goto(`${APP}/a/insur/clips-por-subir`);
 await pagina.evaluate(() => postMessage({ origen: 'mrb-app', tipo: 'hola' }, location.origin));
 await pagina.waitForFunction(() => window.avances.some((a) => a.tipo === 'hola'), null, { timeout: 10000 });
-comprobar('la app ve que la extensión está', (await pagina.evaluate(() => window.avances.find((a) => a.tipo === 'hola').version)) === '0.5.0');
+comprobar('la app ve que la extensión está', (await pagina.evaluate(() => window.avances.find((a) => a.tipo === 'hola').version)) === '0.6.0');
 
 async function correr(codigo) {
   await pagina.evaluate(() => (window.avances = []));
@@ -215,8 +216,40 @@ async function correr(codigo) {
   // La publicación no está en ninguna medida.
   listado = DOS_MEDIDAS;
   const no = await correr('MLA7777777');
-  comprobar('si ninguna medida tiene la publicación, se frena', /hay 0 con la publicación/.test(no.avances.at(-1).error ?? ''));
+  comprobar('si ninguna medida tiene la publicación, se frena', /hay 0 con la publicación MLA7777777: .*Mercado Libre mostró 2 medidas: 0,60 mm \(#2265591717, #2273471309\); STD \(#2265637921, #2273516303\)/.test(no.avances.at(-1).error ?? ''), no.avances.at(-1).error);
   await no.ml.close();
+  // La fila de la medida no lista esta publicación, pero sí otra forma de cobro de la misma medida.
+  const conOtras = async (codigo, codigosDeLaMedida) => {
+    await pagina.evaluate(() => (window.avances = []));
+    const espera = contexto.waitForEvent('page');
+    await pagina.evaluate(([c, o]) => postMessage({ origen: 'mrb-app', tipo: 'subir', publicacion: 'pub123456', video: 'vid123456', codigo: c, nombre: 'clip.mp4', tipoDeArchivo: 'video/mp4', todasLasVariantes: false, codigosDeLaMedida: o }, location.origin), [codigo, codigosDeLaMedida]);
+    const ml = await espera;
+    await pagina.waitForFunction(() => window.avances.some((a) => a.tipo === 'avance' && (a.error || a.listo)), null, { timeout: 60000 });
+    return { ml, fin: await pagina.evaluate(() => window.avances.at(-1)) };
+  };
+  let desde = pedidosML.length;
+  const otra = await conOtras('MLA4196143870', ['MLA4196143870', 'MLA2273516303']);
+  comprobar('si la medida no lista la publicación, entra por otra forma de cobro de la misma medida', otra.fin.subido === true && pedidosML.slice(desde).some((p) => p.includes('item_id=MLA2265637921')) && !pedidosML.slice(desde).some((p) => p.includes('item_id=MLA2265591717')), JSON.stringify(otra.fin).slice(0, 300));
+  await otra.ml.close();
+  // Las filas no muestran ningún código: se lee el link de Crear video de cada medida.
+  listado = familia(medida('MLA1', '0,60 mm', [], 'MLA2265591717') + medida('MLA2', 'STD', [], 'MLA2273516303'));
+  desde = pedidosML.length;
+  const porLink = await conOtras('MLA4196143870', ['MLA4196143870', 'MLA2273516303']);
+  comprobar('sin códigos a la vista, elige la medida por el link de Crear video', porLink.fin.subido === true && pedidosML.slice(desde).some((p) => p.includes('item_id=MLA2273516303')) && !pedidosML.slice(desde).some((p) => p.includes('item_id=MLA2265591717')), JSON.stringify(porLink.fin).slice(0, 300));
+  await porLink.ml.close();
+  // Buscando por esta publicación el listado no trae su medida: busca por otra forma de cobro.
+  listadoPor = (codigo) => (codigo === 'MLA4196143870' ? familia(medida('MLA2265591717', '0,60 mm', ['2265591717'])) : DOS_MEDIDAS);
+  desde = pedidosML.length;
+  const buscada = await conOtras('MLA4196143870', ['MLA4196143870', 'MLA2273516303']);
+  comprobar('si el listado no trae la medida, busca por otra forma de cobro', buscada.fin.subido === true && pedidosML.slice(desde).some((p) => p.includes('search=MLA2273516303')) && pedidosML.slice(desde).some((p) => p.includes('item_id=MLA2265637921')), JSON.stringify(buscada.fin).slice(0, 300) + pedidosML.slice(desde).join(' , '));
+  await buscada.ml.close();
+  // Ninguna forma de cobro aparece: se frena y cuenta qué vio, sin buscar dos veces por la misma.
+  listadoPor = () => familia(medida('MLA2265591717', '0,60 mm', ['2265591717']));
+  desde = pedidosML.length;
+  const nada = await conOtras('MLA4196143870', ['MLA4196143870', 'MLA2273516303']);
+  comprobar('si ninguna forma de cobro aparece, se frena y dice qué medidas vio', /ni con las otras de su medida \(MLA4196143870\).*mostró 1 medidas: 0,60 mm \(#2265591717\)/.test(nada.fin.error ?? '') && new Set(pedidosML.slice(desde).filter((p) => p.includes('search=')).map((p) => p.split('search=')[1])).size === 2, (nada.fin.error ?? '') + pedidosML.slice(desde).join(' , '));
+  await nada.ml.close();
+  listadoPor = null;
 }
 // 2. Dos publicaciones de productos distintos en el listado: no elige.
 {
@@ -306,7 +339,7 @@ async function correr(codigo) {
   comprobar('toma el clip de la cola, lo sube y le cuenta a la app', cola.resultados.length === 1 && cola.resultados[0].ok === true && cola.resultados[0].publicacion === 'pub123456', JSON.stringify(cola.resultados));
   await pagina.waitForTimeout(1500);
   comprobar('y cierra la pestaña que abrió', contexto.pages().length === antes, String(contexto.pages().length - antes));
-  comprobar('pregunta con su versión', cola.preguntas.some((u) => u.includes('version=0.5.0')));
+  comprobar('pregunta con su versión', cola.preguntas.some((u) => u.includes('version=0.6.0')));
   // Uno que no se puede subir: se lo cuenta a la app con el motivo.
   listado = opcionDeVenta('MLA1000001', 'MLAU1') + opcionDeVenta('MLA1000009', 'MLAU2');
   cola.pendientes.push({ publicacion: 'pub123456', video: 'vid123456', codigo: 'MLA5550002', nombre: 'clip.mp4', tipoDeArchivo: 'video/mp4', todasLasVariantes: true });

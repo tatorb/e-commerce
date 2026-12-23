@@ -24,6 +24,7 @@ export type ClipUploadRow = {
   title: string | null;
   product: string;
   externalId: string;
+  measureCodes: string[];
   publications: number;
   allMeasures: boolean;
   measure: string | null;
@@ -98,7 +99,7 @@ export function ClipUploadList({ accountSlug, clips }: { accountSlug: string; cl
               clip={c}
               extension={extension !== null}
               working={p !== undefined && !p.done && !p.error}
-              onUpload={() => askClipUpload(accountSlug, { publicationId: c.publicationId, videoId: c.videoId, externalId: c.externalId, fileName: c.fileName, mimeType: c.mimeType, allMeasures: c.allMeasures }, () => router.refresh())}
+              onUpload={() => askClipUpload(accountSlug, { publicationId: c.publicationId, videoId: c.videoId, externalId: c.externalId, measureCodes: c.measureCodes, fileName: c.fileName, mimeType: c.mimeType, allMeasures: c.allMeasures }, () => router.refresh())}
             />
           );
         })}

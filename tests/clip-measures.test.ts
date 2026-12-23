@@ -78,6 +78,8 @@ describe.skipIf(!url)('un video por medida', () => {
     // Falta subir solo el nuevo, y solo para su medida: sus dos formas de cobro son una subida.
     list = await pendingClipUploads(db, accountId);
     expect(list.map((c) => [c.fileName, c.allMeasures, c.measure, c.publications])).toEqual([['SP-449-060 · editado.mp4', false, '0,60 mm', 2]]);
+    // Viaja con los códigos de las formas de cobro de su medida, para buscarla en el canal por cualquiera.
+    expect(list[0].measureCodes).toEqual(['MLA3', 'MLA4']);
     await markClipUploaded(db, { accountId, publicationId: list[0].publicationId, videoId: list[0].videoId, uploaded: true, userId: null, onlyMeasure: true });
     expect(await pendingClipUploads(db, accountId)).toEqual([]);
   });
@@ -112,7 +114,7 @@ describe.skipIf(!url)('un video por medida', () => {
     expect((await pendingClipUploads(db, accountId)).every((c) => c.queuedAt)).toBe(true);
 
     const first = await claimQueuedUpload(db, accounts, t0);
-    expect(first).toMatchObject({ fileName: 'SP-449-00 · editado.mp4', allMeasures: false, accountSlug: 'prueba' });
+    expect(first).toMatchObject({ fileName: 'SP-449-00 · editado.mp4', allMeasures: false, measureCodes: ['MLA1', 'MLA2'], accountSlug: 'prueba' });
     // Mientras ese está en curso, no entrega otro: de a uno.
     expect(await claimQueuedUpload(db, accounts, new Date(t0.getTime() + 60_000))).toBeNull();
     await finishQueuedUpload(db, { accountId, publicationId: first!.publicationId, videoId: first!.videoId, allMeasures: false, ok: true, userId: null, now: t0 });

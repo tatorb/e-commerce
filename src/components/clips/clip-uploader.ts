@@ -10,7 +10,7 @@ import { markClipUploadedAction } from '@/app/a/[cuenta]/pipeline/video-actions'
 // el video, lo anota como subido.
 
 /** Lo que hace falta para pedir una subida. */
-export type ClipUploadAsk = { publicationId: string; videoId: string; externalId: string; fileName: string; mimeType: string; allMeasures: boolean };
+export type ClipUploadAsk = { publicationId: string; videoId: string; externalId: string; measureCodes?: string[]; fileName: string; mimeType: string; allMeasures: boolean };
 
 /** La clave de una subida: el mismo clip puede subirse una vez por medida. */
 export const uploadKey = (c: { publicationId: string; videoId: string }) => `${c.publicationId}:${c.videoId}`;
@@ -98,6 +98,7 @@ export function askClipUpload(accountSlug: string, ask: ClipUploadAsk, onUploade
       nombre: ask.fileName,
       tipoDeArchivo: ask.mimeType,
       todasLasVariantes: ask.allMeasures,
+      codigosDeLaMedida: ask.measureCodes ?? [],
     },
     window.location.origin,
   );

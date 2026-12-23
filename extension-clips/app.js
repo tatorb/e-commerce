@@ -14,9 +14,9 @@
         .catch(() => decir({ tipo: 'hola', version, sola: false }));
     }
     if (e.data.tipo !== 'subir') return;
-    const { publicacion, video, codigo, nombre, tipoDeArchivo, todasLasVariantes } = e.data;
+    const { publicacion, video, codigo, nombre, tipoDeArchivo, todasLasVariantes, codigosDeLaMedida } = e.data;
     chrome.runtime
-      .sendMessage({ tipo: 'subir', publicacion, video, codigo, nombre, tipoDeArchivo, todasLasVariantes })
+      .sendMessage({ tipo: 'subir', publicacion, video, codigo, nombre, tipoDeArchivo, todasLasVariantes, codigosDeLaMedida })
       .then((r) => decir({ tipo: 'avance', publicacion, video, texto: r?.ok ? 'Abriendo la publicación en Mercado Libre…' : null, error: r?.ok ? null : (r?.error ?? 'La extensión no respondió.') }))
       .catch(() => decir({ tipo: 'avance', publicacion, video, texto: null, error: 'La extensión se actualizó: recargá esta página.' }));
   });

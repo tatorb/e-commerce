@@ -59,6 +59,12 @@ async function abrir(pedido, de) {
     tipoDeArchivo: String(pedido.tipoDeArchivo ?? 'video/mp4').slice(0, 60),
     // Si el video se ve en todas las medidas del producto o solo en la de esta publicación.
     todas: pedido.todasLasVariantes !== false,
+    // Las publicaciones de la misma medida, según la app: por cuál buscar si esta no aparece.
+    codigosDeLaMedida: (Array.isArray(pedido.codigosDeLaMedida) ? pedido.codigosDeLaMedida : [])
+      .map((c) => String(c).trim().toUpperCase())
+      .filter((c) => CODIGO.test(c))
+      .slice(0, 30),
+    probados: [codigo],
     etapa: 'listado',
   });
   return { ok: true, pestana: pestana.id };
@@ -108,6 +114,14 @@ chrome.runtime.onMessage.addListener((mensaje, sender, responder) => {
     }
     if (!trabajo) return { ok: false, error: 'Esta pestaña no tiene un clip para subir.' };
     if (mensaje?.tipo === 'pedazo') return pedazo(trabajo, Number(mensaje.desde) || 0);
+    // No encontró la medida con este código: se sigue con otra forma de cobro de la misma medida, una sola vez cada una.
+    if (mensaje?.tipo === 'buscar') {
+      const probados = trabajo.probados ?? [trabajo.codigo];
+      const otro = trabajo.etapa === 'listado' ? (trabajo.codigosDeLaMedida ?? []).find((c) => !probados.includes(c)) : null;
+      if (!otro) return { ok: false };
+      await guardar({ ...trabajo, codigo: otro, probados: [...probados, otro] });
+      return { ok: true, codigo: otro };
+    }
     if (mensaje?.tipo === 'etapa') {
       await guardar({ ...trabajo, etapa: String(mensaje.etapa) });
       return { ok: true };

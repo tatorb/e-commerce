@@ -32,7 +32,7 @@ export async function GET(req: Request) {
   const job = await claimQueuedUpload(prisma, accounts.map((a) => ({ id: a.id, slug: a.slug })));
   return NextResponse.json(
     {
-      trabajo: job ? { publicacion: job.publicationId, video: job.videoId, codigo: job.externalId, nombre: job.fileName, tipoDeArchivo: job.mimeType, todasLasVariantes: job.allMeasures } : null,
+      trabajo: job ? { publicacion: job.publicationId, video: job.videoId, codigo: job.externalId, nombre: job.fileName, tipoDeArchivo: job.mimeType, todasLasVariantes: job.allMeasures, codigosDeLaMedida: job.measureCodes } : null,
       pausa_segundos: UPLOAD_PAUSE_S,
     },
     { headers: { 'Cache-Control': 'no-store' } },

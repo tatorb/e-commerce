@@ -56,10 +56,25 @@
       await decir(`Buscando la publicación ${trabajo.codigo}…`);
       if (!(await MRB.esperar(MRB.MENU))) return await frenar(MRB.pidePersona() ?? `La publicación ${trabajo.codigo} no aparece en tu listado de Mercado Libre.`);
       await MRB.pausa(800);
-      const numero = trabajo.codigo.replace(/^[A-Z]+/, '');
+      const sinLetras = (c) => String(c).replace(/^[A-Z]+/, '');
+      const numero = sinLetras(trabajo.codigo);
+      // Las otras publicaciones de la misma medida, según la app: sus formas de cobro.
+      const otras = (trabajo.codigosDeLaMedida ?? []).filter((c) => c !== trabajo.codigo);
+      const deLaMedida = [numero, ...otras.map(sinLetras)];
+      // Antes de fallar, busca en el listado por otra forma de cobro de la medida que no se haya probado.
+      const probarOtra = async () => {
+        const r = await pedir({ tipo: 'buscar' });
+        if (!r?.ok || !r.codigo) return false;
+        await decir(`Con ${trabajo.codigo} no se encontró la medida: se busca por ${r.codigo}, otra forma de cobro de la misma medida…`);
+        location.assign(`${location.origin}${location.pathname}?search=${encodeURIComponent(r.codigo)}`);
+        return true;
+      };
       // Lo que se ve antes de desplegar nada: tiene que ser una sola fila, la del producto.
       const arriba = [...document.querySelectorAll(MRB.MENU)].filter((b) => MRB.visible(b) && !b.closest(MRB.MEDIDA));
-      if (arriba.length === 0) return await frenar(`La publicación ${trabajo.codigo} no aparece en tu listado de Mercado Libre.`);
+      if (arriba.length === 0) {
+        if (await probarOtra()) return;
+        return await frenar(`La publicación ${trabajo.codigo} no aparece en tu listado de Mercado Libre.`);
+      }
       // Varias filas: un producto con varias opciones de venta, cada una con su menú. Se lee a
       // qué publicación lleva el «Crear video» de cada una, sin tocar nada más.
       if (arriba.length > 1) {
@@ -79,8 +94,34 @@
         if (flecha.getAttribute('aria-expanded') !== 'true') flecha.click();
         await MRB.esperar(MRB.MEDIDA, 15000);
         await MRB.pausa(800);
-        const medidas = [...document.querySelectorAll(MRB.MEDIDA)].filter((f) => f.id === trabajo.codigo || MRB.codigosDe(f).includes(numero));
-        if (medidas.length !== 1) return await frenar(`Entre las medidas del producto hay ${medidas.length} con la publicación ${trabajo.codigo}: no se sabe a cuál subirle el clip.`);
+        // Las filas llegan antes que sus códigos: se espera a que alguna los muestre.
+        for (let t = 0; t < 10000 && ![...document.querySelectorAll(MRB.MEDIDA)].some((f) => MRB.codigosDe(f).length > 0); t += 500) await MRB.pausa(500);
+        const filas = [...document.querySelectorAll(MRB.MEDIDA)];
+        let medidas = filas.filter((f) => f.id === trabajo.codigo || MRB.codigosDe(f).includes(numero));
+        // La fila de una medida no siempre lista todas sus publicaciones: vale la que tenga otra forma de cobro de la misma medida.
+        if (medidas.length === 0) medidas = filas.filter((f) => otras.includes(f.id) || MRB.codigosDe(f).some((c) => deLaMedida.includes(c)));
+        // Ningún código a la vista: se lee a qué publicación lleva el «Crear video» de cada medida, sin tocar nada más.
+        if (medidas.length === 0) {
+          const links = [];
+          for (const f of filas) {
+            const b = [...f.querySelectorAll(MRB.MENU)].find(MRB.visible);
+            const link = b ? await linkDeCrear(b) : null;
+            if (link && deLaMedida.includes(sinLetras(link.searchParams.get('item_id') ?? ''))) links.push(link);
+          }
+          if (links.length === 1) {
+            await pedir({ tipo: 'etapa', etapa: 'crear' });
+            location.assign(links[0].href);
+            return;
+          }
+        }
+        if (medidas.length !== 1) {
+          if (medidas.length === 0 && (await probarOtra())) return;
+          const vistas = filas.map((f) => `${MRB.nombreDe(f) || 'sin nombre'} (${MRB.codigosDe(f).map((c) => `#${c}`).join(', ') || 'sin códigos a la vista'})`);
+          const buscadas = otras.length > 0 ? ` ni con las otras de su medida (${otras.join(', ')})` : '';
+          return await frenar(
+            `Entre las medidas del producto hay ${medidas.length} con la publicación ${trabajo.codigo}${buscadas}: no se sabe a cuál subirle el clip. Mercado Libre mostró ${filas.length} medidas: ${vistas.join('; ') || 'ninguna'}.`,
+          );
+        }
         codigos = MRB.codigosDe(medidas[0]);
         boton = [...medidas[0].querySelectorAll(MRB.MENU)].find(MRB.visible);
         if (!boton) return await frenar('La medida no tiene su menú de opciones. Puede que Mercado Libre haya cambiado la pantalla: no se tocó nada.');
@@ -96,7 +137,7 @@
         return await frenar('El link de Crear video no lleva a la subida de videos. Puede que Mercado Libre haya cambiado la pantalla: no se tocó nada.');
       }
       // En un producto con medidas, el link tiene que ser de una publicación de esa medida.
-      if (codigos && !codigos.includes(item.replace(/^[A-Z]+/, ''))) return await frenar('El link de Crear video apunta a otra medida del producto: no se tocó nada.');
+      if (codigos && !codigos.includes(sinLetras(item)) && !deLaMedida.includes(sinLetras(item))) return await frenar('El link de Crear video apunta a otra medida del producto: no se tocó nada.');
       await pedir({ tipo: 'etapa', etapa: 'crear' });
       location.assign(destino.href);
       return;
