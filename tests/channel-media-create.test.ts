@@ -1132,7 +1132,7 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
     await saveMedia(db, { accountId, publicationId: pub.id, refs: [{ kind: 'asset', url: 'https://otra/foto.jpg', variants: ['sku:A medida:std'] }] });
     expect(await measuresCheck()).toMatchObject({ ok: true });
     info = await createChecks(db, { accountId, publicationId: pub.id });
-    expect(info.checks.find((c) => c.label === 'Fotos')).toMatchObject({ ok: false, detail: 'Hace falta al menos una foto en cada medida: 0,50 no tiene ninguna. Elegilas en Organización de multimedia.' });
+    expect(info.checks.find((c) => c.label === 'Fotos')).toMatchObject({ ok: false, detail: 'Hace falta al menos una foto propia en cada medida: 0,50 no tiene ninguna. Elegilas en Organización de multimedia, o creá solo las otras medidas (medidas en create_in_channel).' });
     await expect(createInChannel(db, { accountId, publicationId: pub.id, price: 100, quantity: 1, listingType: 'clasica', userId: null })).rejects.toThrow(
       'Fotos',
     );
@@ -1146,8 +1146,8 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
     });
     expect(info.checks.find((c) => c.label === 'Fotos')).toMatchObject({ ok: true, detail: 'STD con 1 foto y 0,50 con 1 foto.' });
     expect(info.measures).toEqual([
-      { key: 'sku:A medida:std', label: 'STD', price: null },
-      { key: 'sku:B medida:0.50', label: '0,50', price: null },
+      { key: 'sku:A medida:std', label: 'STD', price: null, notReady: [] },
+      { key: 'sku:B medida:0.50', label: '0,50', price: null, notReady: [] },
     ]);
     // La cantidad se carga en cada medida.
     await expect(
@@ -1321,7 +1321,7 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
     await withPackage(pub.id);
 
     const created = await createInChannel(db, { accountId, publicationId: pub.id, price: 45000, quantity: 3, listingType: 'premium', userId: null });
-    expect(created).toEqual({ externalId: 'MLA900', url: 'https://articulo.mercadolibre.com.ar/MLA-900', warnings: [], confirmed: true, created: [], family: null });
+    expect(created).toEqual({ externalId: 'MLA900', url: 'https://articulo.mercadolibre.com.ar/MLA-900', warnings: [], confirmed: true, created: [], family: null, skipped: [] });
     const post = calls.find((c) => c.path === '/items')!.body as Record<string, unknown>;
     expect(post).toMatchObject({
       title: 'Kit Embrague Ford Ka 1.6',
@@ -1772,6 +1772,52 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
       expect((await db.publication.findUniqueOrThrow({ where: { id: other.id } })).familyId).toBe(other.familyId);
     });
 
+    it('con medidas, crea solo las pedidas: la que no tiene fotos propias queda en la app sin publicar y se crea después', async () => {
+      process.env.DATABASE_URL ??= url;
+      const { CREATE_TOOLS } = await import('@/lib/mcp/create-tools');
+      const tool = (name: string) => CREATE_TOOLS.find((t) => t.name === name)!;
+      await db.user.create({ data: { id: 'u-medidas', name: 'Persona', email: 'medidas@example.com' } });
+      const ctx: McpContext = { db, userId: 'u-medidas', access: { isAdmin: true, permissions: {}, accountIds: [] }, baseUrl: 'https://app.ejemplo.com' };
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const run = async (name: string, args: Record<string, unknown>): Promise<any> => tool(name).run(ctx, tool(name).input.parse(args));
+      const cuenta = (await db.account.findUniqueOrThrow({ where: { id: accountId } })).slug;
+      const pub = await db.publication.create({ data: { productId, storeId, title: 'Subconjunto Peugeot 1.6 SP-413', description: 'Pistones y aros.', channelStatus: 'UNPUBLISHED' } });
+      await withPackage(pub.id);
+      // La única foto es de la STD: la 0,50 no tiene ninguna.
+      await saveMedia(db, { accountId, publicationId: pub.id, refs: [{ kind: 'edit', editId: await correctedPhoto('general.jpg'), variants: [std] }] });
+
+      // Sin elegir medidas, no se puede: cada medida dice si está lista y por qué no.
+      const all = await run('get_create_step', { cuenta, publicacion: pub.id });
+      expect(all.se_puede_crear).toBe(false);
+      expect(all.medidas).toEqual([{ medida: 'STD', estado: 'lista para crear' }, { medida: '0,50', estado: 'no se crea', motivo: 'Sin fotos.' }]);
+      expect(all.medidas_que_no_se_crean).toContain('pasá medidas: ["STD"] en create_in_channel');
+      // Eligiendo la STD, sí.
+      const only = await run('get_create_step', { cuenta, publicacion: pub.id, medidas: ['std'] });
+      expect(only.se_puede_crear).toBe(true);
+      expect(only.medidas).toEqual([
+        { medida: 'STD', estado: 'lista para crear' },
+        { medida: '0,50', estado: 'no se crea', motivo: 'Sin fotos.', queda: 'En la app sin publicar, para crearla después en la misma familia.' },
+      ]);
+      await expect(run('get_create_step', { cuenta, publicacion: pub.id, medidas: ['0,75'] })).rejects.toThrow('No hay una medida «0,75» para crear');
+
+      // La vista previa no crea nada.
+      const preview = await run('create_in_channel', { cuenta, publicacion: pub.id, tipo: 'clasica', precio: 80000, medidas: ['STD'], cantidades: [{ medida: 'STD', cantidad: 2 }], solo_mostrar: true });
+      expect(preview).toMatchObject({ solo_mostrar: true, se_crearian: [{ medida: 'STD', cantidad: 2, precio: 80000 }], medidas_sin_crear: [{ medida: '0,50', motivo: 'Sin fotos.' }] });
+      expect(calls.filter((c) => c.path === '/items')).toEqual([]);
+      expect(await db.publication.count({ where: { productId, variantKey: half } })).toBe(0);
+
+      const r = await run('create_in_channel', { cuenta, publicacion: pub.id, tipo: 'clasica', precio: 80000, medidas: ['STD'], cantidades: [{ medida: 'STD', cantidad: 2 }] });
+      expect(r).toMatchObject({ creada: true, publicaciones: [{ medida: 'STD', publicacion: 'MLA900' }], medidas_sin_crear: [{ medida: '0,50', motivo: 'Sin fotos.' }] });
+      expect(calls.filter((c) => c.path === '/items')).toHaveLength(1);
+      // La 0,50 queda en la app, en la familia, sin publicar ni archivar.
+      const other = await db.publication.findFirstOrThrow({ where: { productId, variantKey: half } });
+      expect(other).toMatchObject({ externalId: null, channelStatus: 'UNPUBLISHED', familyId: expect.any(String) });
+      // Más adelante se ve como lo que falta crear, en la familia de la STD.
+      const later = await createChecks(db, { accountId, publicationId: pub.id });
+      expect(later.measures.map((m) => m.label)).toEqual(['0,50']);
+      expect(later.published).toEqual([{ label: 'STD', externalId: 'MLA900' }]);
+    });
+
     it('si una medida no se crea, queda sin publicar en la familia y se crea después', async () => {
       // La segunda medida tiene un SKU que el canal rechaza.
       await db.productVariant.updateMany({ where: { productId, measure: '0,50' }, data: { sku: 'RECHAZAR' } });
@@ -1788,7 +1834,7 @@ describe.skipIf(!url)('fotos y publicaciones nuevas en la base', () => {
 
       // Desde cualquiera de las dos se ve lo que falta: solo la 0,50.
       const info = await createChecks(db, { accountId, publicationId: pub.id });
-      expect(info.measures).toEqual([{ key: rejected, label: '0,50', price: null }]);
+      expect(info.measures).toEqual([{ key: rejected, label: '0,50', price: null, notReady: [] }]);
       expect(info.published).toEqual([{ label: 'STD', externalId: 'MLA900' }]);
       expect(info.checks.find((c) => c.label === 'Medidas')).toMatchObject({ ok: true, detail: 'Falta crear 0,50, en la familia de STD, que ya está publicada.' });
       await db.productVariant.updateMany({ where: { productId, measure: '0,50' }, data: { sku: 'SP-414' } });

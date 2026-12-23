@@ -1,7 +1,7 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { PrismaClient } from '@/generated/prisma/client';
-import { activeUploaders, chooseApprovedClip, claimQueuedUpload, finishQueuedUpload, pendingClipUploads, queueClipUploads, uploaderSeen } from '@/lib/clip-uploads';
+import { uploaderOutdated, activeUploaders, chooseApprovedClip, claimQueuedUpload, finishQueuedUpload, pendingClipUploads, queueClipUploads, uploaderSeen } from '@/lib/clip-uploads';
 import { measuresOf } from '@/lib/media';
 import { findVideoMeasures, setVideoMeasure } from '@/lib/video-measure';
 import { markClipUploaded } from '@/lib/videos';
@@ -60,6 +60,11 @@ describe.skipIf(!url)('un video por medida', () => {
     const other = await approved('DJI_0073_D.MP4');
     await findVideoMeasures(db, productId);
     expect((await db.productVideo.findUniqueOrThrow({ where: { id: other.clip.id } })).variantKey).toBeNull();
+  });
+
+  it('una extensión más vieja que la 0.6.0, o sin versión, no toma la cola', () => {
+    expect(['0.5.0', '0.5.9', '', null, 'x'].map((v) => uploaderOutdated(v))).toEqual([true, true, true, true, true]);
+    expect(['0.6.0', '0.6.1', '0.10.0', '1.0'].map((v) => uploaderOutdated(v))).toEqual([false, false, false, false]);
   });
 
   it('con un solo video aprobado va en todas las medidas; al aprobar el de otra, cada uno queda en la suya', async () => {

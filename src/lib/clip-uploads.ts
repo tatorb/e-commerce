@@ -223,6 +223,21 @@ export const UPLOAD_MAX_ATTEMPTS = 3;
 const UPLOAD_LEASE_MS = 15 * 60_000;
 // La pausa entre una subida y la siguiente: de a una y sin apuro.
 export const UPLOAD_PAUSE_S = 120;
+// La versión más vieja de la extensión que sabe subir un clip a una medida buscándola por sus formas de cobro.
+// A una más vieja no se le entrega la cola: fallaría donde la nueva no.
+export const UPLOADER_MIN_VERSION = '0.6.0';
+
+/** Si esa versión de la extensión es más vieja que la que hace falta. Sin versión, también. */
+export function uploaderOutdated(version: string | null | undefined): boolean {
+  const parts = (v: string) => v.split('.').map((n) => Number.parseInt(n, 10) || 0);
+  if (!version || !/^\d+(\.\d+)*$/.test(version.trim())) return true;
+  const [a, b] = [parts(version.trim()), parts(UPLOADER_MIN_VERSION)];
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) < (b[i] ?? 0);
+  }
+  return false;
+}
+
 // Una extensión que no pregunta hace más que esto no está atendiendo la cola.
 const UPLOADER_ALIVE_MS = 5 * 60_000;
 

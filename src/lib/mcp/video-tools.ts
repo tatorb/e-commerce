@@ -20,7 +20,7 @@ import { formatSeconds } from '@/domain/videos';
 import { ConnectError } from '@/channels/connect-types';
 import { askClips, readClipsAnswer } from '@/channels/mercadolibre/clips-api';
 import { withAccessToken } from '@/lib/connections';
-import { activeUploaders, offerApprovedClips, pendingClipUploads, queueClipUploads, UPLOAD_PAUSE_S } from '@/lib/clip-uploads';
+import { activeUploaders, offerApprovedClips, pendingClipUploads, queueClipUploads, UPLOAD_PAUSE_S, UPLOADER_MIN_VERSION, uploaderOutdated } from '@/lib/clip-uploads';
 import { CryptoError } from '@/lib/crypto';
 import { DriveError, trashFile, withDriveToken } from '@/lib/drive';
 import { workerState } from '@/lib/image-worker';
@@ -681,9 +681,19 @@ const measureTool = defineTool({
 // Quién está atendiendo la cola, en palabras: sin una extensión con la cola prendida, nada se sube solo.
 async function uploadersText(ctx: McpContext): Promise<string> {
   const alive = await activeUploaders(ctx.db);
-  return alive.length > 0
-    ? `La extensión de Chrome de ${alive.map((u) => u.name).join(', ')} está atendiendo la cola: sube de a un clip, con una pausa de unos ${Math.round(UPLOAD_PAUSE_S / 60)} minutos entre uno y otro.`
-    : 'Ninguna extensión está atendiendo la cola ahora. Para que se suban, alguien tiene que tener Chrome abierto, con la sesión de la app y la de Mercado Libre, la extensión de Studio MRB instalada y «Subir sola la cola» prendido en Por subir.';
+  if (alive.length === 0) {
+    return 'Ninguna extensión está atendiendo la cola ahora. Para que se suban, alguien tiene que tener Chrome abierto, con la sesión de la app y la de Mercado Libre, la extensión de Studio MRB instalada y «Subir sola la cola» prendido en Por subir.';
+  }
+  const who = (u: (typeof alive)[number]) => `${u.name} (versión ${u.version ?? 'sin informar'})`;
+  const current = alive.filter((u) => !uploaderOutdated(u.version));
+  const old = alive.filter((u) => uploaderOutdated(u.version));
+  const oldText =
+    old.length > 0
+      ? ` La extensión de ${old.map(who).join(', ')} es más vieja que la ${UPLOADER_MIN_VERSION}: la app no le entrega la cola hasta que se actualice. Si es la misma persona, puede tener dos copias de la extensión instaladas o un Chrome abierto en otra computadora.`
+      : '';
+  return current.length > 0
+    ? `La extensión de Chrome de ${current.map(who).join(', ')} está atendiendo la cola: sube de a un clip, con una pausa de unos ${Math.round(UPLOAD_PAUSE_S / 60)} minutos entre uno y otro.${oldText}`
+    : `Ninguna extensión al día está atendiendo la cola.${oldText}`;
 }
 
 const queueUploadsTool = defineTool({

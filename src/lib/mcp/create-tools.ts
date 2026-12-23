@@ -43,20 +43,47 @@ const shapeOut = (info: CreateInfo) => {
   };
 };
 
+const measuresArg = z
+  .array(z.string().min(1).max(200))
+  .min(1)
+  .max(50)
+  .optional()
+  .describe('Con varias medidas: las que se crean, por su nombre en get_create_step, por ejemplo ["STD"] o ["+0,50"]. Las demás quedan en la app sin publicar, sin archivar, para crearlas después en la misma familia. Sin mandarlo, todas.');
+
+/** Cada medida que falta crear: si entra en esta creación y si está lista, con el motivo. */
+const measuresOut = (info: CreateInfo) => [
+  ...info.measures.map((m) => ({
+    medida: m.label,
+    estado: m.notReady.length === 0 ? 'lista para crear' : 'no se crea',
+    ...(m.notReady.length > 0 ? { motivo: m.notReady.join(' ') } : {}),
+    ...(m.price !== null ? { precio_propio: m.price } : {}),
+    ...(info.stock ? { stock: info.stock.quantities[m.key] ?? null } : {}),
+  })),
+  ...info.skipped.map((m) => ({
+    medida: m.label,
+    estado: 'no se crea',
+    motivo: m.notReady.join(' ') || 'No se pidió en medidas.',
+    ...(info.stock ? { stock: info.stock.quantities[m.key] ?? null } : {}),
+    queda: 'En la app sin publicar, para crearla después en la misma familia.',
+  })),
+];
+
 const getCreateStep = defineTool({
   name: 'get_create_step',
   section: 'subir',
   title: 'Ver qué falta para crear en el canal',
   description:
-    'Muestra lo mismo que la tarjeta "Crear en el canal" del paso Publicación, para una publicación que todavía no está publicada en el canal: qué está listo y qué falta (título, categoría, datos obligatorios, fotos de cada medida, medidas, descripción, garantía), las medidas que se van a crear (con varias medidas, una publicación por medida, en la misma familia), el precio guardado en el paso Precio, el stock de cada medida y los tipos de publicación que acepta el canal. Con medidas, familia_en_el_canal dice con qué nombre de característica de variante, qué family_name y qué valor va cada medida: si la familia ya tiene medidas publicadas, se leen de Mercado Libre y van iguales («Medida» o «Medidas»), con el valor escrito como el de las publicadas (al lado de «0.50» va «0.25», al lado de «0,50» va «0,25» y al lado de «-060» va «-030»): valores trae en valor_que_se_manda el valor final de cada medida, porque con otro nombre queda suelta, sin selector de medida; «Medida» y el título solo en una familia nueva. Alcanza con una foto en cada medida (sin medidas, en la publicación). Tampoco pueden ser más que las que acepta la categoría en el canal, que se lee de Mercado Libre (por ejemplo 12 en Kits de Filtros): si se pasa, el renglón Fotos queda no listo con «La categoría acepta X fotos y tiene Y» y no se puede crear hasta sacar las que sobran. La regla de fotos del Estándar solo suma al puntaje: no frena la creación. Usala antes de create_in_channel.',
-  input: z.object({ cuenta: accountArg, publicacion: publicationArg }),
+    'Muestra lo mismo que la tarjeta "Crear en el canal" del paso Publicación, para una publicación que todavía no está publicada en el canal: qué está listo y qué falta (título, categoría, datos obligatorios, fotos de cada medida, medidas, descripción, garantía), las medidas que se van a crear (con varias medidas, una publicación por medida, en la misma familia), el precio guardado en el paso Precio, el stock de cada medida y los tipos de publicación que acepta el canal. Con medidas, familia_en_el_canal dice con qué nombre de característica de variante, qué family_name y qué valor va cada medida: si la familia ya tiene medidas publicadas, se leen de Mercado Libre y van iguales («Medida» o «Medidas»), con el valor escrito como el de las publicadas (al lado de «0.50» va «0.25», al lado de «0,50» va «0,25» y al lado de «-060» va «-030»): valores trae en valor_que_se_manda el valor final de cada medida, porque con otro nombre queda suelta, sin selector de medida; «Medida» y el título solo en una familia nueva. Alcanza con una foto en cada medida (sin medidas, en la publicación). Tampoco pueden ser más que las que acepta la categoría en el canal, que se lee de Mercado Libre (por ejemplo 12 en Kits de Filtros): si se pasa, el renglón Fotos queda no listo con «La categoría acepta X fotos y tiene Y» y no se puede crear hasta sacar las que sobran. La regla de fotos del Estándar solo suma al puntaje: no frena la creación. Usala antes de create_in_channel. Con varias medidas, cada una dice su estado: «lista para crear» o «no se crea», con el motivo (sin stock para una unidad de venta, o sin fotos propias porque solo tiene la imagen con texto). Una medida que solo tiene la imagen con texto no cuenta como lista en Fotos. Con medidas, revisa solo esas, como las va a crear create_in_channel.',
+  input: z.object({ cuenta: accountArg, publicacion: publicationArg, medidas: measuresArg }),
   readOnly: true,
   run: async (ctx, args) => {
     const account = await resolveAccount(ctx, args.cuenta);
     const id = await resolvePublication(ctx, account.id, args.publicacion);
     try {
-      const info = await createChecks(ctx.db, { accountId: account.id, publicationId: id });
+      const info = await createChecks(ctx.db, { accountId: account.id, publicationId: id, measures: args.medidas });
       const missing = info.checks.filter((c) => c.blocking && !c.ok);
+      const notReady = info.measures.filter((m) => m.notReady.length > 0);
+      const ready = info.measures.filter((m) => m.notReady.length === 0);
       return {
         canal: info.channelName,
         se_puede_crear: info.ready,
@@ -64,11 +91,12 @@ const getCreateStep = defineTool({
         revision: info.checks.map((c) => ({ dato: c.label, listo: c.ok, detalle: c.detail, ...(c.blocking ? {} : { se_puede_crear_sin_esto: true }) })),
         ...(info.measures.length > 0
           ? {
-              medidas: info.measures.map((m) => ({
-                medida: m.label,
-                ...(m.price !== null ? { precio_propio: m.price } : {}),
-                ...(info.stock ? { stock: info.stock.quantities[m.key] ?? null } : {}),
-              })),
+              medidas: measuresOut(info),
+              ...(notReady.length > 0
+                ? {
+                    medidas_que_no_se_crean: `${notReady.map((m) => `${m.label}: ${m.notReady.join(' ')}`).join(' ')} ${ready.length > 0 ? `Para crear solo ${ready.map((m) => m.label).join(', ')}, pasá medidas: ${JSON.stringify(ready.map((m) => m.label))} en create_in_channel.` : 'Ninguna medida está lista para crear.'}`,
+                  }
+                : {}),
             }
           : info.stock
             ? { stock: info.stock.quantity }
@@ -91,7 +119,7 @@ const createInChannelTool = defineTool({
   section: 'subir',
   title: 'Crear la publicación en el canal',
   description:
-    'Crea en el canal una publicación que todavía no está publicada, como el botón "Crear en el canal" del paso Publicación: con el título, la descripción, la categoría, los datos de catálogo y las fotos que tiene en la app. Si el producto tiene varias medidas, crea una publicación por medida, todas en la misma familia, cada una con su SKU, su cantidad y sus fotos; la que tiene precio propio va con el suyo. Alcanza con una foto en cada medida. Antes, mirá con get_create_step que no falte nada. El precio, sin mandarlo, es el guardado en el paso Precio. La cantidad, sin mandarla, es el stock del producto (de cada medida); si el producto no lleva stock en la app, pasala. Al crearla, la app carga el código del canal de cada medida y sube el stock. En una familia que ya tiene medidas publicadas usa el mismo nombre de característica de variante, el mismo family_name y el mismo formato de valor que ellas (lo muestra get_create_step), y después de crear vuelve a leer el canal: familia_en_el_canal dice si quedó con las otras medidas, y si no, avisos lo dice. Devuelve el código y el link de cada una, o el motivo exacto si el canal no la aceptó. Crea la publicación de verdad en el canal: antes, mostrale a la persona el título, las medidas, el precio, la cantidad de cada medida y el tipo de publicación, y esperá que confirme. Con tipo premium, forma_de_cobro dice cuántas cuotas sin interés lleva: se ponen al crearla y el precio, sin mandarlo, es el de esas cuotas.',
+    'Crea en el canal una publicación que todavía no está publicada, como el botón "Crear en el canal" del paso Publicación: con el título, la descripción, la categoría, los datos de catálogo y las fotos que tiene en la app. Si el producto tiene varias medidas, crea una publicación por medida, todas en la misma familia, cada una con su SKU, su cantidad y sus fotos; la que tiene precio propio va con el suyo. Alcanza con una foto en cada medida. Antes, mirá con get_create_step que no falte nada. El precio, sin mandarlo, es el guardado en el paso Precio. La cantidad, sin mandarla, es el stock del producto (de cada medida); si el producto no lleva stock en la app, pasala. Al crearla, la app carga el código del canal de cada medida y sube el stock. En una familia que ya tiene medidas publicadas usa el mismo nombre de característica de variante, el mismo family_name y el mismo formato de valor que ellas (lo muestra get_create_step), y después de crear vuelve a leer el canal: familia_en_el_canal dice si quedó con las otras medidas, y si no, avisos lo dice. Devuelve el código y el link de cada una, o el motivo exacto si el canal no la aceptó. Crea la publicación de verdad en el canal: antes, mostrale a la persona el título, las medidas, el precio, la cantidad de cada medida y el tipo de publicación, y esperá que confirme. Con tipo premium, forma_de_cobro dice cuántas cuotas sin interés lleva: se ponen al crearla y el precio, sin mandarlo, es el de esas cuotas. Con medidas crea solo esas: las demás quedan en la app sin publicar, sin archivar, y se crean después en la misma familia llamando de nuevo; el resultado las lista en medidas_sin_crear con el motivo. Regla de los productos nuevos: no se sube la medida sin stock para una unidad de venta ni la que no tiene fotos propias. Con solo_mostrar no crea nada y muestra qué se crearía.',
   input: z.object({
     cuenta: accountArg,
     publicacion: publicationArg,
@@ -112,6 +140,8 @@ const createInChannelTool = defineTool({
       .max(50)
       .optional()
       .describe('Con varias medidas: la cantidad de cada una, por su medida en get_create_step. Las que no mandes van con su stock.'),
+    medidas: measuresArg,
+    solo_mostrar: z.boolean().optional().describe('true = no crea nada: muestra qué medidas se crearían, con qué cantidad y precio, y cuáles quedan sin crear y por qué. false (así viene) = crea.'),
   }),
   readOnly: false,
   destructive: true,
@@ -119,7 +149,7 @@ const createInChannelTool = defineTool({
     const account = await resolveAccount(ctx, args.cuenta);
     const id = await resolvePublication(ctx, account.id, args.publicacion);
     try {
-      const info = await createChecks(ctx.db, { accountId: account.id, publicationId: id });
+      const info = await createChecks(ctx.db, { accountId: account.id, publicationId: id, measures: args.medidas });
       if (info.blocked) throw new McpToolError(info.blocked);
       const missing = info.checks.filter((c) => c.blocking && !c.ok);
       if (missing.length > 0) throw new McpToolError(`Todavía no se puede crear: ${missing.map((c) => `${c.label}: ${c.detail}`).join(' ')}`);
@@ -163,7 +193,22 @@ const createInChannelTool = defineTool({
         if (short.length > 0) throw new McpToolError(`Falta la cantidad de ${short.join(', ')}${info.stock ? ', que no tiene stock' : ''}: pasala en cantidades.`);
       }
 
-      const created = await createInChannel(ctx.db, { accountId: account.id, publicationId: id, price, quantity, quantities, listingType: type.value, plan, userId: ctx.userId });
+      const left = info.skipped.map((m) => ({ medida: m.label, motivo: m.notReady.join(' ') || 'No se pidió en medidas.', queda: 'En la app sin publicar, para crearla después en la misma familia.' }));
+      if (args.solo_mostrar === true) {
+        return {
+          solo_mostrar: true,
+          mensaje: 'No se creó nada.',
+          tipo: type.label,
+          precio: price,
+          se_crearian:
+            info.measures.length > 0
+              ? info.measures.map((m) => ({ medida: m.label, cantidad: quantities![m.key], precio: m.price ?? price, ...(m.notReady.length > 0 ? { ojo: m.notReady.join(' ') } : {}) }))
+              : [{ cantidad: quantity, precio: price }],
+          ...(left.length > 0 ? { medidas_sin_crear: left } : {}),
+          ...shapeOut(info),
+        };
+      }
+      const created = await createInChannel(ctx.db, { accountId: account.id, publicationId: id, price, quantity, quantities, listingType: type.value, plan, userId: ctx.userId, measures: args.medidas });
       // Como el botón: si el producto lleva stock en la app, queda con ese, en cada medida de la familia.
       const members = await familyMemberIds(ctx.db, id);
       await syncStock(ctx.db, { publicationIds: members, userId: ctx.userId, note: 'Al crearla, con el stock del producto.' }).catch((e) =>
@@ -183,6 +228,7 @@ const createInChannelTool = defineTool({
         precio: price,
         publicaciones: items,
         ...(info.measures.length > 0 && notCreated.length > 0 ? { no_se_crearon: notCreated } : {}),
+        ...(created.skipped.length > 0 ? { medidas_sin_crear: created.skipped.map((m) => ({ medida: m.label, motivo: m.why === 'No se pidió crearla.' ? 'No se pidió en medidas.' : m.why, queda: 'En la app sin publicar, para crearla después en la misma familia.' })) } : {}),
         confirmado_en_el_canal: created.confirmed,
         ...(created.family
           ? {

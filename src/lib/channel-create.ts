@@ -164,6 +164,23 @@ function targetsOf(p: Loaded, onlyOwn = false): { byMeasure: boolean; targets: T
   return { byMeasure: true, targets, published, unknown: targets.filter((t) => t.key.startsWith('id:')).length };
 }
 
+const sameLabel = (a: string, b: string) => a.trim().toLowerCase().replace(/\s+/g, ' ') === b.trim().toLowerCase().replace(/\s+/g, ' ');
+
+/** De lo que falta crear, solo las medidas pedidas, por su nombre o por su medida ("STD", "+0,50"). Sin pedir, todas. */
+function pickMeasures(targets: Target[], asked: string[] | null | undefined): Target[] {
+  const wanted = (asked ?? []).map((m) => m.trim()).filter(Boolean);
+  if (wanted.length === 0) return targets;
+  const match = (t: Target, m: string) => sameLabel(t.label, m) || (measureText(t.measure) !== null && measureText(t.measure) === measureText(m));
+  const unknown = wanted.filter((m) => !targets.some((t) => match(t, m)));
+  if (unknown.length > 0) {
+    throw new CreateError(`No hay una medida ${unknown.map((m) => `«${m}»`).join(', ')} para crear. ${targets.length > 0 ? `Las que faltan crear son ${names(targets.map((t) => t.label))}.` : 'No falta crear ninguna.'}`);
+  }
+  return targets.filter((t) => wanted.some((m) => match(t, m)));
+}
+
+/** Las fotos propias de la medida: las imágenes con texto no cuentan. */
+const ownPhotos = (t: Target) => t.media.filter((r) => r.kind !== 'text').length;
+
 /** Si las medidas se pueden crear: cada una con su medida cargada, sin repetir, y con fotos. */
 function measuresCheck(measures: Measure[], targets: Target[], published: { label: string }[], unknown: number): CreateCheck {
   const unnamed = measures.filter((m) => !measureText(m.measure)).map((m) => m.label);
@@ -293,12 +310,38 @@ async function familyShape(db: Db, p: Loaded, targets: Target[], publisher: Chan
 /** Qué está listo y qué falta para crear la publicación en el canal. Con varias medidas, una por medida. */
 // recreate: la crea el flujo de recrear el producto en otra categoría (src/lib/recreate.ts), que finaliza
 // las viejas al final: que estén en otra categoría solo se avisa.
-export async function createChecks(db: Db, args: { accountId: string; publicationId: string; recreate?: boolean; familyRefId?: string | null }) {
+export async function createChecks(db: Db, args: { accountId: string; publicationId: string; recreate?: boolean; familyRefId?: string | null; measures?: string[] | null }) {
   const minPhotos = MIN_CREATE_PHOTOS;
   const p = await load(db, args.accountId, args.publicationId);
   const channelName = getChannelAdapter(p.store.channel.kind, p.store.channel.name).name;
   const publisher = getChannelPublisher(p.store.channel.kind);
-  const { byMeasure, targets, published, unknown } = targetsOf(p, soleMeasure(p, args.recreate));
+  const { byMeasure, targets: allTargets, published, unknown } = targetsOf(p, soleMeasure(p, args.recreate));
+  // Con medidas pedidas, se crean solo esas: las demás quedan en la app sin publicar, para crearlas después en la misma familia.
+  const targets = byMeasure ? pickMeasures(allTargets, args.measures) : allTargets;
+
+  // Si el producto lleva stock en la app, la cantidad para empezar sale de ahí.
+  const product = await db.product.findUnique({ where: { id: p.product.id }, select: SOURCE_SELECT });
+  // Con unidades por venta, la cantidad es lo que alcanza el stock: cada medida con las suyas.
+  const unitRows = await db.publication.findMany({ where: { id: { in: [p.id, ...allTargets.flatMap((t) => (t.id ? [t.id] : []))] } }, select: { id: true, unitsPerSale: true } });
+  const unitsById = new Map(unitRows.map((r) => [r.id, r.unitsPerSale]));
+  const own = unitsById.get(p.id) ?? 1;
+  const source = product ? sourceOf(product, own) : null;
+  const stock =
+    source && product && isManaged(source)
+      ? {
+          quantity: available(source, null),
+          quantities: Object.fromEntries(allTargets.map((t) => [t.key, available(sourceOf(product, (t.id ? unitsById.get(t.id) : null) ?? own), { sku: t.sku, measure: t.measure })])),
+        }
+      : null;
+  // La regla de los productos nuevos: no se sube la medida que no tiene stock para una unidad de venta, ni la que no
+  // tiene fotos propias. Al recrear en otra categoría no aplica: esa medida ya estaba publicada.
+  const notReady = (t: Target): string[] =>
+    !byMeasure || args.recreate
+      ? []
+      : [
+          ...(stock && (stock.quantities[t.key] ?? 0) < 1 ? ['Sin stock para una unidad de venta.'] : []),
+          ...(ownPhotos(t) === 0 ? [t.media.length > 0 ? 'Sin fotos propias: solo tiene la imagen con texto.' : 'Sin fotos.'] : []),
+        ];
   const blocked =
     targets.length === 0
       ? p.family
@@ -391,8 +434,10 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
   if (pack.warning) checks.push({ label: 'Paquete', ok: false, detail: pack.warning, blocking: false });
 
   // Para crear hace falta al menos una foto en cada medida.
-  const short = targets.filter((t) => t.media.length < minPhotos);
-  const shortText = (t: Target) => (t.media.length ? `${t.label} tiene ${fotos(t.media.length)}` : `${t.label} no tiene ninguna`);
+  // Con medidas, la imagen con texto sola no alcanza: hace falta una foto propia.
+  const textOnly = (t: Target) => byMeasure && !args.recreate && t.media.length > 0 && ownPhotos(t) === 0;
+  const short = targets.filter((t) => t.media.length < minPhotos || textOnly(t));
+  const shortText = (t: Target) => (textOnly(t) ? `${t.label} solo tiene la imagen con texto` : t.media.length ? `${t.label} tiene ${fotos(t.media.length)}` : `${t.label} no tiene ninguna`);
   // Y no más de las que acepta la categoría en el canal: con más, el canal rechaza la creación.
   const maxPhotos = category ? await maxPicturesOf(db, { storeId: p.store.id, kind: p.store.channel.kind, categoryId: category.id }) : null;
   const over = targets.filter((t) => overPictureLimit(maxPhotos, t.media.length) !== null);
@@ -410,7 +455,7 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
             ? `${fotos(targets[0].media.length)}.`
             : 'Hace falta al menos una foto: elegila en Organización de multimedia.'
           : short.length > 0
-            ? `Hace falta al menos una foto en cada medida: ${names(short.map(shortText))}. Elegilas en Organización de multimedia.`
+            ? `Hace falta al menos una foto propia en cada medida: ${names(short.map(shortText))}. Elegilas en Organización de multimedia${targets.length > short.length ? ', o creá solo las otras medidas (medidas en create_in_channel)' : ''}.`
             : `${names(targets.map((t) => `${t.label} con ${fotos(t.media.length)}`))}.`,
     blocking: true,
   });
@@ -434,21 +479,6 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
     blocking: false,
   });
 
-  // Si el producto lleva stock en la app, la cantidad para empezar sale de ahí.
-  const product = await db.product.findUnique({ where: { id: p.product.id }, select: SOURCE_SELECT });
-  // Con unidades por venta, la cantidad es lo que alcanza el stock: cada medida con las suyas.
-  const unitRows = await db.publication.findMany({ where: { id: { in: [p.id, ...targets.flatMap((t) => (t.id ? [t.id] : []))] } }, select: { id: true, unitsPerSale: true } });
-  const unitsById = new Map(unitRows.map((r) => [r.id, r.unitsPerSale]));
-  const own = unitsById.get(p.id) ?? 1;
-  const source = product ? sourceOf(product, own) : null;
-  const stock =
-    source && product && isManaged(source)
-      ? {
-          quantity: available(source, null),
-          quantities: Object.fromEntries(targets.map((t) => [t.key, available(sourceOf(product, (t.id ? unitsById.get(t.id) : null) ?? own), { sku: t.sku, measure: t.measure })])),
-        }
-      : null;
-
   return {
     channelName,
     blocked,
@@ -459,7 +489,9 @@ export async function createChecks(db: Db, args: { accountId: string; publicatio
     categoryId: category?.id ?? null,
     price: p.price === null ? null : Number(p.price),
     // Con varias medidas, la cantidad se carga en cada una; el precio es el de la familia, salvo la que tiene el suyo.
-    measures: byMeasure ? targets.map((t) => ({ key: t.key, label: t.label, price: t.ownPrice })) : [],
+    measures: byMeasure ? targets.map((t) => ({ key: t.key, label: t.label, price: t.ownPrice, notReady: notReady(t) })) : [],
+    // Las medidas que faltan crear y no entran en esta creación, porque no se pidieron: quedan en la app sin publicar.
+    skipped: byMeasure ? allTargets.filter((t) => !targets.includes(t)).map((t) => ({ key: t.key, label: t.label, notReady: notReady(t) })) : [],
     // Las medidas de la familia que ya están publicadas.
     published,
     stock,
@@ -488,8 +520,12 @@ type CreateArgs = {
   plan?: number;
   // La publicación de otra medida a cuya familia del canal hay que sumarla: se usan su característica y su nombre de familia.
   familyRefId?: string | null;
+  // Con varias medidas: solo estas. Las demás quedan en la app sin publicar. Sin mandar, todas.
+  measures?: string[] | null;
 };
 type Created = {
+  // Las medidas que quedaron sin crear porque no se pidieron, con el motivo si no estaban listas.
+  skipped: { label: string; why: string }[];
   // Los vehículos que quedaron cargados en el canal, si la ficha tiene compatibilidades.
   compatibilities?: CompatibilitiesOnCreate;
   // La primera que se creó.
@@ -550,7 +586,9 @@ async function create(db: Db, args: CreateArgs, info: CreateInfo): Promise<Creat
     await applyPendingCatalog(db, p.product.id);
     p = await load(db, args.accountId, args.publicationId);
   }
-  const { byMeasure, targets } = targetsOf(p, soleMeasure(p, args.recreate));
+  const found = targetsOf(p, soleMeasure(p, args.recreate));
+  const byMeasure = found.byMeasure;
+  const targets = byMeasure ? pickMeasures(found.targets, args.measures) : found.targets;
   if (targets.some((t) => t.id === null) || (byMeasure && targets.some((t) => !info.measures.some((m) => m.key === t.key)))) {
     throw new CreateError('Las medidas cambiaron mientras tanto. Recargá la página.');
   }
@@ -771,6 +809,7 @@ async function create(db: Db, args: CreateArgs, info: CreateInfo): Promise<Creat
   const first = done[0].c;
   return {
     family,
+    skipped: info.skipped.map((m) => ({ label: m.label, why: m.notReady.join(' ') || 'No se pidió crearla.' })),
     ...(compatibilities && compatibilities.fichaLines > 0 ? { compatibilities } : {}),
     externalId: first.externalId,
     url: first.url,

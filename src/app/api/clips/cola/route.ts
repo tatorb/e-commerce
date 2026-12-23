@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { can } from '@/domain/access';
 import { getCurrentUser } from '@/lib/auth/session';
-import { claimQueuedUpload, finishQueuedUpload, UPLOAD_PAUSE_S, uploaderSeen } from '@/lib/clip-uploads';
+import { claimQueuedUpload, finishQueuedUpload, UPLOAD_PAUSE_S, UPLOADER_MIN_VERSION, uploaderOutdated, uploaderSeen } from '@/lib/clip-uploads';
 import { prisma } from '@/lib/db';
 import { visibleAccounts } from '@/lib/queries/accounts';
 
@@ -28,6 +28,10 @@ export async function GET(req: Request) {
   await uploaderSeen(prisma, { userId: user.id, version: params.get('version'), auto });
   // Con la cola apagada solo avisa que está: no toma nada.
   if (!auto) return NextResponse.json({ trabajo: null, pausa_segundos: UPLOAD_PAUSE_S }, { headers: { 'Cache-Control': 'no-store' } });
+  // Una extensión vieja no toma la cola: queda para la que está al día.
+  if (uploaderOutdated(params.get('version'))) {
+    return NextResponse.json({ trabajo: null, pausa_segundos: UPLOAD_PAUSE_S, actualizar: `Esta extensión es más vieja que la ${UPLOADER_MIN_VERSION}: actualizala para que suba la cola.` }, { headers: { 'Cache-Control': 'no-store' } });
+  }
   const accounts = await visibleAccounts(user.access);
   const job = await claimQueuedUpload(prisma, accounts.map((a) => ({ id: a.id, slug: a.slug })));
   return NextResponse.json(
