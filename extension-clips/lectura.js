@@ -20,7 +20,7 @@
   const persona = MRB.pidePersona();
   if (persona) {
     cartel.style.background = '#991b1b';
-    cartel.textContent = 'Studio MRB · Mercado Libre pide verificar que hay una persona. La lectura se frenó: resolvelo acá y pedila de nuevo.';
+    cartel.textContent = 'Studio MRB · Mercado Libre pide verificar que hay una persona. La lectura quedó en pausa: resolvelo acá y sigue sola desde donde quedó.';
     return pedir({ tipo: 'pagina', captcha: true, url: location.href });
   }
   // El HTML como llega del servidor, que es el que la app sabe leer. Si no se puede pedir de nuevo, el de la pantalla.

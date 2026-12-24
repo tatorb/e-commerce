@@ -38,7 +38,8 @@ Cuando Mercado Libre le muestra su página anti robots al servidor de la app, la
 2. La extensión le pregunta a la app cada minuto, y también al abrir la app, si hay una lectura pedida. No hay nada que prender.
 3. Abre una ventana aparte, que no te saca el foco, y va a cada página que le dice la app: la de resultados, la de cada publicación y la de sus preguntas. Espera de 2 a 3 segundos entre una y otra.
 4. De cada página le manda a la app el HTML, tal cual. La app lo lee y arma el resultado, con el mismo formato de siempre.
-5. Al terminar cierra la ventana. Si aparece un captcha o Mercado Libre pide verificar la identidad, se frena, avisa a la app y deja la ventana abierta para que lo resuelvas. Después hay que pedir la lectura de nuevo.
+5. Entre una página y la siguiente espera de 4 a 9 segundos, y entre una búsqueda y la otra descansa 1 o 2 minutos, para no parecer un robot.
+6. Al terminar cierra la ventana. Si aparece un captcha o Mercado Libre pide verificar la identidad, la lectura queda en pausa con lo leído guardado y la ventana abierta: cuando lo resolvés ahí, sigue sola desde donde quedó, sin pedirla de nuevo. Si cerrás la ventana, la extensión la retoma a los 10 minutos.
 
 Solo abre páginas públicas de Mercado Libre, las que le dice la app, y solo las lee: no toca ni carga nada.
 

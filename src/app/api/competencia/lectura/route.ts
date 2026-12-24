@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { can } from '@/domain/access';
 import { getCurrentUser } from '@/lib/auth/session';
-import { claimCompetitorRead, CompetitorReadError, READ_PAUSE_MS, receiveCompetitorPage } from '@/lib/competitor-read';
+import { claimCompetitorRead, CompetitorReadError, pauseBefore, READ_PAUSE_MS, receiveCompetitorPage, type ReadStep } from '@/lib/competitor-read';
 import { prisma } from '@/lib/db';
 import { visibleAccounts } from '@/lib/queries/accounts';
 
@@ -24,7 +24,8 @@ async function reader() {
   return can(user.access, ['pipeline', 'productos'], 'write') ? user : null;
 }
 
-const stepOut = (id: string, step: { key: string; kind: string; url: string }) => ({ lectura: id, paso: { clave: step.key, tipo: step.kind, url: step.url }, pausa_ms: READ_PAUSE_MS });
+// La pausa antes de abrir cada página la decide la app: corta entre páginas, larga entre una búsqueda y la otra.
+const stepOut = (id: string, step: ReadStep) => ({ lectura: id, paso: { clave: step.key, tipo: step.kind, url: step.url }, pausa_ms: pauseBefore(step) });
 
 export async function GET() {
   const user = await reader();
@@ -55,7 +56,8 @@ export async function POST(req: Request) {
       captcha: body.captcha === true,
       error: typeof body.error === 'string' ? body.error : null,
     });
-    return NextResponse.json(r.step ? stepOut(body.lectura, r.step) : { lectura: body.lectura, paso: null, terminada: r.done, frenada: r.stopped }, { headers });
+    // en_pausa: apareció un captcha. La lectura no se pierde: cuando la persona lo resuelve, la extensión manda esa misma página y sigue.
+    return NextResponse.json(r.step ? stepOut(body.lectura, r.step) : { lectura: body.lectura, paso: null, terminada: r.done, frenada: r.stopped, en_pausa: r.paused === true }, { headers });
   } catch (e) {
     if (e instanceof CompetitorReadError) return none(404, e.message);
     throw e;

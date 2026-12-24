@@ -1,5 +1,6 @@
 import { closePendingPass } from '@/lib/recreate';
 import { heldMeasuresPass } from '@/lib/held-measures';
+import { dropOldReadPages } from '@/lib/competitor-read';
 import { closeSettledBranchTasks } from '@/lib/sale-branch';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
@@ -136,6 +137,8 @@ export async function GET(request: Request) {
     console.error('No se pudieron reintentar las publicaciones por finalizar.', e);
     return { closed: 0, still: 0 };
   });
+  // Las páginas guardadas de las lecturas de competencia se borran solas a las dos semanas.
+  await dropOldReadPages(prisma).catch(() => 0);
   // Las medidas que quedaron sin publicar a propósito: si ya tienen stock y fotos, sale la tarea para publicarlas.
   await heldMeasuresPass(prisma, { budgetMs: budget(CLOSE_BUDGET_MS) }).catch((e) => console.error('No se pudieron revisar las medidas sin publicar pendientes.', e instanceof Error ? e.message : e));
   // Las notificaciones que no salieron al instante, las de las tareas y el resumen del día.

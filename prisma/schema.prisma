@@ -3587,9 +3587,31 @@ model CompetitorRead {
   lastStepAt  DateTime?
   finishedAt  DateTime?
   createdAt   DateTime  @default(now())
+  pages       CompetitorReadPage[]
 
   @@index([accountId, status, createdAt])
   @@map("competitor_reads")
+}
+
+// El HTML de algunas páginas de una lectura de competencia, como llegó: para
+// entender qué leyó la app y armar pruebas cuando un lector falla. Pocas por
+// lectura, y se borran solas a los 14 días.
+model CompetitorReadPage {
+  id        String         @id @default(cuid())
+  readId    String
+  read      CompetitorRead @relation(fields: [readId], references: [id], onDelete: Cascade)
+  // El paso: "0:search", "0:item:MLA123", "0:questions:MLA123".
+  key       String
+  kind      String
+  url       String?
+  // Por qué se guardó, si fue porque algo no se pudo leer.
+  note      String?
+  html      String
+  createdAt DateTime       @default(now())
+
+  @@unique([readId, key])
+  @@index([createdAt])
+  @@map("competitor_read_pages")
 }
 
 // Los límites de una categoría del canal que no son parte de su formulario

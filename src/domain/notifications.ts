@@ -54,6 +54,13 @@ export const NOTIFICATION_KINDS = {
     push: true,
     mail: false,
   },
+  competencia: {
+    label: 'Lecturas de competencia',
+    hint: 'Terminó una lectura de competencia que había quedado en la cola, o se frenó y hace falta una persona.',
+    group: 'diario',
+    push: true,
+    mail: false,
+  },
   resumen: {
     label: 'Resumen del día',
     hint: 'A las 9: sin stock, publicaciones pausadas, lo que espera en Por subir y para elegir en Sincronización.',

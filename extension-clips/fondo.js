@@ -197,8 +197,10 @@ async function atenderCola() {
 // Cuando Mercado Libre le muestra su página anti robots al servidor de la app,
 // la app deja pedida la lectura y la hace este Chrome. La app dice qué página
 // abrir en cada paso; la extensión la abre en una ventana aparte, que no toma el
-// foco, le manda el HTML y espera de 2 a 3 segundos antes de la siguiente. Si
-// aparece un captcha, se frena y deja la ventana abierta. Solo lee páginas
+// foco, le manda el HTML y espera lo que diga la app antes de la siguiente: unos
+// segundos entre páginas y uno o dos minutos entre una búsqueda y la otra. Si
+// aparece un captcha, la lectura queda en pausa con la ventana abierta y, cuando
+// la persona lo resuelve, sigue sola desde donde quedó. Solo lee páginas
 // públicas: no toca nada de Mercado Libre.
 
 const azar = (min, max) => Math.round(min + Math.random() * (max - min));
@@ -216,6 +218,13 @@ async function mandarPagina(trabajo, datos) {
     res = null;
   }
   const r = res?.ok ? await res.json().catch(() => null) : null;
+  if (r?.en_pausa) {
+    // Un captcha: la lectura queda en pausa en la app, con lo leído guardado. La ventana queda abierta y el trabajo
+    // también: cuando la persona lo resuelve, Mercado Libre abre la página que tocaba y la lectura sigue sola.
+    await guardar({ ...trabajo, desde: Date.now(), esperaHasta: null });
+    await chrome.storage.local.set({ lectura: { pestana: trabajo.pestana, desde: Date.now(), pausada: Date.now() } });
+    return;
+  }
   if (!r?.paso || !esDeMercadoLibre(r.paso.url)) {
     // Terminó, se frenó o la app no respondió: no se abre nada más.
     await borrar(trabajo.pestana);
@@ -224,11 +233,31 @@ async function mandarPagina(trabajo, datos) {
     if (!datos.captcha && !r?.frenada) chrome.tabs.remove(trabajo.pestana).catch(() => {});
     return;
   }
-  const pausa = r.pausa_ms ?? { min: 2000, max: 3000 };
-  await new Promise((listo) => setTimeout(listo, azar(pausa.min, pausa.max)));
-  await guardar({ ...trabajo, clave: r.paso.clave, url: r.paso.url, desde: Date.now() });
+  const pausa = r.pausa_ms ?? { min: 4000, max: 9000 };
+  const espera = azar(pausa.min, pausa.max);
+  if (espera > PAUSA_LARGA_MS) {
+    // El descanso entre una búsqueda y la otra: el fondo de la extensión no vive tanto esperando, así que queda
+    // anotado y lo despierta una alarma.
+    const hasta = Date.now() + espera;
+    await guardar({ ...trabajo, clave: r.paso.clave, url: r.paso.url, desde: Date.now(), esperaHasta: hasta });
+    await chrome.storage.local.set({ lectura: { pestana: trabajo.pestana, desde: Date.now() } });
+    chrome.alarms.create('lectura-sigue', { when: hasta });
+    return;
+  }
+  await new Promise((listo) => setTimeout(listo, espera));
+  await abrirPaso({ ...trabajo, clave: r.paso.clave, url: r.paso.url });
+}
+
+// Una pausa más larga que esto no se espera con el fondo despierto: se deja una alarma.
+const PAUSA_LARGA_MS = 20_000;
+// Cuánto se espera a que la persona resuelva un captcha antes de soltar la lectura: la app la vuelve a dar después.
+const ESPERA_CAPTCHA_MS = 30 * 60_000;
+
+/** Abre en la ventana de la lectura la página que toca. */
+async function abrirPaso(trabajo) {
+  await guardar({ ...trabajo, desde: Date.now(), esperaHasta: null });
   await chrome.storage.local.set({ lectura: { pestana: trabajo.pestana, desde: Date.now() } });
-  await chrome.tabs.update(trabajo.pestana, { url: r.paso.url }).catch(async () => {
+  await chrome.tabs.update(trabajo.pestana, { url: trabajo.url }).catch(async () => {
     await borrar(trabajo.pestana);
     await chrome.storage.local.set({ lectura: null });
   });
@@ -258,6 +287,18 @@ async function buscarLectura() {
   const { lectura = null, origenApp } = await chrome.storage.local.get(['lectura', 'origenApp']);
   if (lectura) {
     const trabajo = await leer(lectura.pestana);
+    if (trabajo && lectura.pausada) {
+      // En pausa por un captcha: se espera a la persona. Si pasa mucho, se suelta, y la app la vuelve a dar más tarde.
+      if (Date.now() - lectura.pausada < ESPERA_CAPTCHA_MS) return;
+      await borrar(trabajo.pestana);
+      await chrome.storage.local.set({ lectura: null });
+      return;
+    }
+    if (trabajo?.esperaHasta) {
+      // El descanso entre búsquedas: si ya pasó y la alarma no llegó, se sigue desde acá.
+      if (Date.now() >= trabajo.esperaHasta) await abrirPaso(trabajo);
+      return;
+    }
     // Una página que no cargó en un minuto: se le dice a la app, que sigue con la próxima.
     if (trabajo && Date.now() - (trabajo.desde ?? 0) > 60_000) await mandarPagina(trabajo, { error: 'La página tardó más de un minuto en cargar.' });
     if (trabajo) return;
@@ -284,6 +325,8 @@ async function buscarLectura() {
 
 chrome.alarms.create('cola', { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener((alarma) => {
+  // Terminó el descanso entre una búsqueda y la otra.
+  if (alarma.name === 'lectura-sigue') return void atenderLectura().catch(() => {});
   if (alarma.name !== 'cola') return;
   atenderCola().catch(() => {});
   atenderLectura().catch(() => {});

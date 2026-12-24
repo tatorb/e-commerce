@@ -4,6 +4,7 @@
   "buildCommand": "npm run vercel-build",
   "crons": [
     { "path": "/api/sincronizar", "schedule": "*/5 * * * *" },
-    { "path": "/api/promociones", "schedule": "3-59/10 * * * *" }
+    { "path": "/api/promociones", "schedule": "3-59/10 * * * *" },
+    { "path": "/api/competencia/cola", "schedule": "7-59/10 * * * *" }
   ]
 }

@@ -133,7 +133,7 @@ describe.skipIf(!url)('search_channel_competitors', () => {
   });
 
   beforeEach(async () => {
-    await db.$executeRawUnsafe('TRUNCATE competitor_reads, competitor_listings, channel_connections, publications, products, stores, channels, accounts, users CASCADE');
+    await db.$executeRawUnsafe('TRUNCATE competitor_read_pages, competitor_reads, competitor_listings, channel_connections, publications, products, stores, channels, accounts, users CASCADE');
     seen.length = 0;
     waits.length = 0;
     apiItems = true;
@@ -325,7 +325,7 @@ describe.skipIf(!url)('search_channel_competitors', () => {
     await expect(receiveCompetitorPage(db, { accountIds: ['otra'], readId: id, key: 'x', html: 'x' })).rejects.toThrow('no es de una cuenta que veas');
   });
 
-  it('por el navegador: si aparece un captcha se frena y queda lo leído; una página que no abre no corta el resto', async () => {
+  it('por el navegador: con un captcha queda en pausa con lo leído y, cuando se resuelve, sigue sola desde donde quedó; una página que no abre no corta el resto', async () => {
     const { claimCompetitorRead, receiveCompetitorPage } = await import('@/lib/competitor-read');
     const accountIds = [(await db.account.findFirstOrThrow()).id];
     const id = (await call({ busquedas: [{ publicacion: 'MLA1' }], por_busqueda: 2, por_el_navegador: true })).data.lectura as string;
@@ -338,20 +338,124 @@ describe.skipIf(!url)('search_channel_competitors', () => {
     const second = await receiveCompetitorPage(db, { accountIds, readId: id, key: first.step!.key, error: 'La página tardó más de un minuto.' });
     expect(second.step).toMatchObject({ kind: 'item' });
     expect(second.step!.key).not.toBe(first.step!.key);
-    // Captcha: se frena.
-    const stopped = await receiveCompetitorPage(db, { accountIds, readId: id, key: second.step!.key, captcha: true });
-    expect(stopped).toMatchObject({ step: null, done: false });
-    expect(stopped.stopped).toContain('captcha');
+    // Captcha: queda en pausa, no se pierde.
+    const paused = await receiveCompetitorPage(db, { accountIds, readId: id, key: second.step!.key, captcha: true });
+    expect(paused).toMatchObject({ step: null, done: false, paused: true });
+    expect(paused.stopped).toContain('captcha');
     const seenAfter = await call({ lectura: id });
-    expect(seenAfter.data).toMatchObject({ estado: 'frenada', se_corto: expect.stringContaining('captcha') });
+    expect(seenAfter.data).toMatchObject({ estado: 'en pausa por un captcha', en_pausa_por: expect.stringContaining('captcha'), avance: { busquedas_pedidas: 1, terminadas: 0, faltan: 1 }, tiempo_estimado: expect.stringContaining('minuto') });
+    expect(seenAfter.data.como_sigue).toContain('sigue sola desde donde quedó');
     expect(seenAfter.data.busquedas[0]).toMatchObject({ encontrados_en_la_pagina: 5, incompleta: expect.stringContaining('captcha') });
+    // Mientras la persona lo resuelve, no se abre otra ventana; si no lo resolvió, se vuelve a dar pasados diez minutos.
     expect(await claimCompetitorRead(db, { accountIds })).toBeNull();
-    // La página anti robots en vez de la publicación también frena.
+    // La persona lo resuelve: la extensión manda esa misma página y la lectura sigue, sin pedirla de nuevo.
+    const resumed = await receiveCompetitorPage(db, { accountIds, readId: id, key: second.step!.key, html: await (await fetch(second.step!.url)).text() });
+    expect(resumed.paused).toBeUndefined();
+    let step = resumed.step;
+    while (step) step = (await receiveCompetitorPage(db, { accountIds, readId: id, key: step.key, html: await (await fetch(step.url)).text() })).step;
+    const done = await call({ lectura: id });
+    expect(done.data).toMatchObject({ estado: 'terminada', avance: { faltan: 0 } });
+    expect(done.data).not.toHaveProperty('se_corto');
+    // La que no abrió no ocupa un lugar: los dos resultados son publicaciones leídas.
+    expect(done.data.busquedas[0]).toMatchObject({ salteados_por_no_ser_publicaciones: 1 });
+    expect(done.data.busquedas[0].resultados).toHaveLength(2);
+    expect(done.data.busquedas[0].resultados.every((x: { detalle_no_leido?: boolean }) => x.detalle_no_leido !== true)).toBe(true);
+    // Si la persona cerró la ventana sin resolverlo, la extensión la retoma a los diez minutos.
+    const again = (await call({ busquedas: [{ publicacion: 'MLA1' }], por_busqueda: 2, por_el_navegador: true })).data.lectura as string;
+    const j2 = await claimCompetitorRead(db, { accountIds });
+    await receiveCompetitorPage(db, { accountIds, readId: again, key: j2!.step.key, captcha: true });
+    expect(await claimCompetitorRead(db, { accountIds })).toBeNull();
+    expect(await claimCompetitorRead(db, { accountIds, now: new Date(Date.now() + 11 * 60_000) })).toMatchObject({ id: again, step: { kind: 'search' } });
+    await db.competitorRead.update({ where: { id: again }, data: { status: 'DONE' } });
+    // La página anti robots en vez de la publicación también la deja en pausa.
     const other = (await call({ busquedas: [{ publicacion: 'MLA1', publicaciones_del_canal: ['MLA10000011'] }], por_el_navegador: true })).data.lectura as string;
     const j = await claimCompetitorRead(db, { accountIds });
     expect(j).toMatchObject({ id: other, step: { kind: 'item' } });
     const robot = await receiveCompetitorPage(db, { accountIds, readId: other, key: j!.step.key, html: '<html><body><div class="g-recaptcha"></div>No sos un robot</body></html>' });
     expect(robot.stopped).toContain('página anti robots');
+    expect(robot.paused).toBe(true);
+  });
+
+  it('las preguntas mal leídas no se devuelven, y lo dice: nunca el texto de un link', async () => {
+    const { cleanQuestions, applyPage, readResult } = await import('@/lib/competitor-read');
+    const q = (text: string, answer: string | null) => ({ text, askedAt: null, answer, answeredAt: null });
+    expect(cleanQuestions([q('Denunciar', 'Denunciar'), q('¿Sirve para el Gol?', 'Denunciar'), q(' ¿Tenés stock? ', ' Sí. '), q('denunciar', null)])).toEqual({
+      list: [q('¿Sirve para el Gol?', null), q('¿Tenés stock?', 'Sí.')],
+      bad: 2,
+    });
+    // En una lectura: si la página traía preguntas y ninguna se pudo leer, se dice, y no es lo mismo que no tener.
+    const search = { ref: 'MLA1', base: { publicacion: 'MLA1', ficha: { tipo: null, marca: null, numero_de_pieza: null } }, text: 'juntas', brand: null, part: null, given: ['MLA10000011'], own: [], listed: [{ code: 'MLA10000011', title: 'Junta', link: 'x', price: 10, sponsored: false }], ads: 0, error: null, pages: { MLA10000011: { listing: { code: 'MLA10000011', title: 'Junta', link: 'x', sellerId: '20', seller: 'OTRO', price: 10, priceBefore: null, installments: null, freeShipping: null, sold: null, attributes: [] }, found: ['precio'] } }, unread: [], questions: {} };
+    const state = { perSearch: 3, withQuestions: true, searches: [search] };
+    const html = '{"question":{"text":"Denunciar"},"answer":{"text":"Denunciar"}} {"question":{"text":"Denunciar"},"answer":null}';
+    const applied = applyPage(state, { key: '0:questions:MLA10000011', kind: 'questions', url: 'x' }, { html });
+    expect(applied).toEqual({ blocked: null, note: '2 preguntas no se pudieron leer.' });
+    const row = readResult(state, 'prueba').busquedas[0] as { preguntas_que_no_se_pudieron_leer: number; resultados: { preguntas?: unknown; preguntas_sin_leer?: string }[] };
+    expect(row.preguntas_que_no_se_pudieron_leer).toBe(2);
+    expect(JSON.stringify(row)).not.toContain('Denunciar');
+    expect(JSON.stringify(row.resultados[0])).toContain('no las pudo leer');
+  });
+
+  it('guarda el HTML de las primeras páginas de cada tipo y de las que algo no se pudo leer, y se puede mirar por pedazos', async () => {
+    const { claimCompetitorRead, receiveCompetitorPage, dropOldReadPages } = await import('@/lib/competitor-read');
+    const accountIds = [(await db.account.findFirstOrThrow()).id];
+    const id = (await call({ busquedas: [{ publicacion: 'MLA1' }], por_busqueda: 4, con_preguntas: true, por_el_navegador: true })).data.lectura as string;
+    let step = (await claimCompetitorRead(db, { accountIds }))!.step as { key: string; kind: string; url: string } | null;
+    while (step) step = (await receiveCompetitorPage(db, { accountIds, readId: id, key: step.key, html: await (await fetch(step.url)).text() })).step;
+    const list = (await call({ lectura: id, pagina_guardada: 'lista' })).data.paginas_guardadas as { clave: string; tipo: string; caracteres: number; por_que?: string }[];
+    expect(list[0]).toMatchObject({ clave: '0:search', tipo: 'search' });
+    // Las publicaciones de prueba no muestran cuotas ni envío: se guardan todas, con el motivo.
+    expect(list.filter((p) => p.tipo === 'item').length).toBeGreaterThanOrEqual(2);
+    expect(list.find((p) => p.tipo === 'item')!.por_que).toContain('cuotas');
+    expect(list.filter((p) => p.tipo === 'questions').length).toBe(2);
+    // Un pedazo desde un lugar, y alrededor de un texto.
+    const head = (await call({ lectura: id, pagina_guardada: '0:search', desde: 0, largo: 200 })).data;
+    expect(head).toMatchObject({ desde: 0, pagina: { clave: '0:search' } });
+    expect(head.html).toHaveLength(200);
+    const around = (await call({ lectura: id, pagina_guardada: list.find((p) => p.tipo === 'item')!.clave, buscar: 'vendidos', largo: 100 })).data;
+    expect(around.apariciones).toBe(1);
+    expect(around.se_muestran[0].html).toContain('+25 vendidos');
+    expect((await call({ lectura: id, pagina_guardada: 'no-existe' })).isError).toBe(true);
+    // A las dos semanas se borran solas.
+    expect(await dropOldReadPages(db)).toBe(0);
+    expect(await dropOldReadPages(db, new Date(Date.now() + 15 * 86_400_000))).toBe(list.length);
+  });
+
+  it('si Mercado Libre frena al servidor, lo que falta queda en una cola que la app reintenta sola, de a una búsqueda, y avisa al terminar', async () => {
+    const { serverReadPass, claimCompetitorRead } = await import('@/lib/competitor-read');
+    const accountIds = [(await db.account.findFirstOrThrow()).id];
+    await db.publication.create({ data: { productId: (await db.product.findFirstOrThrow({ where: { partNumber: '74040' } })).id, storeId: (await db.store.findFirstOrThrow()).id, externalId: 'MLA3', title: 'Otra' } });
+    robots = true;
+    const cut = await call({ busquedas: [{ publicacion: 'MLA1' }, { publicacion: 'MLA3' }], por_busqueda: 2 });
+    expect(cut.data.en_cola).toMatchObject({ busquedas: 2, lectura: expect.any(String) });
+    expect(cut.data.en_cola.como_sigue).toContain('No hace falta esperar');
+    const id = cut.data.en_cola.lectura as string;
+    expect((await call({ lectura: id })).data).toMatchObject({ estado: 'en la cola: la app la lee sola, de a una búsqueda', avance: { busquedas_pedidas: 2, faltan: 2 } });
+    // No es para la extensión.
+    expect(await claimCompetitorRead(db, { accountIds })).toBeNull();
+    const told: { title: string; body: string }[] = [];
+    const deps = {
+      sleep: async () => undefined,
+      notify: async (a: { title: string; body: string }) => void told.push({ title: a.title, body: a.body }),
+      fetchPage: async (u: string) => (await fetch(u)).text(),
+    };
+    const t0 = new Date('2026-12-24T10:00:00Z');
+    // Sigue frenado: queda para más tarde, y no insiste enseguida.
+    expect(await serverReadPass(db, deps, { budgetMs: 30_000, now: t0 })).toMatchObject({ id, outcome: 'blocked', pages: 0 });
+    expect(await serverReadPass(db, deps, { budgetMs: 30_000, now: new Date(t0.getTime() + 10 * 60_000) })).toBeNull();
+    expect((await call({ lectura: id })).data).toMatchObject({ intentos_frenados: '1 de 12', ultimo_freno: expect.stringContaining('anti robots') });
+    // Pasados 50 minutos Mercado Libre ya deja: lee una búsqueda entera y descansa antes de la otra.
+    robots = false;
+    const t1 = new Date(t0.getTime() + 51 * 60_000);
+    expect(await serverReadPass(db, deps, { budgetMs: 30_000, now: t1 })).toMatchObject({ id, outcome: 'more' });
+    expect((await call({ lectura: id })).data.avance).toMatchObject({ terminadas: 1, faltan: 1 });
+    expect(await serverReadPass(db, deps, { budgetMs: 30_000, now: new Date(t1.getTime() + 5 * 60_000) })).toBeNull();
+    expect(told).toEqual([]);
+    expect(await serverReadPass(db, deps, { budgetMs: 30_000, now: new Date(t1.getTime() + 11 * 60_000) })).toMatchObject({ id, outcome: 'done' });
+    expect(told).toEqual([{ title: 'Terminó la lectura de competencia que estaba en cola', body: expect.stringContaining(id) }]);
+    const done = (await call({ lectura: id })).data;
+    expect(done).toMatchObject({ estado: 'terminada', leido_por: expect.stringContaining('cola') });
+    expect(done.busquedas.map((b: { resultados: unknown[] }) => b.resultados.length)).toEqual([2, 2]);
+    expect(await serverReadPass(db, deps, { budgetMs: 30_000, now: new Date(t1.getTime() + 60 * 60_000) })).toBeNull();
   });
 
   it('si la respuesta se pasa del largo, corta las preguntas y lo avisa', async () => {
